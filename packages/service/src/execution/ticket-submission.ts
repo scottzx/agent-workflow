@@ -237,6 +237,8 @@ export function applyExecutorTicketSubmit(
       submissionId: submission.submissionId,
       revision: submission.revision,
       digest: submission.digest,
+      createdNewVersion: true,
+      ...(payload.forceResubmit ? { forced: true } : {}),
       ...(payload.stepId ? { stepId: payload.stepId } : {}),
     },
   }];

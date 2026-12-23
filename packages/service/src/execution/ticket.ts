@@ -493,8 +493,12 @@ export const TICKET_METHODS = attachMethodReturns({
   ticket_show: { description: '执行者：用正在执行的 jobId、attemptId 和 sessionId 读取自己的任务单；命令行只给 jobId，via 为 cli，按该任务当前这一轮执行。', parameters: z.toJSONSchema(executorSchema) },
   ticket_mark: { description: '执行者：修改中把本轮 open 或 reopened 的意见标为 done 或 disputed，必须写说明；只能由正在执行当前轮次的会话调用。', parameters: z.toJSONSchema(markSchema) },
   ticket_self_check: { description: '执行者：在 drafting 或 in_revision 把一条预置自检标为 pass 或 na，必须写依据。只能由正在执行当前轮次的会话调用。', parameters: z.toJSONSchema(selfCheckSchema) },
-  ticket_submit: { description: '执行者：待处理意见和必填自检都完成后提交任务单，等待宿主检查。drafting 与 in_revision 都可提交。多步任务可传 stepId，仅校验该步的自检与退修项（不被锁定步骤死锁）；省略则整单校验。', parameters: z.toJSONSchema(submitSchema) },
-  // Discovery schema keeps backward-compatible required fields; gateway may send optional P1-6 payload fields.
+  ticket_submit: {
+    description: '执行者：待处理意见和必填自检都完成后提交任务单，等待宿主检查。drafting、in_revision 与 ready_for_review 重复提交流径均允许。'
+      + '多步任务可传 stepId，仅校验该步自检与退修项；省略则绑定 job.currentStepId 或整单校验。'
+      + '可选 clientRequestId / guidanceMessageId / forceResubmit / summary / contentPointer / artifacts（与 P1-6 submission 版本化对齐）。',
+    parameters: z.toJSONSchema(submitPayloadSchema),
+  },
   ticket_proposal_raise: { description: '教练或宿主：发起一条治理提议（eval_change / permission_escalation / promote_formal），必须填写可核验 evidence，交由人在工作台页面逐条双钥匙裁决。', parameters: z.toJSONSchema(proposalRaiseSchema) },
   ticket_proposal: { description: '教练：把普通提议标为 accepted、rejected 或 done，可写说明；运行结束后也可以。RPC 不可自称 person；治理提议须经工作台页面或认证 page relay 由人双钥匙裁决，禁止教练或未声明身份者自批。', parameters: z.toJSONSchema(proposalSchema) },
   ticket_close: { description: '宿主：运行结束时关单，通过为 closed，否则为 stopped 并写停止原因。', parameters: z.toJSONSchema(closeSchema) },

@@ -1,16 +1,19 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { JobLedger } from '../src/execution/ledger.js';
-import { initializeSteps, transitionStep, type StepRecord } from '../src/execution/step-orchestration.js';
+import { buildStepDispatchPrompt } from '../src/execution/step-driver.js';
+import { initializeSteps, transitionStep, type StepDefinition, type StepRecord } from '../src/execution/step-orchestration.js';
 import { claimTicketNudgeSlot, ensureTicketNudgeState } from '../src/execution/ticket-nudge.js';
+import { runExecutorTicket } from '../src/execution/ticket-executor.js';
 import {
   computeSubmissionDigest,
   deriveTicketApproval,
+  isChiefReviewRejected,
   isChiefReviewPending,
   snapshotSelfChecks,
   ticketSubmitIdempotencyKey,
 } from '../src/execution/ticket-submission.js';
-import { invokeTicket, openTicket, type Ticket } from '../src/execution/ticket.js';
+import { invokeTicket, TICKET_METHODS, TicketError, type Ticket } from '../src/execution/ticket.js';
 
 const origin = 'root', target = { targetId: 'dsh-host' };
 const selfCheck = (id: string) => ({ id, kind: 'self' as const, severity: 'must' as const, rule: `${id} rule` });
@@ -132,4 +135,125 @@ test('P1-6 ticket nudge uses independent budget from async-todo watchdog', () =>
   const replay = claimTicketNudgeSlot(ticket, { ticketId: 'job-1', submissionId: 'sub', revision: 1, text: 'please submit', maxNudges: 3 });
   assert.equal(replay.replayed, true);
   assert.equal(ticket.ticketNudge?.nudgesInEpoch, 1, 'replay must not consume another slot');
+});
+
+test('P1-6 M7: ledger ticket_submit new revision emits step.stale_candidate on awaiting_approval', () => {
+  const ledger = new JobLedger(undefined, () => {});
+  const prepared = ledger.prepare({ originSessionId: origin, targetSnapshot: target, input: {} });
+  const jobId = prepared.job.jobId;
+  const attemptId = prepared.attempt.attemptId;
+  ledger.markDispatching(attemptId);
+  ledger.accept(attemptId, { provider: 'a2a', taskId: attemptId, sessionId: 'session' }, { executionStatus: 'working' });
+  const defs: StepDefinition[] = [{
+    stepId: 's1', title: 'S1', dependsOn: [], submitMode: 'ticket_submit', gates: { humanGate: true, script: { checks: [] } },
+  }];
+  ledger.initializeJobSteps(origin, jobId, defs);
+  ledger.transitionJobStep(origin, jobId, 's1', { type: 'submit' });
+  ledger.transitionJobStep(origin, jobId, 's1', { type: 'gate_pass', resultRevision: 'rev-1', resultDigest: 'dig-1' });
+  const mid = ledger.get(origin, jobId);
+  assert.equal(mid.steps![0]!.status, 'awaiting_approval');
+  assert.equal(mid.steps![0]!.resultDigest, 'dig-1');
+  invokeTicket(ledger, 'ticket_open', { originSessionId: origin, jobId, roleId: 'role', caseId: 'demo', selfChecks: [selfCheck('A1')] });
+  invokeTicket(ledger, 'ticket_self_check', { jobId, attemptId, sessionId: 'session', checkId: 'A1', status: 'pass', note: 'ok' });
+  invokeTicket(ledger, 'ticket_submit', { jobId, attemptId, sessionId: 'session', clientRequestId: 'sub-1', summary: 'v1' });
+  invokeTicket(ledger, 'ticket_submit', { jobId, attemptId, sessionId: 'session', clientRequestId: 'sub-2', summary: 'v2', forceResubmit: true });
+  const after = ledger.get(origin, jobId);
+  assert.equal(after.steps![0]!.status, 'running');
+  assert.equal(after.steps![0]!.resultRevision, undefined);
+  assert.equal(after.steps![0]!.resultDigest, undefined);
+  assert.equal(after.steps![0]!.frozenArtifacts, undefined);
+  assert.ok(ledger.events(origin, jobId).some(event => event.type === 'step.stale_candidate'));
+});
+
+test('P1-6 M9: artifact declarations require digest unless unverified', () => {
+  const f = fixture();
+  f.host('ticket_open', { roleId: 'role', caseId: 'demo', selfChecks: [selfCheck('A1')] });
+  f.executor('ticket_self_check', { checkId: 'A1', status: 'pass', note: 'ok' });
+  assert.throws(
+    () => f.executor('ticket_submit', { clientRequestId: 'bad-art', artifacts: [{ path: 'out.txt' }] }),
+    (error: unknown) => error instanceof TicketError && /digest/.test((error as Error).message),
+  );
+  const ok = f.executor('ticket_submit', {
+    clientRequestId: 'unverified-art',
+    artifacts: [{ path: 'out.txt', unverified: true }],
+  }) as Ticket;
+  assert.equal(ok.submissions?.[0]?.artifacts?.[0]?.unverified, true);
+});
+
+test('P1-6 S4: isChiefReviewRejected derives from human gate changes_requested', () => {
+  const base: Ticket = {
+    schemaVersion: 1, roleId: 'r', caseId: 'c', status: 'in_revision', round: 2, items: [], proposals: [], history: [],
+  };
+  const ts = new Date().toISOString();
+  const step: StepRecord = {
+    stepId: 's1', title: 't', dependsOn: [], submitMode: 'ticket_submit', gates: { humanGate: true }, status: 'running',
+    attemptCount: 2, scriptBounceCount: 0, qaRevisionCount: 0, rubricBounceCount: 0,
+    gateReceipts: { human: { outcome: 'changes_requested', note: 'fix header', decidedBy: { kind: 'person' }, observedAt: ts } },
+    updatedAt: ts,
+  };
+  assert.equal(isChiefReviewRejected(base, step), true);
+  assert.equal(isChiefReviewRejected({ ...base, status: 'ready_for_review' }, step), true);
+  assert.equal(isChiefReviewRejected(base, {
+    ...step,
+    gateReceipts: { human: { outcome: 'approved', decidedBy: { kind: 'person' }, observedAt: ts } },
+  }), false);
+});
+
+test('P1-6 M5: clientRequestId replays within round but allows new submission on new round', () => {
+  const f = fixture();
+  f.host('ticket_open', { roleId: 'role', caseId: 'demo', selfChecks: [selfCheck('A1')] });
+  f.executor('ticket_self_check', { checkId: 'A1', status: 'pass', note: 'ok' });
+  f.executor('ticket_submit', { clientRequestId: 'round-key', summary: 'r1' });
+  f.host('ticket_revise', { note: 'revise' });
+  const round2 = f.host('ticket_get') as Ticket;
+  assert.equal(round2.round, 2);
+  assert.equal(round2.status, 'in_revision');
+  f.executor('ticket_self_check', { checkId: 'A1', status: 'pass', note: 'again' });
+  const again = f.executor('ticket_submit', { clientRequestId: 'round-key', summary: 'r2' }) as Ticket;
+  assert.equal(again.submissions?.length, 2);
+});
+
+test('P1-6 ticket-executor forwards optional submit params and echoes submission facts', async () => {
+  const calls: { method: string; params: Record<string, unknown> }[] = [];
+  const invoke = async (method: string, params: Record<string, unknown>) => {
+    calls.push({ method, params });
+    if (method === 'ticket_show') return { status: 'drafting', round: 1, items: [], selfChecks: [] };
+    return {
+      status: 'ready_for_review', round: 1, items: [], selfChecks: [],
+      submissions: [{
+        submissionId: 'sub-echo', revision: 1, digest: 'deadbeef', summary: 'delivered', contentPointer: 's3://bucket/key/path',
+        source: 'worker',
+      }],
+    };
+  };
+  const result = await runExecutorTicket(
+    invoke,
+    { jobId: 'j', attemptId: 'a', sessionId: 's' },
+    'mcp',
+    'ticket_submit',
+    { clientRequestId: 'c1', guidanceMessageId: 'g1', forceResubmit: true },
+  );
+  const submitCall = calls.find(entry => entry.method === 'ticket_submit');
+  assert.equal(submitCall?.params.clientRequestId, 'c1');
+  assert.equal(submitCall?.params.guidanceMessageId, 'g1');
+  assert.equal(submitCall?.params.forceResubmit, true);
+  assert.match(result.text, /submissionId=sub-echo/);
+  assert.match(result.text, /createdNewVersion=true/);
+  assert.match(result.text, /contentPointer=s3:\/\/bucket\/key\/path/);
+});
+
+test('P1-6 worker prompt and TICKET_METHODS schema expose ticket_mark and P1-6 submit options', () => {
+  const now = new Date().toISOString();
+  const step = initializeSteps([{
+    stepId: 's1', title: 'Deliver', dependsOn: [], submitMode: 'ticket_submit', gates: { humanGate: true },
+  }], now)[0]!;
+  const prompt = buildStepDispatchPrompt({ step, title: 'Deliver', targetPrompt: 'ship it' });
+  assert.match(prompt, /ticket_mark/);
+  assert.match(prompt, /unsettledMust/);
+  assert.match(prompt, /clientRequestId/);
+  assert.match(prompt, /forceResubmit/);
+  const schema = TICKET_METHODS.ticket_submit.parameters as { properties?: Record<string, { type?: string }> };
+  assert.equal(schema.properties?.clientRequestId?.type, 'string');
+  assert.equal(schema.properties?.guidanceMessageId?.type, 'string');
+  assert.equal(schema.properties?.forceResubmit?.type, 'boolean');
 });
