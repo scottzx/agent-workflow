@@ -775,3 +775,35 @@ test('opening a process request immediately steers a bound DSH origin session, a
   await new Promise(resolve => setTimeout(resolve, 80));
   assert.equal(received.length, 1);
 });
+
+test('the workbench persists structured "other" text and shows it on the answered card', async t => {
+    const f = await fixture(t);
+    const prepared = f.gateway.ledger.prepare({ originSessionId: 'allowed-root', title: '问答', targetSnapshot: { targetId: 'host:host' }, input: { prompt: 'secret-prompt' } });
+    f.gateway.ledger.markDispatching(prepared.attempt.attemptId);
+    f.gateway.ledger.accept(prepared.attempt.attemptId, { taskId: 'task-other', sessionId: 'dsh-1' }, { executionStatus: 'working' });
+    const jobId = prepared.job.jobId;
+    const otherLabel = 'C（其他/请说明）';
+    const opened = await f.request(`/workbench/tasks/${jobId}/process-requests`, post({
+        requestId: 'prc-other', jobId, attemptId: prepared.attempt.attemptId, sessionId: 'dsh-1', kind: 'question',
+        questions: [{ id: '0', question: 'Pick one', options: [{ label: 'A' }, { label: otherLabel }] }],
+    }));
+    assert.equal(opened.status, 200);
+    const created = await opened.json() as any;
+    assert.equal(created.questions[0].otherOptionLabel, otherLabel);
+    const path = `/workbench/tasks/${jobId}/process-requests/prc-other/answers`;
+    const missingText = await f.request(path, relayed({ clientRequestId: 'no-text', outcome: 'accepted',
+        answers: { 'Pick one': otherLabel }, answerDetails: { 'Pick one': { value: otherLabel } } }));
+    assert.equal(missingText.status, 400);
+    const answered = await f.request(path, relayed({ clientRequestId: 'with-text', outcome: 'accepted',
+        answers: { 'Pick one': otherLabel },
+        answerDetails: { 'Pick one': { value: otherLabel, otherText: '  想看测试报告  ' } } }));
+    assert.equal(answered.status, 200);
+    const detail = await answered.json() as any;
+    const row = detail.processRequests.find((item: any) => item.requestId === 'prc-other');
+    assert.equal(row.status, 'answered');
+    assert.deepEqual(row.answer.answerDetails, { 'Pick one': { value: otherLabel, otherText: '想看测试报告' } });
+    assert.deepEqual(row.answer.answers, { 'Pick one': [otherLabel, '想看测试报告'] });
+    const persisted = await f.request(`/workbench/tasks/${jobId}`);
+    const viewed = (await persisted.json() as any).processRequests.find((item: any) => item.requestId === 'prc-other');
+    assert.deepEqual(viewed.answer.answerDetails, row.answer.answerDetails);
+});

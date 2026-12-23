@@ -352,3 +352,18 @@ test('illegal notifySessions is rejected before a job, case, or remote dispatch 
   assert.equal(recorded.subscriptions.length, 1);
   assert.equal(recorded.subscriptions[0]?.target.sessionId, 'ok-session');
 });
+
+test('a resolved process-request notice shows the answer text, including the other-option detail', () => {
+    const notice = {
+        role: 'coordinator' as const, event: 'process_request_resolved' as const, originSessionId: 'origin-1', jobId: 'job-1',
+        status: 'answered', summary: 'question accepted (person)',
+        processRequest: { requestId: 'prc-other', kind: 'question', outcome: 'accepted', decidedByKind: 'person' as const,
+            answerPreview: 'C（其他/请说明） · 补充说明：想看测试报告' },
+    };
+    const text = formatSubscriberNotice(notice);
+    assert.match(text, /过程请求：question prc-other → accepted/);
+    assert.match(text, /回答：C（其他\/请说明） · 补充说明：想看测试报告/);
+    assert.match(text, /仅通知，请主归属处理/);
+    const summary = formatSubscriberNoticeSummary(notice);
+    assert.ok(summary.length <= 120);
+});
