@@ -21,6 +21,17 @@ import { createInterface } from 'node:readline';
 import { z } from 'zod';
 import { validateTodoGoal } from '../execution/async-todo.js';
 import { assertAllowedRoleProjectPath, readRoleRules, resolveProjectRootFromCwd, type RoleRulesPhase } from '../roles/role-rules.js';
+import { EXECUTION_QUERY_POLLING_BYPASS_HEADER } from './gateway.js';
+import {
+  AWAITING_OPTIONS_CONTINUE_NEXT_STEP,
+  buildCoordinatorUnknownOutcome,
+  clearStableClientRequestId,
+  continueClientRequestScope,
+  CoordinatorInvokeUnknown,
+  dispatchClientRequestScope,
+  isAbortLikeError,
+  resolveStableClientRequestId,
+} from './coordinator-client-request.js';
 
 export const A2A_APPROVAL_MCP_SERVER_NAME = 'a2a-approval';
 export const A2A_APPROVAL_MCP_SERVICE_ID = 'mcp-a2a-approval';
@@ -178,6 +189,59 @@ const todoItemProp: CoordinatorProfileProperty = {
   },
 };
 
+const selectedOptionsProp: CoordinatorProfileProperty = {
+  type: 'object',
+  description: 'continue 确认选参结果；与 dispatch 的 optionMode="select" 互斥，不要同传。standard 传 {kind:"standard", provider, model, reasoning?} 或 {kind:"standard", confirmDefault:true}；ACP 传 {kind:"acp", modeId?, options:[{id,value}]} 或 {kind:"acp", confirmDefault:true}。',
+  additionalProperties: false,
+  properties: {
+    kind: { type: 'string', enum: ['standard', 'acp'], description: '预设类别：standard 或 acp。' },
+    confirmDefault: { type: 'boolean', description: 'true 表示接受当前默认配置（不得与其他选项同传）。' },
+    provider: { type: 'string', description: 'standard：模型提供方 ID。', maxLength: 256 },
+    model: { type: 'string', description: 'standard：模型 ID。', maxLength: 512 },
+    reasoning: { type: 'string', description: 'standard：思考深度 ID。', maxLength: 64 },
+    modeId: { type: 'string', description: 'acp：可选 ACP 模式 ID。', maxLength: 128 },
+    options: {
+      type: 'array',
+      description: 'acp：ACP session/set_config_option 选项列表（如 model、thought_level）。',
+      maxItems: 32,
+      items: {
+        type: 'object',
+        description: '单个 ACP 选项键值。',
+        additionalProperties: false,
+        properties: {
+          id: { type: 'string', description: '选项 ID。', minLength: 1, maxLength: 128 },
+          value: { type: 'string', description: '选项值。', minLength: 1, maxLength: 256 },
+        },
+        required: ['id', 'value'],
+      },
+    },
+  },
+  required: ['kind'],
+};
+/**
+ * Compact next-step hint for a successful async dispatch/continue. Callers must end their turn and
+ * wait for the system-pushed completion/approval notice instead of polling in the same turn.
+ * Keep verbatim with packages/dsh-plugin/src/coordinator-tools.ts::ASYNC_TASK_NEXT_STEP_HINT.
+ */
+export const ASYNC_TASK_NEXT_STEP_HINT = '任务已异步派发/续派：请立即结束当前 turn，等待系统自动推送完成/审批通知；禁止在同一 turn 内轮询 task(action="query")、observe(action="telemetry") 或 conversation_inbox。';
+
+function enrichProfileDispatchResult(view: Record<string, unknown>, clientRequestId: string): Record<string, unknown> {
+  const jobId = typeof view.jobId === 'string' ? view.jobId : undefined;
+  const attemptId = typeof view.attemptId === 'string' ? view.attemptId : undefined;
+  const base = { ...view, clientRequestId, ...(view.awaitingOptions === true ? { displayState: 'awaiting_options_confirmation' } : {}) };
+  if (view.awaitingOptions === true && jobId) {
+    return { ...base, nextStep: { ...AWAITING_OPTIONS_CONTINUE_NEXT_STEP, jobId, ...(attemptId ? { attemptId } : {}) } };
+  }
+  return { ...base, nextStep: ASYNC_TASK_NEXT_STEP_HINT };
+}
+
+/**
+ * The `task` tool description below is mirrored in packages/dsh-plugin/src/coordinator-spec.ts.
+ * DSH-side schema/description text is owned and landed by acp-dsh-plugin-pm (co-sign); this PR
+ * intentionally changes only the service-side wording. Keep both surfaces in sync across PRs.
+ */
+export const COORDINATOR_TASK_DESCRIPTION = 'A2A 子任务全生命周期唯一入口。dispatch 必填 optionMode（"select"|"last"）或在直传 selectedOptions 时省略 optionMode；optionMode="select" 与 selectedOptions 互斥，不得同时传。select 会停在 executionStatus="input_required"（awaitingOptions=true，displayState=awaiting_options_confirmation）并快速返回；随后用 task(action="continue", jobId=..., selectedOptions=...) 正式启动，省略 selectedOptions 等价于确认当前默认配置。dispatch/continue 可选 clientRequestId 幂等键（省略时同会话同逻辑请求自动生成并复用；网关超时/中断返回 outcome=unknown + reconcile 提示，可按 clientRequestId 反查）。action="dispatch" 派发新任务（必填待办四选一 todoId|todo|todoIds|todos，且每项 goal 必填 ≥8 字符；首次派单自动绑定会话）；"continue" 续派/返工已有 jobId；"query" 查单条（jobId 或 clientRequestId）或分页列表；"review" 记录业务验收；"cancel" 取消任务；"ack" 确认通知。dispatch/continue 成功后立即结束当前 turn，等待系统自动推送完成/审批通知；禁止同 turn 轮询。';
+
 const COORDINATOR_PROFILE_TOOL_SPECS: readonly CoordinatorProfileToolSpec[] = [
   {
     name: 'todo',
@@ -196,7 +260,7 @@ const COORDINATOR_PROFILE_TOOL_SPECS: readonly CoordinatorProfileToolSpec[] = [
   },
   {
     name: 'task',
-    description: 'A2A 子任务全生命周期唯一入口：action="dispatch" 派发新任务（必填待办四选一 todoId|todo|todoIds|todos，且每项 goal 必填 ≥8 字符；首次派单自动绑定会话）；"continue" 续派/返工已有 jobId；"query" 查单条详情（传 jobId）或分页列表；"review" 记录业务验收；"cancel" 取消任务；"ack" 确认通知。',
+    description: COORDINATOR_TASK_DESCRIPTION,
     parameters: {
       action: { type: 'string', enum: ['dispatch', 'continue', 'query', 'review', 'cancel', 'ack'], description: '动作：dispatch / continue / query / review / cancel / ack。' },
       todoId: idProp('dispatch：引用待办板已有单条 todoId；review：Async Todo 的逐项验收目标（未传且 Job 只绑定唯一 asyncTodoId 时自动路由 async_todo_review；多绑定或队列任务必填）。'),
@@ -210,6 +274,8 @@ const COORDINATOR_PROFILE_TOOL_SPECS: readonly CoordinatorProfileToolSpec[] = [
       title: { type: 'string', description: 'dispatch：任务标题。', maxLength: 512 },
       cwd: { type: 'string', description: 'dispatch：工作目录；固定角色/固定 cwd 目标不要传。', maxLength: 4096 },
       agentPreset: { type: 'string', description: 'dispatch：ACP agent preset；固定角色目标不要传。', maxLength: 512 },
+      optionMode: { type: 'string', enum: ['select', 'last'], description: 'dispatch 选参模式，与 selectedOptions 互斥；直传 selectedOptions 时可省略。"select" 停在 input_required（awaitingOptions=true）并快速返回，随后用 continue + selectedOptions 正式启动；"last" 复用本会话上次选择（无则退回 select）。' },
+      selectedOptions: selectedOptionsProp,
       sandboxMode: { type: 'string', enum: ['read-only'], description: 'dispatch：只读沙箱。' },
       isolation: { type: 'string', enum: ['worktree'], description: 'dispatch：声明式隔离 git worktree。' },
       isolationMerge: { type: 'string', enum: ['ff-only'], description: 'dispatch：仅显式指定时允许验收后快进合并。' },
@@ -221,8 +287,8 @@ const COORDINATOR_PROFILE_TOOL_SPECS: readonly CoordinatorProfileToolSpec[] = [
       peerJobId: idProp('dispatch：异模型同族约束校验用的对端任务 ID。'),
       replacesJobId: idProp('dispatch：被本任务替换的任务 ID。'),
       purpose: { type: 'string', description: 'dispatch：任务用途。', maxLength: 512 },
-      prompt: { type: 'string', description: 'continue 必填（本轮提示词）；dispatch 可选（≤4000 字符批次补充上下文，不替代 todo.goal）。', minLength: 1, maxLength: 262144 },
-      clientRequestId: { type: 'string', description: 'dispatch/continue：幂等键；省略自动生成。', maxLength: 512 },
+      prompt: { type: 'string', description: 'continue 常规返工必填（处于 awaiting_options 选参态时可省略，自动复用首轮冻结提示词）；dispatch 可选（≤4000 字符批次补充上下文，不替代 todo.goal）。', minLength: 1, maxLength: 262144 },
+      clientRequestId: { type: 'string', description: 'dispatch/continue/query：幂等键或反查键；省略时同会话同逻辑请求自动生成并复用。', maxLength: 512 },
       jobId: idProp('continue/review/cancel 必填；query 传入查单条详情，省略查分页列表。'),
       includeAttempts: { type: 'boolean', description: 'query(单条)：是否返回执行轮次历史。' },
       includePrompt: { type: 'boolean', description: 'query(单条)：是否返回首轮提示词。' },
@@ -446,11 +512,15 @@ function profileContextualValidation(
           if (!checked.ok) return { ok: false, error: `todos[${index}].goal: ${checked.message}` };
         }
       }
+      if (value.selectedOptions !== undefined) {
+        if (value.optionMode === 'select') return { ok: false, error: 'optionMode="select" cannot be combined with selectedOptions' };
+      } else if (value.optionMode !== 'select' && value.optionMode !== 'last') {
+        return { ok: false, error: 'task(action="dispatch") requires optionMode ("select" | "last") or selectedOptions' };
+      }
       return undefined;
     }
     if (action === 'continue') {
       if (!value.jobId) return { ok: false, error: 'task(action="continue") requires jobId' };
-      if (!value.prompt) return { ok: false, error: 'task(action="continue") requires prompt' };
       return undefined;
     }
     if (action === 'review') {
@@ -623,6 +693,36 @@ function compactRow(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
+/**
+ * The binding facts that decide whether a dispatch may carry `cwd` / `agentPreset`. This mirrors
+ * packages/service/src/execution/targets.ts::resolve() EXACTLY:
+ *   - ONLY `kind === 'resident_agent'` or a path agent (`binding.agentFile`) fixes cwd AND preset;
+ *   - `binding.loadRole: true` merely asks the host to load a role — `resolve()` still takes cwd and
+ *     preset from the task input — so it must NOT be treated as a fixed binding;
+ *   - a plain agent_host takes cwd and preset per task, and a host that declares `allowedPresets`
+ *     demands an explicit preset from that allowed set.
+ * One helper serves both the validation and the forwarding, so the two can never disagree.
+ */
+interface TargetBindingFacts {
+  fixedRole: boolean;
+  fixedCwd: boolean;
+  fixedPreset: boolean;
+  allowedPresets: string[];
+}
+function targetBindingFacts(target: Record<string, unknown> | undefined): TargetBindingFacts {
+  const binding = compactRow(target?.binding);
+  const fixedRole = target?.kind === 'resident_agent' || typeof binding.agentFile === 'string';
+  const allowedPresets = Array.isArray(binding.allowedPresets)
+    ? binding.allowedPresets.filter((value): value is string => typeof value === 'string') : [];
+  return {
+    fixedRole,
+    // targets.ts::resolve() reads cwd/preset from the binding ONLY on the fixed-role branch.
+    fixedCwd: fixedRole,
+    fixedPreset: fixedRole,
+    allowedPresets,
+  };
+}
+
 function profileTodoRow(raw: unknown): Record<string, unknown> {
   const todo = compactRow(raw);
   const jobs = Array.isArray(todo.jobs) ? todo.jobs.map(compactRow) : [];
@@ -647,6 +747,70 @@ function profileTodoRow(raw: unknown): Record<string, unknown> {
     reviewCount: reviews.length,
     ...(latestReview ? { latestReview } : {}),
     updatedAt: todo.updatedAt,
+    // S1: the READ-ONLY derived relation projection of this todo. It adds fields only and it is
+    // absent when the derivation has no row — the tool never invents a relation.
+    ...(todo.derivedRelations !== undefined ? { derivedRelations: compactDerivedRelationRow(todo.derivedRelations) } : {}),
+  };
+}
+
+/**
+ * S1: the Tool-facing form of one derived relation row. It is FIELD-FAITHFUL to the shared DTO
+ * (`TodoDerivedRelationRow`) — including `hints`, `edges`, `originSessionId` and `caseId` — so a tool
+ * caller sees the SAME projection the A2A Todo API and the workbench route see.
+ *
+ * The fence fields (`authoritative`/`contractEligible`/`gateEligible`) are carried verbatim, so a
+ * tool caller can see at a glance that these values are NOT admissible to a contract, a gate or an
+ * acceptance decision.
+ */
+function compactDerivedRelationRow(raw: unknown): Record<string, unknown> {
+  const row = compactRow(raw);
+  return {
+    relationSource: row.relationSource,
+    readOnly: row.readOnly,
+    authoritative: row.authoritative,
+    contractEligible: row.contractEligible,
+    gateEligible: row.gateEligible,
+    description: row.description,
+    todoId: row.todoId,
+    originSessionId: row.originSessionId,
+    ...(row.caseId !== undefined ? { caseId: row.caseId } : {}),
+    ...(row.derivedParentTodoId !== undefined ? { derivedParentTodoId: row.derivedParentTodoId } : {}),
+    childTodoIds: Array.isArray(row.childTodoIds) ? row.childTodoIds : [],
+    dependsOn: Array.isArray(row.dependsOn) ? row.dependsOn : [],
+    successors: Array.isArray(row.successors) ? row.successors : [],
+    rootTodoIds: Array.isArray(row.rootTodoIds) ? row.rootTodoIds : [],
+    rootTodoId: row.rootTodoId ?? null,
+    depth: typeof row.depth === 'number' ? row.depth : 0,
+    blockedBy: Array.isArray(row.blockedBy) ? row.blockedBy : [],
+    hints: compactRow(row.hints),
+    edges: Array.isArray(row.edges) ? row.edges : [],
+  };
+}
+
+/**
+ * S1: the Tool-facing SCOPE projection. Also FIELD-FAITHFUL to the shared DTO
+ * (`TodoDerivedRelationScope`): the page `items` and the scope `relations` are present, next to the
+ * aggregates, so the tool cannot silently disagree with the A2A/workbench reads.
+ *
+ * `aggregate` describes the whole scope (origin + case) and never the current page, while
+ * `pagination` describes the page slice — the two must not be read as the same number.
+ */
+function compactDerivedRelationScope(raw: unknown): Record<string, unknown> {
+  const scope = compactRow(raw);
+  return {
+    relationSource: scope.relationSource,
+    readOnly: scope.readOnly,
+    authoritative: scope.authoritative,
+    contractEligible: scope.contractEligible,
+    gateEligible: scope.gateEligible,
+    description: scope.description,
+    rootTodoIds: Array.isArray(scope.rootTodoIds) ? scope.rootTodoIds : [],
+    rootTodoId: scope.rootTodoId ?? null,
+    items: Array.isArray(scope.items) ? scope.items.map(compactDerivedRelationRow) : [],
+    relations: Array.isArray(scope.relations) ? scope.relations : [],
+    aggregate: compactRow(scope.aggregate),
+    diagnostics: Array.isArray(scope.diagnostics) ? scope.diagnostics : [],
+    pagination: compactRow(scope.pagination),
   };
 }
 
@@ -726,13 +890,14 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
     return bound;
   };
 
-  async function invokeGateway(method: string, params: Record<string, unknown>): Promise<unknown> {
+  async function invokeGateway(method: string, params: Record<string, unknown>, options?: { bypassPollingGuard?: boolean }): Promise<unknown> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const response = await fetchFn(invokeEndpoint, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json',
+          ...(options?.bypassPollingGuard ? { [EXECUTION_QUERY_POLLING_BYPASS_HEADER]: '1' } : {}) },
         body: JSON.stringify({ method, params }),
         signal: controller.signal,
       });
@@ -749,6 +914,13 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
         throw new Error(message);
       }
       return parsed;
+    } catch (error) {
+      if (isAbortLikeError(error)) throw new CoordinatorInvokeUnknown(buildCoordinatorUnknownOutcome({
+        clientRequestId: typeof params.clientRequestId === 'string' ? params.clientRequestId : 'unknown',
+        scope: method,
+        ...(typeof params.jobId === 'string' ? { jobId: params.jobId } : {}),
+      }), error);
+      throw error;
     } finally {
       clearTimeout(timer);
     }
@@ -777,6 +949,18 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
     return (Array.isArray(listed.targets) ? listed.targets : []).map(compactRow);
   };
 
+  /**
+   * The recommended routingRoleId of a target. Only a REACHABLE source counts: an `agent_host`
+   * target can never carry `binding.roleId` (packages/service/src/execution/targets.ts refuses it:
+   * "agent_host takes cwd and preset per task, not a fixed role binding") and the target config
+   * schema is strict, so there is no top-level `roleId` either. `metadata.routingRoleId` is the one
+   * free-form, registrable convention, so it is the only thing read here.
+   */
+  const recommendedRoleIdOf = (target: Record<string, unknown>): string | undefined => {
+    const candidate = compactRow(target.metadata).routingRoleId;
+    return typeof candidate === 'string' && candidate.trim() ? candidate.trim() : undefined;
+  };
+
   const resolveCoordinatorTarget = async (requestedTargetId: string | undefined) => {
     const targets = await listCoordinatorTargets();
     if (requestedTargetId) {
@@ -784,9 +968,41 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
     }
     const hosts = targets.filter(item => item.kind === 'agent_host' && item.enabled !== false);
     if (hosts.length !== 1) {
-      throw new Error(`无法自动选择执行目标：当前有 ${hosts.length} 个启用的 agent_host 目标。请先调用 discover(action="targets") 并显式传 targetId。`);
+      if (hosts.length === 0) {
+        throw new Error('无法自动选择执行目标：当前没有启用的 agent_host 目标。请先调用 discover(action="targets") 核对目标登记与启用状态，再显式传 targetId。');
+      }
+      const available = hosts.map(item => {
+        const id = String(item.targetId ?? '<unknown>');
+        const roleId = recommendedRoleIdOf(item);
+        return roleId ? `${id}（推荐 routingRoleId="${roleId}"）` : id;
+      });
+      const roleIds = [...new Set(hosts.map(recommendedRoleIdOf).filter((value): value is string => Boolean(value)))];
+      const recommendation = roleIds.length
+        ? roleIds.map(value => `"${value}"`).join('、')
+        : '已登记目标未声明 metadata.routingRoleId；请按项目 .1agents/roles/<roleId>/routing.json 选择';
+      throw new Error(`无法自动选择执行目标：当前有 ${hosts.length} 个启用的 agent_host 目标，必须显式传 targetId。可用 targetId：${available.join('、')}。推荐 routingRoleId（取自目标 metadata.routingRoleId）：${recommendation}。可先调用 discover(action="targets") 查看详情。`);
     }
     return { target: hosts[0], targetId: String(hosts[0]!.targetId) };
+  };
+
+  /** Check cwd/agentPreset against the target's ACTUAL binding instead of blanket-requiring both. */
+  const validateDispatchTargetInputs = (target: Record<string, unknown> | undefined, args: Record<string, unknown>): void => {
+    if (!target) return; // An explicitly requested unknown target is reported by the gateway itself.
+    const { fixedCwd, fixedPreset, allowedPresets } = targetBindingFacts(target);
+    const problems: string[] = [];
+    if (args.cwd !== undefined && fixedCwd) {
+      problems.push(`dispatch.cwd conflicts with target "${String(target.targetId)}": its binding.cwd is fixed (fixed role / path agent); omit cwd`);
+    } else if (args.cwd === undefined && target.kind === 'agent_host' && !fixedCwd) {
+      problems.push(`dispatch.cwd is required for target "${String(target.targetId)}": an agent_host without fixed binding.cwd needs an absolute remote cwd`);
+    }
+    if (args.agentPreset !== undefined && fixedPreset) {
+      problems.push(`dispatch.agentPreset conflicts with target "${String(target.targetId)}": its preset is fixed; omit agentPreset`);
+    } else if (args.agentPreset !== undefined && allowedPresets.length && !allowedPresets.includes(String(args.agentPreset))) {
+      problems.push(`dispatch.agentPreset conflicts with target "${String(target.targetId)}": allowedPresets=[${allowedPresets.join(', ')}]`);
+    } else if (args.agentPreset === undefined && allowedPresets.length && !fixedPreset) {
+      problems.push(`dispatch.agentPreset is required for target "${String(target.targetId)}": restricted host allowedPresets=[${allowedPresets.join(', ')}]`);
+    }
+    if (problems.length) throw new Error(problems.join('；'));
   };
 
   async function invokeLayerA(name: string, rawArgs: unknown): Promise<unknown> {
@@ -915,6 +1131,8 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
 
     if (name === 'todo') {
       if (args.action === 'update') {
+        const scope = 'todo:update';
+        const clientRequestId = resolveStableClientRequestId(sessionId, scope, typeof args.clientRequestId === 'string' ? args.clientRequestId : undefined);
         const items = (Array.isArray(args.items) ? args.items : []).map(raw => {
           const item = compactRow(raw);
           return item.delete === true ? { todoId: item.todoId, delete: true } : item;
@@ -922,10 +1140,12 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
         const result = compactRow(await invokeGateway('async_todo_upsert', {
           originSessionId: sessionId, items,
           ...(args.expectedBoardRevision !== undefined ? { expectedBoardRevision: args.expectedBoardRevision } : {}),
-          clientRequestId: typeof args.clientRequestId === 'string' ? args.clientRequestId : `coordinator:${randomUUID()}`,
+          clientRequestId,
           decidedBy: coach,
         }));
+        clearStableClientRequestId(sessionId, scope);
         return {
+          clientRequestId,
           boardRevision: result.boardRevision ?? 0,
           replayed: result.replayed === true,
           todos: (Array.isArray(result.items) ? result.items : []).map(profileTodoRow),
@@ -945,6 +1165,11 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
         offset: typeof listed.offset === 'number' ? listed.offset : 0,
         limit: typeof listed.limit === 'number' ? listed.limit : items.length,
         todos: items.map(profileTodoRow),
+        // S1: the scope-level derived relation summary. It is present only when the gateway returned
+        // one, and it is never authoritative — it may not decide a contract, a gate or an acceptance.
+        ...(listed.derivedRelationsScope !== undefined
+          ? { derivedRelationsScope: compactDerivedRelationScope(listed.derivedRelationsScope) }
+          : {}),
       };
     }
 
@@ -956,13 +1181,15 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
           ? args.targetId
           : (typeof args.remote === 'string' ? `host:${args.remote}` : undefined);
         const { target, targetId } = await resolveCoordinatorTarget(requestedTargetId);
-        const binding = compactRow(target?.binding);
-        const fixedRole = Boolean(target && (target.kind === 'resident_agent' || target.roleId || binding.roleId || binding.loadRole));
+        validateDispatchTargetInputs(target, args);
+        const { fixedCwd, fixedPreset } = targetBindingFacts(target);
+        const scope = dispatchClientRequestScope(args);
+        const clientRequestId = resolveStableClientRequestId(sessionId, scope, typeof args.clientRequestId === 'string' ? args.clientRequestId : undefined);
         const params: Record<string, unknown> = {
           originSessionId: sessionId,
           targetId,
           initiatedBy: coach,
-          clientRequestId: typeof args.clientRequestId === 'string' ? args.clientRequestId : `coordinator:${randomUUID()}`,
+          clientRequestId,
           ...(args.todoId !== undefined ? { todoId: args.todoId } : {}),
           ...(args.todo !== undefined ? { todo: args.todo } : {}),
           ...(args.todoIds !== undefined ? { todoIds: args.todoIds } : {}),
@@ -970,9 +1197,9 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
           ...(args.expectedBoardRevision !== undefined ? { expectedBoardRevision: args.expectedBoardRevision } : {}),
           ...(args.expectedTodoRevision !== undefined ? { expectedTodoRevision: args.expectedTodoRevision } : {}),
         };
-        if (args.cwd !== undefined && !fixedRole && !binding.cwd) params.cwd = args.cwd;
-        if (args.agentPreset !== undefined && !fixedRole) params.agentPreset = args.agentPreset;
-        for (const key of ['sandboxMode', 'isolation', 'isolationMerge', 'readOnlyPaths', 'deliveryMode', 'routingRoleId', 'routingSlot', 'peerJobId', 'purpose'] as const) {
+        if (args.cwd !== undefined && !fixedCwd) params.cwd = args.cwd;
+        if (args.agentPreset !== undefined && !fixedPreset) params.agentPreset = args.agentPreset;
+        for (const key of ['optionMode', 'selectedOptions', 'sandboxMode', 'isolation', 'isolationMerge', 'readOnlyPaths', 'deliveryMode', 'routingRoleId', 'routingSlot', 'peerJobId', 'purpose'] as const) {
           if (args[key] !== undefined) params[key] = args[key];
         }
         if (typeof args.prompt === 'string' && args.prompt.trim()) params.prompt = args.prompt.trim();
@@ -980,10 +1207,17 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
         if (typeof args.title === 'string' && args.title.trim()) params.title = args.title.trim();
         if (typeof args.replacesJobId === 'string') params.replacesJobId = args.replacesJobId;
         const view = compactRow(await invokeGateway('async_todo_dispatch', params));
-        return {
+        clearStableClientRequestId(sessionId, scope);
+        return enrichProfileDispatchResult({
           jobId: view.jobId, attemptId: view.attemptId, executionStatus: view.executionStatus, targetId: view.targetId ?? targetId,
           traceId: view.traceId ?? view.jobId, boardRevision: view.boardRevision ?? 0,
           todoBindings: Array.isArray(view.todoBindings) ? view.todoBindings : [],
+          ...(view.awaitingOptions === true ? { awaitingOptions: true } : {}),
+          ...(view.optionSelection ? { optionSelection: view.optionSelection } : {}),
+          ...(view.started === true ? { started: true } : {}),
+          ...(view.optionSource ? { optionSource: view.optionSource } : {}),
+          ...(view.appliedOptions ? { appliedOptions: view.appliedOptions } : {}),
+          ...(view.notice ? { notice: view.notice } : {}),
           ...(view.isolation ? { isolation: view.isolation } : {}),
           ...(view.taskId ? { taskId: view.taskId } : {}),
           ...(view.sessionId ? { sessionId: view.sessionId } : {}),
@@ -992,20 +1226,39 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
           ...(args.isolation !== undefined ? { isolationMode: args.isolation } : {}),
           ...(args.isolationMerge !== undefined ? { isolationMergeMode: args.isolationMerge } : {}),
           ...(args.readOnlyPaths !== undefined ? { readOnlyPaths: args.readOnlyPaths } : {}),
-        };
+        }, clientRequestId);
       }
       if (action === 'continue') {
+        const scope = continueClientRequestScope(String(args.jobId));
+        const clientRequestId = resolveStableClientRequestId(sessionId, scope, typeof args.clientRequestId === 'string' ? args.clientRequestId : undefined);
+        const continueInput: Record<string, unknown> = {
+          ...(args.prompt !== undefined ? { prompt: args.prompt } : {}),
+          ...(args.selectedOptions !== undefined ? { selectedOptions: args.selectedOptions } : {}),
+        };
         const view = compactRow(await invokeGateway('execution_continue', {
-          originSessionId: sessionId, jobId: args.jobId, input: { prompt: args.prompt },
-          clientRequestId: typeof args.clientRequestId === 'string' ? args.clientRequestId : `coordinator:${randomUUID()}`,
+          originSessionId: sessionId, jobId: args.jobId, input: continueInput,
+          clientRequestId,
           initiatedBy: coach, ...(args.deliveryMode !== undefined ? { deliveryMode: args.deliveryMode } : {}),
         }));
-        return { jobId: view.jobId, attemptId: view.attemptId, executionStatus: view.executionStatus, traceId: view.traceId ?? view.jobId };
+        clearStableClientRequestId(sessionId, scope);
+        return {
+          clientRequestId,
+          jobId: view.jobId, attemptId: view.attemptId, executionStatus: view.executionStatus, traceId: view.traceId ?? view.jobId,
+          ...(view.started === true ? { started: true } : {}),
+          ...(view.optionSource ? { optionSource: view.optionSource } : {}),
+          ...(view.appliedOptions ? { appliedOptions: view.appliedOptions } : {}),
+          ...(view.notice ? { notice: view.notice } : {}),
+          nextStep: ASYNC_TASK_NEXT_STEP_HINT,
+        };
       }
       if (action === 'query') {
-        if (typeof args.jobId === 'string') {
+        if (typeof args.jobId === 'string' || typeof args.clientRequestId === 'string') {
           const includeAttempts = args.includeAttempts === true, includePrompt = args.includePrompt === true;
-          const view = compactRow(await invokeGateway('execution_get', { originSessionId: sessionId, jobId: args.jobId }));
+          const view = compactRow(await invokeGateway('execution_get', {
+            originSessionId: sessionId,
+            ...(typeof args.jobId === 'string' ? { jobId: args.jobId } : {}),
+            ...(typeof args.clientRequestId === 'string' ? { clientRequestId: args.clientRequestId } : {}),
+          }));
           const result = compactRow(view.result), acceptance = compactRow(view.businessAcceptance);
           const history = Array.isArray(view.acceptanceHistory) ? view.acceptanceHistory : [];
           const latestAcceptance = Object.keys(acceptance).length ? acceptance : (history.at(-1) as Record<string, unknown> | undefined);
@@ -1026,6 +1279,12 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
             updatedAt: view.updatedAt, resultSummary: view.resultSummary ?? result.resultSummary ?? '',
             resultArtifacts: Array.isArray(result.resultArtifacts) ? result.resultArtifacts : (Array.isArray(view.artifactLinks) ? view.artifactLinks : []),
             ...(view.isolation ? { isolation: view.isolation } : {}),
+            ...(view.awaitingOptions === true ? {
+              awaitingOptions: true,
+              displayState: view.displayState ?? 'awaiting_options_confirmation',
+              ...(view.nextStep ? { nextStep: view.nextStep } : {}),
+            } : {}),
+            ...(view.optionSelection ? { optionSelection: view.optionSelection } : {}),
             ...(view.atomicTaskReceipt ? { atomicTaskReceipt: view.atomicTaskReceipt } : {}),
             ...(view.atomicTaskGate ? { atomicTaskGate: view.atomicTaskGate } : {}),
             ...(Array.isArray(view.suggestedNextSteps) ? { suggestedNextSteps: view.suggestedNextSteps } : {}),
@@ -1036,6 +1295,7 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
             ...(latestAcceptance ? { latestAcceptance } : {}),
             ...(asyncTodo ? { asyncTodo } : {}),
             ...(view.error ? { error: view.error } : {}),
+            ...(view.pollingReminder !== undefined ? { pollingReminder: view.pollingReminder } : {}),
             ...(includeAttempts ? { attempts: attempts.map(item => {
               const row = compactRow(item);
               return { attemptId: row.attemptId, executionStatus: row.executionStatus, submissionStatus: row.submissionStatus, phase: row.phase,
@@ -1055,7 +1315,7 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
         const rows = await Promise.all(jobs.map(async raw => {
           const job = compactRow(raw);
           let detail: Record<string, unknown> = {};
-          try { detail = compactRow(await invokeGateway('execution_get', { originSessionId: sessionId, jobId: job.jobId })); }
+          try { detail = compactRow(await invokeGateway('execution_get', { originSessionId: sessionId, jobId: job.jobId }, { bypassPollingGuard: true })); }
           catch { detail = {}; }
           return {
             jobId: job.jobId, title: job.title ?? '', executionStatus: job.executionStatus, targetId: job.targetId, updatedAt: job.updatedAt,
@@ -1079,7 +1339,9 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
         const recorded = requested === 'rejected' ? 'changes_requested' : requested;
         const note = typeof args.note === 'string' ? args.note : '';
         const explicitTodoId = typeof args.todoId === 'string' ? args.todoId : undefined;
-        const jobView = compactRow(await invokeGateway('execution_get', { originSessionId: sessionId, jobId: args.jobId }));
+        // Review is a write path that only needs the current persisted revision/digest; never let a
+        // courtesy task-query window make this internal read see an older snapshot.
+        const jobView = compactRow(await invokeGateway('execution_get', { originSessionId: sessionId, jobId: args.jobId }, { bypassPollingGuard: true }));
         const boundTodoIds = profileBoundTodoIds(jobView);
         const queueJob = typeof jobView.asyncTodoQueueId === 'string';
         const hasBoundAsyncTodo = typeof jobView.asyncTodoId === 'string';
@@ -1307,6 +1569,9 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
         : { result: data };
       return { content: [{ type: 'text', text: JSON.stringify(data) }], structuredContent: structured };
     } catch (error) {
+      if (error instanceof CoordinatorInvokeUnknown) {
+        return { content: [{ type: 'text', text: JSON.stringify(error.outcome) }], structuredContent: error.outcome };
+      }
       const message = formatError(error);
       return { content: [{ type: 'text', text: message }], structuredContent: { error: message }, isError: true };
     }

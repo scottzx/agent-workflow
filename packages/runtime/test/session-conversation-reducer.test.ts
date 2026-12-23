@@ -227,6 +227,30 @@ test("lossless metadata updates preserve normalization without claiming a messag
   assert.notEqual(stateClone?.config_options, state.config_options);
 });
 
+test("available_commands_update keeps the advertised input hint for each command", () => {
+  const conversation = createConversation(TIMESTAMP);
+  const state: SessionAcpxState = {};
+  applyUpdate(
+    conversation,
+    {
+      sessionUpdate: "available_commands_update",
+      availableCommands: [
+        { name: "plan", description: "Plan", input: { hint: "  [off|message]  " } },
+        { name: "review", description: "Review", input: null },
+        { name: "empty-hint", description: "Empty", input: { hint: "   " } },
+      ],
+    },
+    "explicit-user-id",
+    state,
+  );
+  assert.deepEqual(state.available_commands, [
+    { name: "plan", description: "Plan", has_input: true, input_hint: "[off|message]" },
+    { name: "review", description: "Review", has_input: false },
+    { name: "empty-hint", description: "Empty", has_input: true },
+  ]);
+  assert.deepEqual(cloneSessionAcpxState(state)?.available_commands, state.available_commands);
+});
+
 for (const sessionUpdate of ["agent_message_chunk", "agent_thought_chunk"] as const) {
   test(`lossless ${sessionUpdate} keeps complete chunks while runtime trims each operation`, () => {
     const lossless = createConversation(TIMESTAMP);

@@ -25,8 +25,9 @@ const run = (gateway, name, args, context = ctx) => runCoordinatorTool(gateway, 
 
 function fakeGateway(handlers) {
   const calls = [];
-  return { calls, invoke: async (method, params) => {
-    calls.push({ method, params: JSON.parse(JSON.stringify(params ?? {})) });
+  return { calls, invoke: async (method, params, options) => {
+    calls.push({ method, params: JSON.parse(JSON.stringify(params ?? {})),
+      ...(options !== undefined ? { options: JSON.parse(JSON.stringify(options)) } : {}) });
     const handler = handlers[method];
     if (handler === undefined) throw new Error(`unexpected gateway method: ${method}`);
     return typeof handler === 'function' ? handler(params) : handler;
@@ -41,6 +42,27 @@ test('the contract names exactly 5 unified tools; every MCP schema is closed and
     assert.equal(tool.inputSchema.additionalProperties, false);
     assert.equal('originSessionId' in tool.inputSchema.properties, false);
   }
+});
+
+test('task description front-loads optionMode/selectedOptions exclusivity and the select -> input_required -> continue path', () => {
+  const mcp = coordinatorMcpTools();
+  const task = mcp.find(tool => tool.name === 'task');
+  assert.ok(task);
+  assert.match(task.description, /optionMode="select" 与 selectedOptions 互斥/);
+  assert.match(task.description, /不得同时传/);
+  assert.match(task.description, /input_required/);
+  assert.match(task.description, /awaitingOptions=true/);
+  assert.match(task.description, /task\(action="continue", jobId=\.\.\., selectedOptions=\.\.\.\)/);
+  assert.match(task.description, /省略 selectedOptions 等价于确认当前默认配置/);
+  assert.ok(task.description.indexOf('optionMode="select"') < task.description.indexOf('action="dispatch" 派发新任务'));
+
+  const optionMode = task.inputSchema.properties.optionMode.description;
+  const selectedOptions = task.inputSchema.properties.selectedOptions.description;
+  assert.match(optionMode, /与 selectedOptions 互斥/);
+  assert.match(optionMode, /awaitingOptions=true/);
+  assert.match(optionMode, /continue \+ selectedOptions/);
+  assert.match(selectedOptions, /continue 确认选参结果/);
+  assert.match(selectedOptions, /与 dispatch 的 optionMode="select" 互斥/);
 });
 
 test('strict validator rejects originSessionId, unknown tools/keys, bare prompt dispatch and invalid goals', () => {
@@ -70,16 +92,32 @@ test('strict validator rejects originSessionId, unknown tools/keys, bare prompt 
     assert.equal(r2.ok, false, `goal "${badGoal}" must be rejected on todo update`);
   }
 
-  // Valid inline todo + optional supplement prompt passes.
+  // Omitting explicit optionMode on dispatch is refused.
+  const noOpt = validateCoordinatorArguments('task', { action: 'dispatch', todoId: 'todo-1' });
+  assert.equal(noOpt.ok, false);
+  assert.match(noOpt.error, /optionMode/);
+
+  // Valid inline todo + explicit optionMode + optional supplement prompt passes.
   assert.equal(validateCoordinatorArguments('task', {
     action: 'dispatch',
+    optionMode: 'last',
     todo: { todoId: 'cr-1', title: '只读审查', goal: '对 PR #154 执行只读代码审查并输出分级结论' },
     prompt: '补充背景上下文',
   }).ok, true);
 
-  // Valid board todoId / todoIds passes.
-  assert.equal(validateCoordinatorArguments('task', { action: 'dispatch', todoId: 'todo-1' }).ok, true);
-  assert.equal(validateCoordinatorArguments('task', { action: 'dispatch', todoIds: ['todo-1', 'todo-2'] }).ok, true);
+  // Valid board todoId / todoIds + explicit optionMode passes.
+  assert.equal(validateCoordinatorArguments('task', { action: 'dispatch', optionMode: 'last', todoId: 'todo-1' }).ok, true);
+  assert.equal(validateCoordinatorArguments('task', { action: 'dispatch', optionMode: 'select', todoIds: ['todo-1', 'todo-2'] }).ok, true);
+
+  // optionMode="select" + selectedOptions is refused; the default-confirm shape still passes.
+  const selectWithOptions = validateCoordinatorArguments('task', {
+    action: 'dispatch', optionMode: 'select', todoId: 'todo-1', selectedOptions: { kind: 'standard', confirmDefault: true },
+  });
+  assert.equal(selectWithOptions.ok, false);
+  assert.match(selectWithOptions.error, /optionMode="select" cannot be combined with selectedOptions/);
+  assert.equal(validateCoordinatorArguments('task', {
+    action: 'continue', jobId: 'job-1', selectedOptions: { kind: 'standard', confirmDefault: true },
+  }).ok, true);
 });
 
 test('todo(list/update) speaks private RPCs and enforces delete-only shape', async () => {
@@ -107,9 +145,10 @@ test('task(dispatch) binds once, supports todoId/todo/todoIds/todos + remote nor
     ] },
     async_todo_dispatch: p => ({ jobId: 'job-1', attemptId: 'att-1', executionStatus: 'submitted', targetId: p.targetId, boardRevision: 4, todoBindings: [{ todoId: 'cr-1', jobId: 'job-1' }] }),
   });
-  // Auto-select unique agent_host + inline todo
+  // Auto-select unique agent_host + inline todo + explicit optionMode
   const r1 = await run(gw, 'task', {
     action: 'dispatch',
+    optionMode: 'last',
     todo: { todoId: 'cr-1', title: 'CR', goal: '审查工作台前端交互改造并检查安全边界' },
     sandboxMode: 'read-only',
   });
@@ -119,7 +158,7 @@ test('task(dispatch) binds once, supports todoId/todo/todoIds/todos + remote nor
 
   // Second dispatch reuses binding; fixed role strips cwd/agentPreset
   await run(gw, 'task', {
-    action: 'dispatch', targetId: 'role:fixed', todoId: 'todo-9', cwd: '/evil', agentPreset: 'other',
+    action: 'dispatch', optionMode: 'last', targetId: 'role:fixed', todoId: 'todo-9', cwd: '/evil', agentPreset: 'other',
   });
   assert.equal(gw.calls.filter(c => c.method === 'session_bind').length, 1);
   const fixedCall = gw.calls.at(-1);
@@ -128,9 +167,51 @@ test('task(dispatch) binds once, supports todoId/todo/todoIds/todos + remote nor
   assert.equal('agentPreset' in fixedCall.params, false);
 
   // remote normalizes to host:<remote>
-  await run(gw, 'task', { action: 'dispatch', remote: 'scott-mac-dsh', todoIds: ['todo-1', 'todo-2'] });
+  await run(gw, 'task', { action: 'dispatch', optionMode: 'select', remote: 'scott-mac-dsh', todoIds: ['todo-1', 'todo-2'] });
   assert.equal(gw.calls.at(-1).params.targetId, 'host:scott-mac-dsh');
+  assert.equal(gw.calls.at(-1).params.optionMode, 'select');
   assert.deepEqual(gw.calls.at(-1).params.todoIds, ['todo-1', 'todo-2']);
+});
+
+test('task(dispatch/continue) adds the compact async nextStep hint; the description carries the short wake reminder', async () => {
+  resetCoordinatorBindingCache();
+  const gw = fakeGateway({
+    session_bind: { ok: true },
+    execution_target_list: { targets: [{ targetId: 'host-1', kind: 'agent_host', enabled: true }] },
+    async_todo_dispatch: p => ({ jobId: 'job-hint', attemptId: 'att-1', executionStatus: 'submitted', targetId: p.targetId, boardRevision: 1, todoBindings: [] }),
+    execution_continue: () => ({ jobId: 'job-hint', attemptId: 'att-2', executionStatus: 'submitted' }),
+    execution_get: () => ({ jobId: 'job-hint', sourceId: 'src-1', executionStatus: 'working', targetId: 'host-1', updatedAt: '2026-12-17T00:00:00Z', result: {}, attempts: [] }),
+  });
+  const dispatched = await run(gw, 'task', { action: 'dispatch', optionMode: 'last', todoId: 'todo-1' });
+  const hint = dispatched.nextStep;
+  assert.equal(typeof hint, 'string');
+  assert.ok(hint.length <= 160, 'the async hint stays compact');
+  assert.match(hint, /任务已异步派发/);
+  assert.match(hint, /续派/);
+  assert.match(hint, /立即结束当前 turn/);
+  assert.match(hint, /等待系统自动推送/);
+  assert.match(hint, /禁止在同一 turn 内轮询/);
+  assert.match(hint, /task\(action="query"\)/);
+  assert.match(hint, /observe\(action="telemetry"\)/);
+  assert.match(hint, /conversation_inbox/);
+  // Additive only: every pre-existing dispatch field stays unchanged.
+  assert.equal(dispatched.jobId, 'job-hint');
+  assert.equal(dispatched.attemptId, 'att-1');
+  assert.equal(dispatched.executionStatus, 'submitted');
+  assert.equal(dispatched.boardRevision, 1);
+
+  const continued = await run(gw, 'task', { action: 'continue', jobId: 'job-hint', prompt: '继续' });
+  assert.equal(continued.nextStep, hint, 'continue uses the same compact async hint');
+  assert.equal(continued.jobId, 'job-hint');
+  assert.equal(continued.attemptId, 'att-2');
+
+  const queried = await run(gw, 'task', { action: 'query', jobId: 'job-hint' });
+  assert.equal('nextStep' in queried, false, 'query results keep their old shape');
+
+  const description = COORDINATOR_TOOLS.find(tool => tool.name === 'task').description;
+  assert.match(description, /dispatch\/continue 成功后立即结束当前 turn/);
+  assert.match(description, /等待系统自动推送/);
+  assert.match(description, /禁止同 turn 轮询/);
 });
 
 test('task(query / continue / review / cancel / ack) executes compact projections', async () => {
@@ -143,6 +224,7 @@ test('task(query / continue / review / cancel / ack) executes compact projection
     async_todo_get: () => ({ item: { todoId: 'todo-1', title: 'T', lifecycle: 'active', advancePolicy: 'coordinator', submitMode: 'turn_end', dependsOn: [], order: 0, todoRevision: 1, jobs: [], reviews: [] } }),
     execution_list: () => ({ total: 1, jobs: [{ jobId: 'job-1', title: 'T', executionStatus: 'completed', targetId: 'host-1', updatedAt: '2026-12-17T00:00:00Z' }] }),
     execution_continue: () => ({ jobId: 'job-1', attemptId: 'att-2', executionStatus: 'submitted' }),
+    async_todo_review: () => ({ review: { reviewStatus: 'accepted', recordedAt: '2026-12-17T00:01:00Z' }, awaitingPerson: false }),
     execution_cancel: () => ({ jobId: 'job-1', executionStatus: 'canceled' }),
     remote_agent_ack: () => ({ acknowledged: true }),
   });
@@ -153,10 +235,42 @@ test('task(query / continue / review / cancel / ack) executes compact projection
   assert.equal(list.total, 1);
   const cont = await run(gw, 'task', { action: 'continue', jobId: 'job-1', prompt: '补充边界测试' });
   assert.equal(cont.attemptId, 'att-2');
+  const rev = await run(gw, 'task', { action: 'review', jobId: 'job-1', reviewStatus: 'accepted', note: 'LGTM' });
+  assert.equal(rev.reviewStatus, 'accepted');
+  assert.equal(rev.todoId, 'todo-1');
   const can = await run(gw, 'task', { action: 'cancel', jobId: 'job-1', cascade: true });
   assert.equal(can.cancelled, true);
   const ack = await run(gw, 'task', { action: 'ack', noticeId: 'n-1' });
   assert.equal(ack.acknowledged, true);
+  // The explicit single-task query is guardable, while the list's per-row detail read and the
+  // review's internal current-view read opt out so they never consume/miss the 30s task window.
+  const gets = gw.calls.filter(call => call.method === 'execution_get');
+  assert.equal(gets[0].options, undefined);
+  assert.equal(gets[1].options?.bypassPollingGuard, true);
+  assert.equal(gets[2].options?.bypassPollingGuard, true);
+});
+
+test('task(query) forwards the gateway pollingReminder additively and keeps the full current view', async () => {
+  const reminder = { throttled: true, windowMs: 30000, retryAfterMs: 25000,
+    message: 'A2A 任务可以异步执行，不阻塞调用方；任务完成后系统会主动提醒。' };
+  const view = {
+    jobId: 'job-poll', sourceId: 'src-1', title: 'Polling task', targetId: 'host-1', executionStatus: 'working',
+    currentAttemptId: 'att-1', updatedAt: '2026-12-17T00:00:00Z', resultSummary: 'still working', resultArtifacts: [],
+    attempts: [], pollingReminder: reminder,
+  };
+  const gw = fakeGateway({ execution_get: () => view });
+  const detail = await run(gw, 'task', { action: 'query', jobId: 'job-poll' });
+  assert.equal(detail.jobId, 'job-poll');
+  assert.equal(detail.executionStatus, 'working');
+  assert.equal(detail.resultSummary, 'still working');
+  assert.deepEqual(detail.pollingReminder, reminder);
+  assert.equal(gw.calls.length, 1);
+  assert.equal(gw.calls[0].method, 'execution_get');
+
+  // Old gateway views without the additive field keep their exact old projection (no undefined leak).
+  const legacy = fakeGateway({ execution_get: () => ({ ...view, pollingReminder: undefined }) });
+  const oldDetail = await run(legacy, 'task', { action: 'query', jobId: 'job-poll' });
+  assert.equal('pollingReminder' in oldDetail, false);
 });
 
 test('task(review) auto-routes a single horizontal Todo and refuses to guess queues', async () => {

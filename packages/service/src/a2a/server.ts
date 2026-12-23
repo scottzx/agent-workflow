@@ -1,7 +1,7 @@
 /** Node HTTP A2A transport reusable by DSH and standalone hosts. */
 import { createHash, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { AgentCard, SSE_HEADERS, TaskState, formatSSEEvent, type CancelTaskRequest, type Message, type SendMessageRequest, type StreamResponse, type Task, type TaskPushNotificationConfig } from '@a2a-js/sdk';
+import { AgentCard, SSE_HEADERS, Task, TaskState, formatSSEEvent, type CancelTaskRequest, type Message, type SendMessageRequest, type StreamResponse, type TaskPushNotificationConfig } from '@a2a-js/sdk';
 import { PushNotificationNotSupportedError, RequestMalformedError, UnsupportedOperationError } from '@a2a-js/sdk/errors';
 import { DefaultExecutionEventBusManager, DefaultRequestHandler, JsonRpcTransportHandler, ServerCallContext, V1PushNotificationSerializer, resolveUserScope, validateVersion, type PushNotificationSender } from '@a2a-js/sdk/server';
 import { A2ASessionExecutor, parseA2AInput, validateA2AExecutionOptions, type A2AExecutionOptions } from './executor.js';
@@ -243,6 +243,27 @@ export async function createA2AServer(options: A2AServerOptions): Promise<{
     const authorization = req.headers.authorization;
     if (!authorization?.startsWith('Bearer ') || !timingSafeEqual(tokenHash, createHash('sha256').update(authorization.slice(7)).digest())) {
       res.writeHead(401, { 'WWW-Authenticate': 'Bearer', 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: 'Unauthorized' })); return;
+    }
+    let parsedUrl: URL | undefined;
+    try { parsedUrl = new URL(req.url ?? '/', 'http://localhost'); } catch { parsedUrl = undefined; }
+    // Read-only lookup by gateway attemptId (and optional jobId guard) so a gateway whose
+    // sendMessage timed out into `submission_unknown` can deterministically claim an accepted Task.
+    if (parsedUrl?.pathname === `${path}/tasks/lookup`) {
+      if (req.method !== 'GET') { res.writeHead(405, { Allow: 'GET' }); res.end(); return; }
+      const attemptId = parsedUrl.searchParams.get('attemptId')?.trim() ?? '';
+      const jobIdParam = parsedUrl.searchParams.get('jobId');
+      const jobId = jobIdParam !== null ? jobIdParam.trim() : undefined;
+      if (!attemptId || attemptId.length > 512 || attemptId.includes('\0')
+        || (jobIdParam !== null && (!jobId || jobId.length > 512 || jobId.includes('\0')))) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'invalid-lookup-request' }));
+        return;
+      }
+      const context = new ServerCallContext({ requestedVersion: '1.0', user: { isAuthenticated: true, userName: 'dsh-a2a' } });
+      const task = store.findTaskByAttempt(attemptId, context, jobId ? { jobId } : undefined);
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify(task ? { found: true, task: Task.toJSON(task) } : { found: false }));
+      return;
     }
     if (req.method !== 'POST') { res.writeHead(405, { Allow: 'POST' }); res.end(); return; }
     // A host extension with the same credential boundary as execution. Probing

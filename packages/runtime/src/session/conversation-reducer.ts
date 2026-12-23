@@ -68,10 +68,13 @@ function normalizeAvailableCommand(value: unknown): SessionAvailableCommand | un
     return undefined;
   }
   const description = trimmedString(record.description);
+  const input = asRecord(record.input);
+  const inputHint = input ? trimmedString(input.hint) : undefined;
   return {
     name,
     ...(description ? { description } : {}),
     has_input: record.input != null,
+    ...(inputHint ? { input_hint: inputHint } : {}),
   };
 }
 

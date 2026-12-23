@@ -4,6 +4,12 @@ import { acpTaskService, AcpTaskApiError } from './api';
 import type { AcpProcessQuestion, AcpProcessRequest } from './types';
 import { LazyMd as Md } from './lazy-panels';
 import { text } from './ui';
+import {
+    buildAnswerPayload,
+    formatAnswerForDisplay,
+    inferOtherOptionLabel,
+    isQuestionAnswered,
+} from '../../src/execution/process-answer-view.js';
 
 const statusLabel = (status: string) =>
     ({
@@ -26,55 +32,51 @@ function answerError(error: unknown): string {
 function QuestionFields({
     question,
     value,
+    otherText,
     onChange,
+    onOtherText,
 }: {
     question: AcpProcessQuestion;
     value: string | string[] | undefined;
+    otherText: string | undefined;
     onChange: (next: string | string[]) => void;
+    onOtherText: (next: string) => void;
 }) {
-    if (question.options?.length && question.multiSelect) {
-        const selected = Array.isArray(value) ? value : [];
-        return (
-            <div>
-                {question.options.map(option => (
-                    <label key={option.label}>
-                        <input
-                            type="checkbox"
-                            checked={selected.includes(option.label)}
-                            onChange={event => {
-                                const next = new Set(selected);
-                                if (event.currentTarget.checked) next.add(option.label);
-                                else next.delete(option.label);
-                                onChange([...next]);
-                            }}
-                        />
-                        {option.label}
-                        {option.description && <small>{option.description}</small>}
-                    </label>
-                ))}
-            </div>
-        );
+    if (!question.options?.length) {
+        return <textarea value={typeof value === 'string' ? value : ''} onInput={event => onChange(event.currentTarget.value)} />;
     }
-    if (question.options?.length) {
-        return (
-            <div>
-                {question.options.map(option => (
-                    <label key={option.label}>
-                        <input
-                            type="radio"
-                            name={question.id}
-                            checked={value === option.label}
-                            onChange={() => onChange(option.label)}
-                        />
-                        {option.label}
-                        {option.description && <small>{option.description}</small>}
-                    </label>
-                ))}
-            </div>
-        );
-    }
+    const otherOptionLabel = inferOtherOptionLabel(question);
+    const selected = Array.isArray(value) ? value : [];
     return (
-        <textarea value={typeof value === 'string' ? value : ''} onInput={event => onChange(event.currentTarget.value)} />
+        <div>
+            {question.options.map(option => (
+                <label key={option.label}>
+                    <input
+                        type={question.multiSelect ? 'checkbox' : 'radio'}
+                        name={question.id}
+                        checked={question.multiSelect ? selected.includes(option.label) : value === option.label}
+                        onChange={event => {
+                            if (!question.multiSelect) { onChange(option.label); return; }
+                            const next = new Set(selected);
+                            if (event.currentTarget.checked) next.add(option.label);
+                            else next.delete(option.label);
+                            onChange([...next]);
+                        }}
+                    />
+                    {option.label}
+                    {option.description && <small>{option.description}</small>}
+                </label>
+            ))}
+            <textarea
+                class="acp-question-other"
+                maxLength={8000}
+                placeholder={otherOptionLabel
+                    ? text(`补充说明（选择「${otherOptionLabel}」时必填）`, `Details (required when “${otherOptionLabel}” is selected)`)
+                    : text('补充说明（可选）', 'Additional details (optional)')}
+                value={otherText ?? ''}
+                onInput={event => onOtherText(event.currentTarget.value)}
+            />
+        </div>
     );
 }
 
@@ -93,6 +95,7 @@ export function ProcessRequestPanel({
 }) {
     const items = requests ?? [];
     const [answers, setAnswers] = useState<Record<string, Record<string, string | string[]>>>({});
+    const [otherTexts, setOtherTexts] = useState<Record<string, Record<string, string>>>({});
     const [notes, setNotes] = useState<Record<string, string>>({});
     const [busyId, setBusyId] = useState('');
     const [error, setError] = useState('');
@@ -112,13 +115,16 @@ export function ProcessRequestPanel({
         setBusyId(request.requestId);
         setError('');
         try {
+            const payload = withAnswers
+                ? buildAnswerPayload(request.questions ?? [], answers[request.requestId] ?? {}, otherTexts[request.requestId] ?? {})
+                : undefined;
             await acpTaskService.answerProcessRequest(jobId, request.requestId, {
                 clientRequestId: clientRequestId(request.requestId),
                 outcome,
                 /** The card remembers the attempt it belongs to; a stale tap is refused rather than answered. */
                 expectedAttemptId: request.attemptId,
                 ...(ticketRound !== undefined ? { expectedRound: ticketRound } : {}),
-                ...(withAnswers ? { answers: answers[request.requestId] ?? {} } : {}),
+                ...(payload ? { answers: payload.answers, answerDetails: payload.answerDetails } : {}),
                 ...(note ? { note } : {}),
                 ...(stopTask ? { stopTask: true as const } : {}),
             });
@@ -137,8 +143,9 @@ export function ProcessRequestPanel({
                 const ready =
                     request.kind !== 'question' ||
                     (request.questions ?? []).every(question => {
-                        const value = answers[request.requestId]?.[question.question];
-                        return Array.isArray(value) ? value.length > 0 : Boolean(value && value.trim());
+                        // A blank free-text answer is not an answer: the shared rule trims the value, so a
+                        // whitespace-only reply keeps the submit button disabled instead of failing later.
+                        return isQuestionAnswered(question, answers[request.requestId]?.[question.question], otherTexts[request.requestId]?.[question.question]);
                     });
                 return (
                     <article key={request.requestId} class="acp-process-request">
@@ -169,8 +176,15 @@ export function ProcessRequestPanel({
                                     <QuestionFields
                                         question={question}
                                         value={answers[request.requestId]?.[question.question]}
+                                        otherText={otherTexts[request.requestId]?.[question.question]}
                                         onChange={next =>
                                             setAnswers(current => ({
+                                                ...current,
+                                                [request.requestId]: { ...current[request.requestId], [question.question]: next },
+                                            }))
+                                        }
+                                        onOtherText={next =>
+                                            setOtherTexts(current => ({
                                                 ...current,
                                                 [request.requestId]: { ...current[request.requestId], [question.question]: next },
                                             }))
@@ -249,10 +263,19 @@ export function ProcessRequestPanel({
                         {!request.canAnswer && (
                             <small>
                                 {statusLabel(request.status)}
+                                {request.kind === 'question' && (request.questions ?? []).map(question => {
+                                    const shown = formatAnswerForDisplay(
+                                        request.answer?.answerDetails?.[question.question] ?? request.answer?.answers?.[question.question],
+                                        { otherOptionLabel: inferOtherOptionLabel(question), options: question.options ?? [] },
+                                    );
+                                    return shown ? <span key={question.id}> · {text('已答', 'Answer')}：{shown}</span> : null;
+                                })}
                                 {request.kind === 'permission' && request.answer?.outcome === 'approved' && ` · ${text('已允许', 'Allowed')}`}
                                 {request.kind === 'permission' && request.answer?.outcome === 'rejected' &&
                                     ` · ${request.answer.stopTask ? text('已拒绝并停止任务', 'Rejected and stopped the task') : text('已拒绝', 'Rejected')}`}
                                 {request.answer?.decidedBy?.kind === 'coach' && ` · ${text('教练决定', 'Decided by the coach')}`}
+                                {request.answer?.decidedBy?.kind === 'policy' && ` · ${text('只读策略自动放行', 'Auto-allowed by the read-only policy')}`}
+                                {request.answer?.decidedBy?.kind === 'system' && ` · ${text('系统决定', 'Decided by the system')}`}
                                 {request.answer?.note && ` · ${request.answer.note}`}
                             </small>
                         )}

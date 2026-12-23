@@ -121,6 +121,7 @@ export async function mountDshA2A(ctx: Context, options: DshA2AOptions, stateDir
       routes.push(ctx.webServer.register({ kind: 'exact', path: `${server.path}/sessions/status`, auth: 'anonymous', handler: server.handler }));
       routes.push(ctx.webServer.register({ kind: 'exact', path: `${server.path}/sessions/delete`, auth: 'anonymous', handler: server.handler }));
       routes.push(ctx.webServer.register({ kind: 'exact', path: `${server.path}/artifacts/content`, auth: 'anonymous', handler: server.handler }));
+      routes.push(ctx.webServer.register({ kind: 'exact', path: `${server.path}/tasks/lookup`, auth: 'anonymous', handler: server.handler }));
       expose?.({ sessionTask: server.sessionTask, taskSession: server.taskSession, listSessions: server.listSessions, resubmit: server.resubmit });
     } catch (error) {
       failures.push(error);

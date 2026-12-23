@@ -7,6 +7,7 @@
  * release cleanly via Cordis disposers on unload or hot reload.
  */
 import type { McpServer } from '@agentclientprotocol/sdk';
+import { currentA2AExecution } from '@1agents/acp-service/a2a';
 
 /** Cordis service name provided unconditionally by `oneagents-acp`. */
 export const ACP_MCP_SERVICE_NAME = 'oneagentsAcpMcp';
@@ -65,6 +66,32 @@ export interface AcpMcpExecutionContext {
   readonly scope?: Readonly<Record<string, unknown>>;
 }
 
+/**
+ * Projects the live A2A execution binding for one DSH session into the read-only context shape
+ * shared with ACP MCP providers. Reads the same `currentA2AExecution` map that `AcpAdapter`
+ * consults during the `session/new` / `session/load` handshake, so consumers such as
+ * `dreammate-node` can lazily issue job-scoped `dmt_` tokens between handshakes.
+ * Returns `undefined` when no execution is active for the session.
+ */
+export function acpMcpExecutionContextForSession(
+  sessionId: string,
+  fallbackProjectRoot?: string,
+): AcpMcpExecutionContext | undefined {
+  const execution = currentA2AExecution(sessionId);
+  if (!execution) return undefined;
+  const projectRoot = execution.projectRoot ?? fallbackProjectRoot;
+  return Object.freeze({
+    jobId: execution.jobId,
+    attemptId: execution.attemptId,
+    traceId: execution.traceId ?? execution.jobId,
+    roleLayer: 'L3',
+    ...(execution.originSessionId ? { originSessionId: execution.originSessionId } : {}),
+    ...(execution.roleId ? { roleId: execution.roleId } : {}),
+    ...(execution.sandboxMode ? { sandboxMode: execution.sandboxMode } : {}),
+    ...(projectRoot !== undefined ? { projectRoot } : {}),
+  });
+}
+
 /** The conversation identity-anchor MCP server name; the built-in provider runs under this name. */
 export const CONVERSATION_MCP_SERVER_NAME = 'oneagents-conversation';
 
@@ -121,6 +148,16 @@ export interface AcpMcpProvider {
 export interface AcpMcpRegistry {
   /** Registers an MCP provider and returns an idempotent disposer. */
   register(provider: AcpMcpProvider): () => void;
+  /**
+   * Read-only lookup of the active A2A Worker execution bound to one DSH session.
+   * Mirrors the `execution` forwarded on the ACP session handshake so DSH tool execution
+   * can detect L3 context and issue job-scoped `dmt_` tokens between handshakes.
+   * Returns `undefined` when the session has no active execution and never mutates it.
+   * The returned context is a frozen snapshot: copy it before extending.
+   * When the binding did not record a `projectRoot`, the returned context omits that field
+   * (callers may fall back to the DSH session cwd, matching the handshake's `projectRoot ?? cwd`).
+   */
+  executionForSession?(sessionId: string): AcpMcpExecutionContext | undefined;
 }
 
 interface ProviderEntry {
@@ -232,7 +269,10 @@ export class AcpMcpServerRegistry {
 
   /** Public facade exposed to external DSH plugins via Cordis. */
   service(): AcpMcpRegistry {
-    return { register: provider => this.register(provider) };
+    return {
+      register: provider => this.register(provider),
+      executionForSession: sessionId => acpMcpExecutionContextForSession(sessionId),
+    };
   }
 
   /** Registers an external plugin provider. Returns an idempotent disposer. */

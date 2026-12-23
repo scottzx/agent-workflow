@@ -31,6 +31,7 @@ import {
 import { calibrateRubric, formatRubricCalibrationText, rubricCalibrationPath } from '../src/rsi/rubric.js';
 import { formatPairwiseRegressionText, pairwiseRegressionPath, runPairwiseRegression } from '../src/rsi/pairwise.js';
 import { computeRoleScorecard, formatScorecardText } from '../src/rsi/scorecard.js';
+import { EXECUTION_QUERY_POLLING_BYPASS_HEADER } from '../src/a2a/gateway.js';
 import { stampActor } from './ticket.js';
 
 const USAGE = `Usage: acp-service rsi run --role DIR --case ID --project REPO [options]
@@ -127,7 +128,10 @@ export function gatewayInvoke(url: string) {
   const endpoint = new URL('/invoke', url);
   return async (method: string, params: Record<string, unknown>) => {
     const response = await fetch(endpoint, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(60_000),
-      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ method, params: stampActor(method, params) }) });
+      // RSI's outline runs poll execution_get until a terminal state; it needs every read to refresh
+      // the job from the host even while the 30s courtesy window for agent task queries is open.
+      headers: { 'Content-Type': 'application/json', [EXECUTION_QUERY_POLLING_BYPASS_HEADER]: '1' },
+      body: JSON.stringify({ method, params: stampActor(method, params) }) });
     const data = await response.json() as Record<string, unknown>;
     if (!response.ok) {
       const readable = typeof data.message === 'string' && data.message.trim() ? data.message : data.error ?? response.status;

@@ -546,7 +546,7 @@ test("runtimeEventFromMessage surfaces cost and _meta.usage breakdown on usage_u
   );
 });
 
-test("runtimeEventFromMessage surfaces full availableCommands list with hasInput flag", () => {
+test("runtimeEventFromMessage surfaces full availableCommands list with hasInput and inputHint", () => {
   assert.deepEqual(
     eventFromSessionUpdate({
       sessionUpdate: "available_commands_update",
@@ -583,8 +583,36 @@ test("runtimeEventFromMessage surfaces full availableCommands list with hasInput
       tag: "available_commands_update",
       availableCommands: [
         { name: "/compact", description: "Compact the conversation", hasInput: false },
-        { name: "/search", description: "Search the workspace", hasInput: true },
+        {
+          name: "/search",
+          description: "Search the workspace",
+          hasInput: true,
+          inputHint: "query",
+        },
         { name: "/cost", hasInput: false },
+      ],
+    },
+  );
+});
+
+test("runtimeEventFromMessage trims inputHint and omits blank hints", () => {
+  assert.deepEqual(
+    eventFromSessionUpdate({
+      sessionUpdate: "available_commands_update",
+      availableCommands: [
+        { name: "deploy", description: "Deploy", input: { hint: "  target  " } },
+        { name: "noop", description: "No-op", input: { hint: "   " } },
+        { name: "bare", input: {} },
+      ],
+    }),
+    {
+      type: "status",
+      text: "available commands updated (3)",
+      tag: "available_commands_update",
+      availableCommands: [
+        { name: "deploy", description: "Deploy", hasInput: true, inputHint: "target" },
+        { name: "noop", description: "No-op", hasInput: true },
+        { name: "bare", hasInput: true },
       ],
     },
   );

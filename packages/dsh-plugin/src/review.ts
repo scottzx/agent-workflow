@@ -20,8 +20,9 @@ import { HANDOFF_PATH, HANDOFF_TOOLS, type HandoffTool } from './handoff-spec.js
 import { CONVERSATION_MCP_SERVER_NAME } from './mcp-registry.js';
 import { COORDINATOR_TOOL_NAMES, coordinatorMcpTools } from './coordinator-spec.js';
 import { ROLE_RULES_PATH, ROLE_RULES_TOOL, roleRulesArguments, type RoleRulesPhaseName } from './role-rules-spec.js';
-import { TICKET_PATH, TICKET_TOOLS, type TicketTool } from './ticket-spec.js';
+import { TICKET_PATH, TICKET_TOOL_SPECS, ticketMcpTools, validateTicketArguments, type TicketTool } from './ticket-spec.js';
 import { ROOM_MCP_TOOL_DEFS, ROOM_TOOL_NAMES } from './room-tools.js';
+import { DSH_TIMELINE_TOOL_NAMES, isDshTimelineToolName, type DshTimelineBridge, type McpBridgedToolDef } from './timeline-bridge.js';
 
 export const SUBMIT_TOOL = 'submit_to_review';
 export const SUBMIT_DESCRIPTION = '仅用于从 A2A 工作台接管的会话：用户明确确认成果没问题后调用，把本会话 A2A 任务的交付总结与作业目录 artifacts.json 清单中的产物重新提交回工作流，生成新的结果版本并进入业务验收。调用前先把产物写入作业目录并更新清单；用户未确认时不要调用。';
@@ -37,6 +38,8 @@ export const SESSION_BIND_PATH = '/1agents-acp/conversation/bind';
 export const COORDINATOR_MCP_PATH = '/1agents-acp/coordinator';
 /** Layer A room tools use their own authenticated loopback endpoint for the stdio fallback. */
 export const ROOM_MCP_PATH = '/1agents-acp/rooms';
+/** DSH host Timeline tools bridge endpoint for the stdio fallback (per-session HMAC authenticated). */
+export const TIMELINE_MCP_PATH = '/1agents-acp/timeline';
 /** The `oneagents-conversation` server name, re-exported so callers and tests share one source. */
 export { CONVERSATION_MCP_SERVER_NAME };
 const MCP_SCRIPT = fileURLToPath(new URL('./review-mcp.js', import.meta.url));
@@ -469,8 +472,7 @@ export const CORE_MCP_TOOLS = [
 
 /** Only visible while the session is running an A2A execution task. */
 export const A2A_MCP_TOOLS = [
-  ...TICKET_TOOLS.map(spec => ({ name: spec.name, description: spec.description,
-    inputSchema: { type: 'object', properties: spec.parameters, required: Object.keys(spec.parameters), additionalProperties: false } })),
+  ...ticketMcpTools(),
   ...HANDOFF_TOOLS.map(spec => ({ name: spec.name, description: spec.description,
     inputSchema: { type: 'object', properties: spec.parameters, required: Object.keys(spec.parameters), additionalProperties: false } })),
 ] as const;
@@ -512,6 +514,9 @@ export interface ReviewMcpHttpHandlers {
   hasA2AExecution?: (sessionId: string) => boolean;
   /** False on hosts with inbound A2A disabled; hides and rejects the A2A-only submit tool. */
   allowSubmit?: boolean;
+  /** Optional DSH Timeline bridge; exposes `timeline_*` tools only when enabled in the host session. */
+  listTimelineTools?: (sessionId: string) => readonly McpBridgedToolDef[];
+  runTimelineTool?: (sessionId: string, tool: string, args: Record<string, unknown>) => Promise<string>;
 }
 
 async function hostSecret(file: string): Promise<Buffer> {
@@ -589,6 +594,8 @@ export class ReviewHandBack {
     coordinator?: { url: string };
     /** Layer A rooms remain available while a task runs; the URL is injected whenever the host has rooms. */
     room?: { url: string };
+    /** Optional DSH Timeline loopback callback for the stdio fallback. */
+    timeline?: { url: string };
   } = {}): McpServer {
     const transport = options.transport ?? normalizeTransport(process.env.ONEAGENTS_REVIEW_MCP_TRANSPORT);
     const http = transport === 'http' || (transport === 'auto' && autoUsesHttp(options));
@@ -616,6 +623,7 @@ export class ReviewHandBack {
         { name: 'ONEAGENTS_SESSION_BIND_URL', value: new URL(SESSION_BIND_PATH, origin).href },
         ...(options.coordinator ? [{ name: 'ONEAGENTS_COORDINATOR_URL', value: options.coordinator.url }] : []),
         ...(options.room ? [{ name: 'ONEAGENTS_ROOM_URL', value: options.room.url }] : []),
+        ...(options.timeline ? [{ name: 'ONEAGENTS_TIMELINE_URL', value: options.timeline.url }] : []),
         { name: 'ONEAGENTS_REVIEW_SESSION', value: sessionId },
         { name: 'ONEAGENTS_REVIEW_TOKEN', value: this.token(sessionId) },
         { name: 'ONEAGENTS_SESSION_HOST', value: sessionHost },
@@ -658,9 +666,11 @@ export class ReviewHandBack {
     return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
       const reply = replier(res), call = await this.authorized(req, reply);
       if (!call) return;
-      const tool = TICKET_TOOLS.find(spec => spec.name === call.body.tool)?.name, args = call.body.arguments ?? {};
-      if (!tool || typeof args !== 'object' || Array.isArray(args)) return reply(400, { error: 'Unknown ticket tool or invalid arguments' });
-      try { reply(200, { text: await run(call.sessionId, tool, args as Record<string, unknown>) }); }
+      const tool = TICKET_TOOL_SPECS.find(spec => spec.name === call.body.tool)?.name;
+      if (!tool) return reply(400, { error: 'Unknown ticket tool or invalid arguments' });
+      const parsed = validateTicketArguments(tool, call.body.arguments ?? {});
+      if (!parsed.ok) return reply(400, { error: 'error' in parsed ? parsed.error : 'invalid arguments' });
+      try { reply(200, { text: await run(call.sessionId, tool, parsed.value) }); }
       catch (error) { reply(409, { error: error instanceof Error ? error.message : String(error) }); }
     };
   }
@@ -807,6 +817,28 @@ export class ReviewHandBack {
   }
 
   /**
+   * The stdio fallback's DSH Timeline bridge endpoint; same authenticated session boundary.
+   * `__timeline_list__` returns the session's live allowlisted `timeline_*` definitions (empty when
+   * DSH Timeline is disabled on the host); any other call executes one allowlisted Timeline tool.
+   */
+  timelineHandler(bridge: DshTimelineBridge) {
+    return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+      const reply = replier(res), call = await this.authorized(req, reply);
+      if (!call) return;
+      const tool = call.body.tool, args = call.body.arguments ?? {};
+      if (tool === '__timeline_list__') {
+        try { return reply(200, { text: JSON.stringify({ tools: bridge.listTools(call.sessionId) }) }); }
+        catch { return reply(200, { text: JSON.stringify({ tools: [] }) }); }
+      }
+      if (!isDshTimelineToolName(tool) || typeof args !== 'object' || args === null || Array.isArray(args)) {
+        return reply(400, { error: 'Unknown timeline tool or invalid arguments' });
+      }
+      try { reply(200, { text: await bridge.callTool(call.sessionId, tool, args as Record<string, unknown>) }); }
+      catch (error) { reply(409, { error: error instanceof Error ? error.message : String(error) }); }
+    };
+  }
+
+  /**
    * Stateless Streamable HTTP JSON-RPC endpoint for HTTP-capable ACP agents. Same security contract as the
    * loopback callbacks (`authorized`): POST only, loopback, no `Origin`, per-session HMAC bearer, 96 KiB cap.
    * Tool calls run in-process through the passed handlers — no second HTTP hop. Unknown methods (including an
@@ -858,14 +890,21 @@ export class ReviewHandBack {
         const coordinatorTools = allowedCoordinator.size > 0
           ? coordinatorMcpTools().filter(tool => allowedCoordinator.has(tool.name))
           : [];
-        return send({ tools: [...(a2aToolsVisible ? [...coreTools, ...A2A_MCP_TOOLS] : coreTools), ...coordinatorTools] });
+        let timelineTools: readonly McpBridgedToolDef[] = [];
+        if (handlers.listTimelineTools) {
+          try { timelineTools = handlers.listTimelineTools(sessionId); }
+          catch { timelineTools = []; }
+        }
+        return send({ tools: [...(a2aToolsVisible ? [...coreTools, ...A2A_MCP_TOOLS] : coreTools), ...coordinatorTools, ...timelineTools] });
       }
       if (method === 'tools/call') {
         const name = params.name;
         // Validate against the full catalogue so an old cached client that calls a hidden
         // ticket/handoff tool still gets the existing explicit error instead of a protocol fault.
         if (typeof name !== 'string'
-          || (!REVIEW_MCP_TOOLS.some(tool => tool.name === name) && !COORDINATOR_TOOL_NAMES.includes(name as never))) {
+          || (!REVIEW_MCP_TOOLS.some(tool => tool.name === name)
+            && !COORDINATOR_TOOL_NAMES.includes(name as never)
+            && !DSH_TIMELINE_TOOL_NAMES.includes(name as never))) {
           return fail(-32602, `Unknown tool: ${String(name)}`);
         }
         return send(await this.callHttpTool(sessionId, name, params.arguments, { handlers, defaultHost, origin }));
@@ -949,11 +988,19 @@ export class ReviewHandBack {
       try { return text(await handlers.runCoordinator(sessionId, name, (rawArgs ?? {}) as Record<string, unknown>)); }
       catch (error) { return failure(message(error)); }
     }
+    if (isDshTimelineToolName(name)) {
+      if (!handlers.runTimelineTool) return failure('DSH Timeline is not enabled on this host');
+      if (rawArgs !== undefined && (typeof rawArgs !== 'object' || rawArgs === null || Array.isArray(rawArgs))) return failure('arguments must be an object');
+      try { return text(await handlers.runTimelineTool(sessionId, name, (rawArgs ?? {}) as Record<string, unknown>)); }
+      catch (error) { return failure(message(error)); }
+    }
     const args = rawArgs ?? {};
     if (typeof args !== 'object' || Array.isArray(args)) return failure('arguments must be an object');
-    if (TICKET_TOOLS.some(spec => spec.name === name)) {
+    if (TICKET_TOOL_SPECS.some(spec => spec.name === name)) {
       if (!handlers.runTicket) return failure('This MCP server was started without its DSH session binding');
-      try { return text(await handlers.runTicket(sessionId, name as TicketTool, args as Record<string, unknown>)); }
+      const parsed = validateTicketArguments(name, args);
+      if (!parsed.ok) return failure('error' in parsed ? parsed.error : 'invalid arguments');
+      try { return text(await handlers.runTicket(sessionId, name as TicketTool, parsed.value)); }
       catch (error) { return failure(message(error)); }
     }
     if (HANDOFF_TOOLS.some(spec => spec.name === name)) {

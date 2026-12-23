@@ -15,6 +15,7 @@ import { a2aResultContractSchema, A2AResultValidationError, createA2AResultMetad
   type A2AHostUsage, type A2AResultContract, type A2AResultMetadata } from './result-metadata.js';
 import { CapacityGovernor, CapacityError, type CapacityOptions, type CapacityLease } from '../capacity.js';
 import { CapacityQueue } from '../capacity-queue.js';
+import { safeErrorCode, safeErrorText } from '../safe-error-summary.js';
 
 const FAILURE_MESSAGES: Record<NonNullable<A2ARunResult['failureReason']>, string> = {
   'missing-final-answer': 'DSH completed the task without a final answer; ACP final-answer metadata contained no final output',
@@ -26,6 +27,14 @@ const FAILURE_MESSAGES: Record<NonNullable<A2ARunResult['failureReason']>, strin
   aborted: 'DSH task execution was canceled',
   interrupted: 'DSH task execution was interrupted',
 };
+
+const settledStates = new Set<TaskState>([
+  TaskState.TASK_STATE_COMPLETED,
+  TaskState.TASK_STATE_FAILED,
+  TaskState.TASK_STATE_CANCELED,
+  TaskState.TASK_STATE_REJECTED,
+  TaskState.TASK_STATE_INPUT_REQUIRED,
+]);
 
 export interface A2AExecutionOptions {
   /** Trusted host policy. All A2A executions are automatic; request metadata cannot override it. */
@@ -56,15 +65,22 @@ class RoleSkillLoadingError extends Error {
   constructor(cause: unknown) { super('Role skills could not be loaded or verified; the model was not started', { cause }); }
 }
 
-const sessionFailureCodes = new Set(['SESSION_NOT_FOUND', 'SESSION_DELETED', 'SESSION_CLOSED', 'SESSION_CONFLICT', 'SESSION_ATTACH_IN_PROGRESS', 'MODEL_UNAVAILABLE', 'MODEL_SELECTION_UNSUPPORTED', 'PRESET_UNSUPPORTED', 'UNKNOWN_MODEL_OR_GROUP']);
+const sessionFailureCodes = new Set(['SESSION_NOT_FOUND', 'SESSION_DELETED', 'SESSION_CLOSED', 'SESSION_CONFLICT', 'SESSION_ATTACH_IN_PROGRESS', 'MODEL_UNAVAILABLE', 'MODEL_SELECTION_UNSUPPORTED', 'PRESET_UNSUPPORTED', 'UNKNOWN_MODEL_OR_GROUP', 'OPTION_UNAVAILABLE', 'OPTION_KIND_MISMATCH']);
 /** Host-authored model/preset failure text only. A mismatch keeps the static sentence and drops whatever else the error carried. */
-const MODEL_FAILURE_MESSAGE = /^(?:Unknown model or routing group: [A-Za-z0-9][A-Za-z0-9._:/@+-]*(?:\. Available: [A-Za-z0-9][A-Za-z0-9._:/@+-]*(?:, [A-Za-z0-9][A-Za-z0-9._:/@+-]*)*)?|The requested model is not in the DSH model catalog\.|DSH did not select [A-Za-z0-9][A-Za-z0-9._:/@+-]*|Configure the model on the DSH headless profile|provider and model apply only to standard presets|Only the configured DSH headless composition is supported)$/;
+const MODEL_FAILURE_MESSAGE = /^(?:Unknown model or routing group: [\p{L}\p{N}][\p{L}\p{N}._:/@+-]{0,127}(?:\. Available: [\p{L}\p{N}][\p{L}\p{N}._:/@+-]{0,127}(?:, [\p{L}\p{N}][\p{L}\p{N}._:/@+-]{0,127})*)?|The requested model is not in the DSH model catalog\.|DSH did not select [\p{L}\p{N}][\p{L}\p{N}._:/@+-]{0,127}|Configure the model on the DSH headless profile|provider and model apply only to standard presets|acpOptions apply only to oneagents-acp-\* presets|Only the configured DSH headless composition is supported)$/u;
 
 function modelFailureMessage(error: unknown, code: string | undefined): string | undefined {
-  if (code !== 'UNKNOWN_MODEL_OR_GROUP' && code !== 'MODEL_UNAVAILABLE' && code !== 'MODEL_SELECTION_UNSUPPORTED' && code !== 'PRESET_UNSUPPORTED') return undefined;
+  if (code !== 'UNKNOWN_MODEL_OR_GROUP' && code !== 'MODEL_UNAVAILABLE' && code !== 'MODEL_SELECTION_UNSUPPORTED' && code !== 'PRESET_UNSUPPORTED' && code !== 'OPTION_UNAVAILABLE' && code !== 'OPTION_KIND_MISMATCH') return undefined;
   const message = error && typeof error === 'object' && typeof (error as { message?: unknown }).message === 'string'
     ? (error as { message: string }).message : '';
-  if (MODEL_FAILURE_MESSAGE.test(message)) return message;
+  if (code === 'OPTION_UNAVAILABLE' || code === 'OPTION_KIND_MISMATCH') {
+    const sanitized = message && !/\p{Cc}/u.test(message) && message.length <= 512 ? safeErrorText(message, 512) : '';
+    return sanitized || 'The requested ACP option is not advertised by this agent.';
+  }
+  if (MODEL_FAILURE_MESSAGE.test(message)) {
+    const sanitized = safeErrorText(message, 512);
+    if (sanitized) return sanitized;
+  }
   if (code === 'UNKNOWN_MODEL_OR_GROUP') return 'Unknown model or routing group.';
   if (code === 'MODEL_SELECTION_UNSUPPORTED') return 'provider and model apply only to standard presets';
   if (code === 'PRESET_UNSUPPORTED') return 'The requested agent preset is not supported by this host.';
@@ -113,7 +129,7 @@ export function parseA2AInput(request: SendMessageRequest, options: A2AExecution
   const metadata: unknown = request.metadata?.['1agents'];
   if (metadata !== undefined && (!metadata || typeof metadata !== 'object' || Array.isArray(metadata))) throw new RequestMalformedError('metadata.1agents must be an object');
   const value = (metadata ?? {}) as Record<string, unknown>;
-  for (const key of Object.keys(value)) if (!['cwd', 'agentPreset', 'workspace', 'preflight', 'resultContract', 'roleId', 'agentFile', 'provider', 'model', 'reasoning', 'execution', 'sandboxMode'].includes(key)) throw new RequestMalformedError(`Unknown metadata.1agents field: ${key}`);
+  for (const key of Object.keys(value)) if (!['cwd', 'agentPreset', 'workspace', 'preflight', 'resultContract', 'roleId', 'agentFile', 'provider', 'model', 'reasoning', 'execution', 'sandboxMode', 'awaitOptions', 'acpOptions'].includes(key)) throw new RequestMalformedError(`Unknown metadata.1agents field: ${key}`);
   for (const key of ['cwd', 'agentPreset', 'workspace', 'roleId', 'agentFile', 'provider', 'model']) {
     if (value[key] !== undefined && (typeof value[key] !== 'string' || !(value[key] as string).trim())) throw new RequestMalformedError(`${key} must be a nonempty string`);
   }
@@ -140,6 +156,13 @@ export function parseA2AInput(request: SendMessageRequest, options: A2AExecution
     cwd = options.workspaces?.[value.workspace as string];
     if (!cwd) throw new RequestMalformedError(`Unknown workspace: ${value.workspace}`);
   }
+  if (value.awaitOptions !== undefined && typeof value.awaitOptions !== 'boolean') {
+    throw new RequestMalformedError('metadata.1agents.awaitOptions must be a boolean');
+  }
+  const acpOptions = acpOptionsOf(value.acpOptions);
+  if (acpOptions && (value.provider !== undefined || value.model !== undefined || value.reasoning !== undefined)) {
+    throw new RequestMalformedError('acpOptions cannot be combined with provider/model/reasoning');
+  }
   const preflight = value.preflight === undefined ? undefined : a2aPreflightRequirementsSchema.safeParse(value.preflight);
   if (preflight && !preflight.success) throw new RequestMalformedError('Invalid preflight requirements');
   const resultContract = value.resultContract === undefined ? undefined : a2aResultContractSchema.safeParse(value.resultContract);
@@ -151,9 +174,42 @@ export function parseA2AInput(request: SendMessageRequest, options: A2AExecution
     ...(value.agentFile ? { agentFile: value.agentFile as string } : {}),
     ...(value.provider ? { provider: value.provider as string, model: value.model as string } : {}),
     ...(value.reasoning ? { reasoning: value.reasoning as string } : {}),
-    ...(value.sandboxMode === 'read-only' ? { sandboxMode: 'read-only' as const } : {}) },
+    ...(value.sandboxMode === 'read-only' ? { sandboxMode: 'read-only' as const } : {}),
+    ...(value.awaitOptions === true ? { awaitOptions: true } : {}),
+    ...(acpOptions ? { acpOptions } : {}) },
     ...(resultContract?.success ? { resultContract: resultContract.data } : {}),
     ...(execution ? { execution } : {}) };
+}
+
+function acpOptionsOf(value: unknown): A2APrepareInput['acpOptions'] {
+  if (value === undefined) return undefined;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new RequestMalformedError('acpOptions must be an object');
+  const record = value as Record<string, unknown>;
+  for (const key of Object.keys(record)) if (key !== 'modeId' && key !== 'options') throw new RequestMalformedError(`Unknown metadata.1agents.acpOptions field: ${key}`);
+  let modeId: string | undefined;
+  if (record.modeId !== undefined) {
+    if (typeof record.modeId !== 'string' || !record.modeId.trim() || record.modeId.length > 128 || /\p{Cc}/u.test(record.modeId)) {
+      throw new RequestMalformedError('acpOptions.modeId must be a nonempty string of at most 128 characters without control characters');
+    }
+    modeId = record.modeId.trim();
+  }
+  let options: { id: string; value: string }[] | undefined;
+  if (record.options !== undefined) {
+    if (!Array.isArray(record.options) || record.options.length > 32) throw new RequestMalformedError('acpOptions.options must be an array of at most 32 items');
+    options = record.options.map((entry, idx) => {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new RequestMalformedError(`acpOptions.options[${idx}] must be an object`);
+      const item = entry as Record<string, unknown>;
+      for (const k of Object.keys(item)) if (k !== 'id' && k !== 'value') throw new RequestMalformedError(`Unknown acpOptions.options[${idx}] field: ${k}`);
+      if (typeof item.id !== 'string' || !item.id.trim() || item.id.length > 128 || /\p{Cc}/u.test(item.id)) {
+        throw new RequestMalformedError(`acpOptions.options[${idx}].id must be a nonempty string`);
+      }
+      if (typeof item.value !== 'string' || !item.value.trim() || item.value.length > 256 || /\p{Cc}/u.test(item.value)) {
+        throw new RequestMalformedError(`acpOptions.options[${idx}].value must be a nonempty string`);
+      }
+      return { id: item.id.trim(), value: item.value.trim() };
+    });
+  }
+  return { ...(modeId ? { modeId } : {}), ...(options ? { options } : {}) };
 }
 
 function executionOf(value: unknown): { jobId: string; attemptId: string; originSessionId?: string; traceId?: string } | undefined {
@@ -242,12 +298,14 @@ export class A2ASessionExecutor implements AgentExecutor {
     const done = new Promise<void>(resolve => { finish = resolve; });
     this.active.set(context.taskId, { controller, done });
     let published = false;
+    let settled = false;
     let target: A2ATarget | undefined;
     let returnedError: SafeError | undefined;
     let returnedFailureMessage: string | undefined;
     const startedAt = new Date().toISOString();
     let resultContract: A2AResultContract | undefined;
     let resultMetadata: A2AResultMetadata | undefined;
+    let executionMeta: { jobId: string; attemptId: string; originSessionId?: string; traceId?: string } | undefined;
     /**
      * The host's authoritative usage for this turn, once resolved (PR-T2 S4, hardened in PR-T4 M2).
      *
@@ -269,11 +327,13 @@ export class A2ASessionExecutor implements AgentExecutor {
     // have several input-required turns, each with its own message identity.
     const requestId = a2aRequestId(context.taskId, context.userMessage.messageId);
     const status = (state: TaskState, text?: string, error?: SafeError, capacity?: { code: 'CAPACITY_PENDING'; position: number; waitedMs: number }, slots?: { taskSlot: { limit: number; used: number }; processSlot: { limit: number; used: number; headWaitMs: number } }): void => {
+      if (settledStates.has(state)) settled = true;
       bus.publish(AgentEvent.statusUpdate({ taskId: context.taskId, contextId: context.contextId,
         status: { state, timestamp: new Date().toISOString(), message: text ? Message.fromJSON({
           messageId: randomUUID(), role: 'ROLE_AGENT', contextId: context.contextId, taskId: context.taskId, parts: [{ text }],
-        }) : undefined }, metadata: target || error || resultMetadata || capacity || slots ? { '1agents': {
-          ...target, ...(resultMetadata ? { result: resultMetadata } : {}), ...(error ? { error } : {}),
+        }) : undefined }, metadata: target || error || resultMetadata || capacity || slots || executionMeta ? { '1agents': {
+          ...target, ...(executionMeta ? { execution: executionMeta } : {}),
+          ...(resultMetadata ? { result: resultMetadata } : {}), ...(error ? { error } : {}),
           ...(capacity ? { capacity } : {}),
           ...(slots ? { taskSlot: slots.taskSlot, processSlot: slots.processSlot } : {}),
         } } : undefined }));
@@ -284,7 +344,7 @@ export class A2ASessionExecutor implements AgentExecutor {
         status: { state: 'TASK_STATE_SUBMITTED', timestamp: new Date().toISOString(),
           ...(text ? { message: { messageId: randomUUID(), role: 'ROLE_AGENT', contextId: context.contextId,
             taskId: context.taskId, parts: [{ text }] } } : {}) },
-        metadata: { ...context.task?.metadata, '1agents': target ?? {} } });
+        metadata: { ...context.task?.metadata, '1agents': { ...(target ?? {}), ...(executionMeta ? { execution: executionMeta } : {}) } } });
       bus.publish(AgentEvent.task(task));
       published = true;
     };
@@ -316,6 +376,7 @@ export class A2ASessionExecutor implements AgentExecutor {
     try {
       const parsed = parseA2AInput(context.request, this.options);
       const { prompt, input } = parsed;
+      executionMeta = parsed.execution;
       resultContract = parsed.resultContract;
       // Only role loading needs early admission for potentially cold packages.
       // Ordinary clients retain the first Task's prepared session metadata.
@@ -347,6 +408,7 @@ export class A2ASessionExecutor implements AgentExecutor {
         const agentPreset = input.agentPreset ?? saved?.agentPreset ?? this.options.defaultAgentPreset;
         // ACP Agents publish their own model options through session/set_config_option.
         if (input.provider && agentPreset?.startsWith('oneagents-acp-')) throw Object.assign(new Error('provider and model apply only to standard presets'), { code: 'MODEL_SELECTION_UNSUPPORTED' });
+        if (input.acpOptions && !agentPreset?.startsWith('oneagents-acp-')) throw Object.assign(new Error('acpOptions apply only to oneagents-acp-* presets'), { code: 'OPTION_KIND_MISMATCH' });
         // ACP session preparation can wait in backend admission; publish early submission so
         // returnImmediately callers do not block on prepare(), without falsely claiming a queue wait.
         if (agentPreset?.startsWith('oneagents-acp-')) submitted();
@@ -360,7 +422,9 @@ export class A2ASessionExecutor implements AgentExecutor {
           ...(input.provider ? { provider: input.provider, model: input.model } : {}),
           ...(input.reasoning ? { reasoning: input.reasoning } : {}),
           // A read-only routing hop must reach the host, which is where the sandbox is enforced.
-          ...(input.sandboxMode ? { sandboxMode: input.sandboxMode } : {}) }, { signal: controller.signal });
+          ...(input.sandboxMode ? { sandboxMode: input.sandboxMode } : {}),
+          ...(input.awaitOptions ? { awaitOptions: true } : {}),
+          ...(input.acpOptions ? { acpOptions: input.acpOptions } : {}) }, { signal: controller.signal });
         if (input.provider && !target.provider) throw Object.assign(new Error('The host did not apply the requested model'), { code: 'MODEL_UNAVAILABLE' });
         // The DSH session keeps its earlier selection; report it until a new value is passed.
         if (!target.provider && saved?.provider) { target.provider = saved.provider; target.model = saved.model;
@@ -379,17 +443,33 @@ export class A2ASessionExecutor implements AgentExecutor {
       }
       submitted();
       controller.signal.throwIfAborted();
+      // Two-step option negotiation: stop after prepare() with the live optionCatalog in
+      // TASK_STATE_INPUT_REQUIRED, without running a prompt or minting a DreamMate scoped token.
+      if (input.awaitOptions) {
+        resultMetadata = await createA2AResultMetadata({
+          taskId: context.taskId, contextId: context.contextId,
+          requestId, startedAt, outcome: 'input-required', target, contract: resultContract,
+        });
+        await saveA2AResultMetadata(resultMetadata, target);
+        this.awaitingInput.set(context.taskId, {
+          contextId: context.contextId, target, result: resultMetadata,
+        });
+        status(TaskState.TASK_STATE_INPUT_REQUIRED, 'Awaiting caller option confirmation before starting execution');
+        return;
+      }
       // Preparation can include I/O or a cold ACP handshake. Never start the
       // model using a memory observation taken before that work.
       await beforeStart();
       const onCapacity = (pending: { code: 'CAPACITY_PENDING'; position: number; waitedMs: number } | undefined): void => {
-        if (!target?.agentPreset?.startsWith('oneagents-acp-')) return;
+        if (settled || !target?.agentPreset?.startsWith('oneagents-acp-')) return;
         void this.capacity.slotView().then(slots => {
+          if (settled) return;
           if (pending) {
             submitted();
             status(TaskState.TASK_STATE_SUBMITTED, 'CAPACITY_PENDING', undefined, pending, slots);
           } else status(TaskState.TASK_STATE_WORKING, undefined, undefined, undefined, slots);
         }).catch(() => {
+          if (settled) return;
           if (pending) {
             submitted();
             status(TaskState.TASK_STATE_SUBMITTED, 'CAPACITY_PENDING', undefined, pending);
@@ -407,6 +487,7 @@ export class A2ASessionExecutor implements AgentExecutor {
         : undefined;
       const result = await this.backend.run(target, promptPrefix + prompt, { requestId, signal: controller.signal, beforeStart, onCapacity,
         ...(enrichedExecution ? { execution: enrichedExecution } : {}) });
+      settled = true;
       // M2: take the DIRECT sample the moment the turn returns, BEFORE the first metadata build.
       //
       // The build below can throw on its own (artifact validation, a preflight directory that moved),
@@ -452,17 +533,21 @@ export class A2ASessionExecutor implements AgentExecutor {
         ? toSafeError(returnedError, { origin: 'a2a', operationId: requestId }) : undefined;
       status(result.outcome === 'completed' ? TaskState.TASK_STATE_COMPLETED : result.outcome === 'input-required' ? TaskState.TASK_STATE_INPUT_REQUIRED : TaskState.TASK_STATE_FAILED, returnedFailureMessage ?? error?.message ?? result.detail, error);
     } catch (error) {
+      settled = true;
       if (error instanceof CapacityError) capacityFailure = error;
       if (!published) bus.publish(AgentEvent.task(Task.fromJSON({ id: context.taskId, contextId: context.contextId,
-        status: { state: 'TASK_STATE_SUBMITTED', timestamp: new Date().toISOString() } })));
+        status: { state: 'TASK_STATE_SUBMITTED', timestamp: new Date().toISOString() },
+        ...(executionMeta ? { metadata: { '1agents': { execution: executionMeta } } } : {}) })));
       const projected = controller.signal.aborted && returnedError ? returnedError : toSafeError(error, { origin: 'a2a', operationId: requestId });
       const cancellationOnly = controller.signal.aborted && !returnedError && error === controller.signal.reason;
       const safe = toSafeError(cancellationOnly ? new DOMException('A2A task canceled', 'AbortError') : projected, {
         origin: 'a2a', operationId: requestId, outcomeUnknown: projected.outcomeUnknown,
       });
+      const modelCode = sessionFailureCode(error);
+      const validationCode = capacityFailure?.code ?? modelCode ?? (error instanceof A2AResultValidationError ? error.code : error instanceof RoleSkillLoadingError ? 'role-skills-unavailable' : undefined);
       resultMetadata = await createA2AResultMetadata({ taskId: context.taskId, contextId: context.contextId,
         requestId, startedAt, outcome: controller.signal.aborted ? 'canceled' : 'failed', target, contract: resultContract,
-        validationCode: capacityFailure?.code ?? sessionFailureCode(error) ?? (error instanceof A2AResultValidationError ? error.code : error instanceof RoleSkillLoadingError ? 'role-skills-unavailable' : undefined),
+        validationCode,
         ...(error instanceof A2APreflightError ? { preflight: error.report } : {}),
         // S4: the success path already consumed the host's usage sample. Rebuilding metadata here must
         // pass it back explicitly — the slot is empty by now, so omitting it would silently drop a
@@ -470,9 +555,23 @@ export class A2ASessionExecutor implements AgentExecutor {
         ...(hostUsage ? { usage: hostUsage } : {}) });
       try { await saveA2AResultMetadata(resultMetadata, target); }
       catch { resultMetadata.validation = { status: 'failed', code: 'result-record-write-failed' }; delete resultMetadata.recordPath; }
-      const modelCode = sessionFailureCode(error);
-      status(controller.signal.aborted ? TaskState.TASK_STATE_CANCELED : TaskState.TASK_STATE_FAILED, capacityFailure?.message ?? modelFailureMessage(error, modelCode) ?? returnedFailureMessage ?? safe.message, safe);
+      const failureMessage = cancellationOnly
+        ? undefined
+        : (capacityFailure?.message ?? modelFailureMessage(error, modelCode) ?? returnedFailureMessage);
+      const publishedCode = !cancellationOnly && !safe.code ? safeErrorCode(validationCode) : undefined;
+      const publishedMessage = failureMessage ? safeErrorText(failureMessage, 512) : undefined;
+      const publishedError: SafeError = {
+        ...safe,
+        ...(publishedCode ? { code: publishedCode } : {}),
+        ...(publishedMessage && (!safe.message || safe.message === 'ACP execution failed.') ? { message: publishedMessage } : {}),
+      };
+      status(
+        controller.signal.aborted ? TaskState.TASK_STATE_CANCELED : TaskState.TASK_STATE_FAILED,
+        publishedMessage ?? safe.message,
+        publishedError,
+      );
     } finally {
+      settled = true;
       // Release failures retain the durable reservation and cannot strand close().
       try { await capacityLease?.release(); }
       catch { console.warn('ACP task capacity reservation could not be released'); }
@@ -492,7 +591,7 @@ export class A2ASessionExecutor implements AgentExecutor {
       catch { result.validation = { status: 'failed', code: 'result-record-write-failed' }; delete result.recordPath; }
       bus.publish(AgentEvent.statusUpdate({ taskId, contextId: pending.contextId,
         status: { state: TaskState.TASK_STATE_CANCELED, timestamp: result.finishedAt, message: undefined },
-        metadata: { '1agents': { ...pending.target, result } } }));
+        metadata: { '1agents': { ...pending.target, ...(pending.execution ? { execution: pending.execution } : {}), result } } }));
       if (pending.execution?.jobId) {
         try { await this.backend.onJobTerminal?.(pending.execution.jobId, 'canceled', 'a2a_awaiting_input_canceled'); }
         catch { /* fail-open: cancellation already settled */ }

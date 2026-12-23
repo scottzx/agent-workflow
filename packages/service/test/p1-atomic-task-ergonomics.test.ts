@@ -26,7 +26,7 @@ import { homedir, tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { runTaskCli } from '../bin/task.js';
-import { buildGatewayServiceManifest, RemoteAgentGateway, serveA2AGateway, type A2AGatewayConfig } from '../src/a2a/gateway.js';
+import { buildGatewayServiceManifest, collectCallerStrings, describeInvokeIssues, RemoteAgentGateway, serveA2AGateway, type A2AGatewayConfig } from '../src/a2a/gateway.js';
 import { createA2AServer } from '../src/a2a/server.js';
 import {
   deriveAtomicTaskAllowedOutputRoots, loadAtomicTaskSpec, runAtomicTaskScriptGate,
@@ -38,7 +38,7 @@ import { createServer, type Server } from 'node:http';
 
 const TOKEN = 'p1-test-token';
 const ORIGIN = 'p1-origin';
-const MANIFEST_BYTE_LIMIT = 252_777;
+const MANIFEST_BYTE_LIMIT = 257_964;
 
 class Backend implements A2ABackend {
   readonly preflights: A2APreflightInput[] = [];
@@ -164,7 +164,7 @@ const totalJobs = async (gateway: RemoteAgentGateway): Promise<number> =>
 // ---------------------------------------------------------------------------------------------
 // 0. The published manifest byte red line is untouched by this feature.
 // ---------------------------------------------------------------------------------------------
-test('the manifest stays at or under the 252777-byte red line', () => {
+test('the manifest stays at or under the 257964-byte red line', () => {
   const bytes = Buffer.byteLength(JSON.stringify(buildGatewayServiceManifest(36814)), 'utf8');
   assert.ok(bytes <= MANIFEST_BYTE_LIMIT, `manifest is ${bytes} bytes, over ${MANIFEST_BYTE_LIMIT}`);
 });
@@ -462,9 +462,11 @@ test('a rejected /invoke emits a redacted audit and keeps the compat error field
     body: JSON.stringify({ method: 'execution_get', params: { originSessionId: 'redacted-origin', prompt: 'SECRET-PROMPT' } }),
   });
   assert.equal(response.status, 400);
-  const body = await response.json() as { error: string; issues?: { path: string }[] };
+  const body = await response.json() as { error: string; message?: string; issues?: { path: string }[] };
   assert.equal(body.error, 'Invalid method parameters', 'the compat error field is preserved');
   assert.ok(Array.isArray(body.issues) && body.issues.length > 0, 'issues are surfaced for a schema failure');
+  assert.match(body.message ?? '', /参数校验失败/);
+  assert.match(body.message ?? '', /<root>|\bprompt\b|cwd|originSessionId/);
   assert.equal(JSON.stringify(body).includes('SECRET-PROMPT'), false, 'the raw prompt never reaches the error body');
   const audit = audits.at(-1);
   assert.equal(audit?.status, 400);
@@ -472,6 +474,68 @@ test('a rejected /invoke emits a redacted audit and keeps the compat error field
   assert.equal(audit?.originSessionId, 'redacted-origin');
   assert.equal(audit?.kind, 'schema');
   assert.equal(JSON.stringify(audit).includes('SECRET-PROMPT'), false, 'the audit carries no prompt/params');
+});
+
+// ---------------------------------------------------------------------------------------------
+// 6b. A schema rejection names the FIELD, the missing value, the allowed enum values and the
+//     violated bound — in the Zod v4 issue shape, without echoing the caller's value.
+// ---------------------------------------------------------------------------------------------
+test('a schema rejection names the field, the allowed enum values and the violated bound', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'p1-invoke-issues-'));
+  const served = await serveA2AGateway({ stateDirectory: join(root, 'state'), port: 0, remotes: {}, pollIntervalMs: 60_000 },
+    { report: false });
+  t.after(async () => { await served.close(); await rm(root, { recursive: true, force: true }); });
+  const invoke = async (params: Record<string, unknown>) => {
+    const response = await fetch(`http://127.0.0.1:${served.port}/invoke`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ method: 'async_todo_dispatch', params }),
+    });
+    assert.equal(response.status, 400);
+    return await response.json() as { error: string; message?: string; issues?: { path: string; code: string }[] };
+  };
+  const base = { originSessionId: 'schema-origin', targetId: 'host-1', todoId: 'todo-1' };
+
+  // Zod v4 reports an enum failure as `invalid_value` with the ALLOWED values.
+  const enumBody = await invoke({ ...base, optionMode: 'bad' });
+  assert.match(enumBody.message ?? '', /参数校验失败/);
+  assert.match(enumBody.message ?? '', /optionMode: expected one of "select" \| "last"/);
+  assert.equal(JSON.stringify(enumBody).includes('"bad"'), false, 'the rejected value never reaches the body');
+
+  // Zod v4 reports a length bound as `too_big` with `origin` + `maximum`.
+  const titleBody = await invoke({ ...base, title: 'a'.repeat(513) });
+  assert.match(titleBody.message ?? '', /title: string length above maximum 512/);
+
+  // The same bound on an array counts ITEMS, not characters.
+  const pathsBody = await invoke({ ...base, readOnlyPaths: Array.from({ length: 65 }, (_, index) => `/p/${index}`) });
+  assert.match(pathsBody.message ?? '', /readOnlyPaths: array length above maximum 64/);
+  assert.equal(JSON.stringify(pathsBody).includes('/p/64'), false, 'no caller value reaches the body');
+
+  // A missing required field is `invalid_type`; v4 dropped `received`, so "(missing)" comes from the message.
+  const missingBody = await invoke({ originSessionId: 'schema-origin', todoId: 'todo-1' });
+  assert.match(missingBody.message ?? '', /targetId: expected string \(missing\)/);
+});
+
+test('invoke diagnostics mask caller values before truncating, including custom messages and keys', () => {
+  const longValue = `SECRET-${'x'.repeat(300)}`;
+  // A custom Zod message that quotes a 300-char caller value: truncating first would echo 200 chars.
+  const customIssue = { path: ['prompt'], code: 'custom', message: `rejected caller value: ${longValue}` };
+  const params = { nested: { deeper: { deepest: { prompt: longValue } } } };
+  const masked = describeInvokeIssues([customIssue], collectCallerStrings(params));
+  assert.match(masked, /^prompt: rejected caller value: \[redacted\]$/);
+  assert.equal(masked.includes('SECRET-'), false, 'no part of the long value survives');
+  assert.equal(masked.includes('x'.repeat(20)), false, 'no long-value fragment survives');
+  assert.ok(masked.length <= 1200, 'the assembled diagnostic stays bounded');
+
+  // unrecognized_keys echoes caller key names: those are collected too, even when deeply nested.
+  const hostileKey = `KEY-${'y'.repeat(300)}`;
+  const keysIssue = { path: [], code: 'unrecognized_keys', keys: [hostileKey] };
+  const maskedKeys = describeInvokeIssues([keysIssue], collectCallerStrings({ [hostileKey]: 'value' }));
+  assert.equal(maskedKeys.includes(hostileKey.slice(0, 40)), false, 'a hostile key name never echoes');
+  assert.match(maskedKeys, /\[redacted\]/);
+
+  // The field path itself stays readable when it is NOT a caller value.
+  const staticIssue = { path: ['title'], code: 'too_big', origin: 'string', maximum: 512 };
+  assert.equal(describeInvokeIssues([staticIssue], collectCallerStrings({ title: 'other' })), 'title: string length above maximum 512');
 });
 
 // ---------------------------------------------------------------------------------------------

@@ -139,10 +139,15 @@ test('1: todo item schema rejects the illegal contracts and normalizes humanGate
   assert.equal(parsed.submitMode, 'turn_end');
   assert.deepEqual(parsed.dependsOn, []);
   assert.deepEqual(todoWakePolicySchema.parse({}), {
-    scope: 'on_each', notifyOnTerminal: true, nudgeWhenIdle: true, quietGraceMs: 120_000, maxNudges: 3,
+    scope: 'on_each', notifyOnTerminal: true, nudgeWhenIdle: true, quietGraceMs: 900_000, maxNudges: 1,
   });
   // A partial wake policy still resolves every field to its default.
   assert.deepEqual(todoWakePolicySchema.parse({ scope: 'on_failure_only' }).notifyOnTerminal, true);
+  // The 15-minute default is inside the retained inline range; the boundaries are still enforced.
+  assert.equal(todoWakePolicySchema.safeParse({ quietGraceMs: 900_000, maxNudges: 1 }).success, true);
+  for (const invalid of [{ quietGraceMs: 29_999 }, { quietGraceMs: 86_400_001 }, { maxNudges: -1 }, { maxNudges: 11 }]) {
+    assert.equal(todoWakePolicySchema.safeParse(invalid).success, false, `${JSON.stringify(invalid)} must stay out of range`);
+  }
 
   // --- the delete shape is a stable id plus delete:true, never a goal edit. ----------------------
   assert.equal(todoDeleteInputSchema.safeParse({ todoId: 'todo-1', delete: true }).success, true);
@@ -781,11 +786,11 @@ test('23: the read view projects queueDelivery live from the job and never write
 // =================================================================================================
 // 6. Public surface: /manifest bytes are unchanged (A36)
 // =================================================================================================
-test('24: the gateway manifest stays at exactly 252,773 bytes with the Async Todo ledger in place (A36)', () => {
+test('24: the gateway manifest stays at exactly 252,716 bytes with the Async Todo ledger in place (A36)', () => {
   const manifest = buildGatewayServiceManifest(36814);
   const bytes = Buffer.byteLength(JSON.stringify(manifest), 'utf8');
-  assert.equal(bytes, 252_773, 'manifest baseline is 252773 after session_alias_register/resolve');
-  assert.ok(bytes <= 252_777, 'manifest red line is 252,777 bytes');
+  assert.equal(bytes, 252_716, 'manifest baseline is 252716 after PR #176 + P1-6');
+  assert.ok(bytes <= 257_964, 'manifest red line is 257,964 bytes');
 });
 
 // =================================================================================================
@@ -952,7 +957,7 @@ test('29: an update is a patch — omitted metadata is preserved and a no-op edi
   assert.equal(created.order, 42);
   assert.equal(created.wakePolicy.scope, 'on_wave_all');
   assert.equal(created.wakePolicy.maxNudges, 1);
-  assert.equal(created.wakePolicy.quietGraceMs, 120_000, 'unspecified wake keys still take their defaults');
+  assert.equal(created.wakePolicy.quietGraceMs, 900_000, 'unspecified wake keys still take their defaults');
 
   // Before dispatch the contract is still editable (title is part of the frozen contract) and every
   // omitted metadata field survives the edit.

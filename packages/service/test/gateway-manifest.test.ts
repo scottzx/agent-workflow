@@ -543,6 +543,12 @@ test('every core cross-repository RPC returns a value its declared returns schem
   expectReturns('ticket_proposal', settled);
   assert.equal(settled.proposals.find((p: { id: string }) => p.id === checkProposal.id).state, 'accepted');
 
+  // The coordinator alias shares the same return contract and ledger record through a coach `decidedBy`.
+  const aliasSettled = await invoke('ticket_proposal_decide', { originSessionId: origin, jobId, proposalId: checkProposal.id,
+    state: 'done', note: 'coordinator alias', decidedBy: { kind: 'coach', agent: 'coordinator', sessionId: origin } });
+  expectReturns('ticket_proposal_decide', aliasSettled);
+  assert.equal(aliasSettled.proposals.find((p: { id: string }) => p.id === checkProposal.id).state, 'done');
+
   // --- process request: opened by the executor bridge, answered by the coach over /invoke ------
   const openedRequest = await (served.gateway as unknown as {
     openProcessRequest: (jobId: string, input: unknown) => Promise<Record<string, any>>;
@@ -572,8 +578,11 @@ test('every core cross-repository RPC returns a value its declared returns schem
 
   // --- completion, business review, ticket close/reopen ---------------------------------------
   backend.runs[0]!.finish({ outcome: 'completed', text: 'package delivered' });
+  // Poll the internal gateway read here: this test is about every RPC's declared return shape and
+  // must not be short-circuited by the 30s courtesy window on the external `/invoke` query route
+  // (that behaviour has its own regression in execution-query-polling-reminder.test.ts).
   const completed = await until(
-    () => invoke('execution_get', { originSessionId: origin, jobId }),
+    () => served.gateway.invoke('execution_get', { originSessionId: origin, jobId }) as Promise<Record<string, any>>,
     value => value.executionStatus === 'completed', 'the round to complete');
   expectReturns('execution_get', completed);
 
@@ -695,7 +704,7 @@ test('every core cross-repository RPC returns a value its declared returns schem
   assert.equal(listedExemplars.total, 1);
   assert.equal(listedExemplars.exemplars[0].exemplarId, 'pkg-builder-manifest-test');
 
-  // Every single one of the 41 core methods must be runtime-reconciled (zero unverified gaps).
+  // Every declared core returns method must be runtime-reconciled (zero unverified gaps).
   assert.deepEqual(CORE_RETURNS_METHODS.filter(method => !validated.includes(method)), [],
     'every declared core returns method must be reconciled against a real runtime response');
   assert.equal(new Set(validated).size, CORE_RETURNS_METHODS.length);

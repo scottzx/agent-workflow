@@ -1,6 +1,8 @@
+import { registerM1LocalAnswerTests } from './helpers/m1-local-answer-cases.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { agent as acpAgent, RequestError } from '@agentclientprotocol/sdk';
@@ -10,6 +12,7 @@ import { bindA2AExecution, currentA2AExecution, unbindA2AExecution } from '@1age
 import { AcpAdapter, validateSessionPolicies } from '../dist/adapter.js';
 import { stream, object } from '../dist/transport.js';
 import { State } from '../dist/state.js';
+import { createWorkbenchProcessClient } from '../dist/process-requests.js';
 import { diagnosticsFixture } from './helpers/diagnostics.mjs';
 import { toSafeError } from '@1agents/acp-service/runtime';
 
@@ -47,7 +50,7 @@ async function fixture(t, disconnect = false, interaction = 'permission', before
         creationsInput.push(params);
         await beforeNew();
         const sessionId = 'remote-' + (++creations);
-        await connection.client.notify('session/update', { sessionId, update: { sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'review', description: 'Native review', input: { hint: 'Scope' } }, { name: 'model', description: 'Native model' }] } });
+        await connection.client.notify('session/update', { sessionId, update: { sessionUpdate: 'available_commands_update', availableCommands: streamConfig.initialCommands ?? [{ name: 'review', description: 'Native review', input: { hint: 'Scope' } }, { name: 'model', description: 'Native model' }] } });
         if (streamConfig.onNew) return streamConfig.onNew({ params, sessionId, agentName });
         return { sessionId, configOptions: configOptions(), modes: { currentModeId: 'read', availableModes: [{ id: 'read', name: 'Read' }, { id: 'write', name: 'Write' }] } };
       })
@@ -111,7 +114,8 @@ async function fixture(t, disconnect = false, interaction = 'permission', before
           assert.deepEqual(plan, { outcome: 'approved' });
           return streamConfig.result ?? { stopReason: 'end_turn' };
         }
-        const permission = await connection.client.request('session/request_permission', { sessionId: params.sessionId, toolCall: { toolCallId: 'edit', title: 'Edit file', rawInput: { path: '/tmp/example' } }, options: [{ optionId: 'once', name: 'Allow once', kind: 'allow_once' }, { optionId: 'no', name: 'Reject', kind: 'reject_once' }] });
+        const permissionCall = streamConfig.permissionToolCall ?? { toolCallId: 'edit', title: 'Edit file', rawInput: { path: '/tmp/example' } };
+        const permission = await connection.client.request('session/request_permission', { sessionId: params.sessionId, toolCall: permissionCall, options: [{ optionId: 'once', name: 'Allow once', kind: 'allow_once' }, { optionId: 'no', name: 'Reject', kind: 'reject_once' }] });
         permissionResults.push(permission.outcome);
         if (interaction !== 'pending') assert.equal(permission.outcome.optionId, 'once');
         return streamConfig.result ?? { stopReason: 'end_turn' };
@@ -272,6 +276,127 @@ test('tool permission goes to the workbench for an A2A turn; either answer compl
   assert.deepEqual(reports.map(item => item.outcome), ['approved']);
   assert.deepEqual(dshWins.permissionResults, [{ outcome: 'selected', optionId: 'once' }]);
   unbindA2AExecution(dshWins.local.id, execution);
+});
+
+test('ACP toolCall facts normalize argv/paths/toolKind and canonical toolTitle without pre-execute', { timeout: 15000 }, async t => {
+  const execution = { jobId: 'job-acp-facts', attemptId: 'attempt-acp-facts' };
+  const run = async permissionToolCall => {
+    const opened = [];
+    const workbench = {
+      async open(input) { opened.push(input); return { requestId: input.requestId, deadlineAt: new Date(Date.now() + 60_000).toISOString(), status: 'pending' }; },
+      async wait(input) { return { requestId: input.requestId, jobId: execution.jobId, kind: 'permission', status: 'answered', deadlineAt: '', answer: { clientRequestId: 'wb-perm', outcome: 'approved' } }; },
+      async report() { throw new Error('the workbench answered first'); },
+    };
+    const f = await fixture(t, false, 'pending', async () => {}, [], { processRequests: workbench, permissionToolCall });
+    bindA2AExecution(f.local.id, execution);
+    t.after(() => unbindA2AExecution(f.local.id, execution));
+    await collect(f.adapter, f.options(`perm-${permissionToolCall.toolCallId}`));
+    return opened;
+  };
+
+  const nativeRead = await run({ toolCallId: 'read-1', title: 'Read /tmp/demo.txt', name: 'read', kind: 'read',
+    rawInput: { path: '/tmp/demo.txt' }, locations: [{ path: '/tmp/demo.txt' }] });
+  assert.equal(nativeRead.length, 1);
+  assert.equal(nativeRead[0].toolTitle, 'read');
+  assert.deepEqual({ toolKind: nativeRead[0].toolKind, argv: nativeRead[0].argv, paths: nativeRead[0].paths, risk: nativeRead[0].risk },
+    { toolKind: 'read', argv: ['/tmp/demo.txt'], paths: ['/tmp/demo.txt'], risk: 'low' });
+
+  const shellRead = await run({ toolCallId: 'shell-1', title: 'Bash(cat /tmp/demo.txt)', name: 'Bash', kind: 'execute',
+    rawInput: { command: 'cat /tmp/demo.txt' }, locations: [{ path: '/tmp/demo.txt' }] });
+  assert.equal(shellRead.length, 1);
+  assert.equal(shellRead[0].toolTitle, 'cat', 'the canonical shell command head hits the read-only whitelist');
+  assert.deepEqual({ toolKind: shellRead[0].toolKind, argv: shellRead[0].argv, paths: shellRead[0].paths, risk: shellRead[0].risk },
+    { toolKind: 'read', argv: ['cat', '/tmp/demo.txt'], paths: ['/tmp/demo.txt'], risk: 'low' });
+
+  const fallback = await run({ toolCallId: 'legacy-1', title: 'Edit file', rawInput: { path: '/tmp/example' } });
+  assert.equal(fallback.length, 1);
+  assert.equal(fallback[0].toolTitle, 'Edit file', 'old callers keep their display title');
+  assert.equal(fallback[0].toolKind, undefined, 'no structured facts without rawInput/locations/kind/name');
+  assert.equal(fallback[0].argv, undefined);
+  assert.equal(fallback[0].paths, undefined);
+  assert.equal(fallback[0].risk, undefined);
+
+  const chained = await run({ toolCallId: 'chain-1', title: 'Bash(cat /tmp/demo.txt; rm -rf /tmp/x)', name: 'Bash', kind: 'execute',
+    rawInput: { command: 'cat /tmp/demo.txt; rm -rf /tmp/x' }, locations: [{ path: '/tmp/demo.txt' }] });
+  assert.equal(chained[0].toolTitle, 'Bash(cat /tmp/demo.txt; rm -rf /tmp/x)', 'shell metacharacters fail closed');
+  assert.equal(chained[0].toolKind, undefined);
+  assert.equal(chained[0].argv, undefined);
+
+  const write = await run({ toolCallId: 'write-1', title: 'Edit file', name: 'Edit', kind: 'edit',
+    rawInput: { path: '/tmp/demo.txt' }, locations: [{ path: '/tmp/demo.txt' }] });
+  assert.equal(write[0].toolTitle, 'Edit file', 'write intent never maps to a read-only canonical title');
+  assert.equal(write[0].toolKind, 'write');
+  assert.equal(write[0].risk, undefined);
+  assert.deepEqual(write[0].paths, ['/tmp/demo.txt']);
+});
+
+test('ACP permission request ids include structured facts so the same toolCallId with different argv does not collide', { timeout: 15000 }, async t => {
+  const execution = { jobId: 'job-acp-hash', attemptId: 'attempt-acp-hash' };
+  const run = async command => {
+    const opened = [];
+    const workbench = {
+      async open(input) { opened.push(input); return { requestId: input.requestId, deadlineAt: new Date(Date.now() + 60_000).toISOString(), status: 'pending' }; },
+      async wait(input) { return { requestId: input.requestId, jobId: execution.jobId, kind: 'permission', status: 'answered', deadlineAt: '', answer: { clientRequestId: 'wb-perm', outcome: 'approved' } }; },
+      async report() { throw new Error('the workbench answered first'); },
+    };
+    const f = await fixture(t, false, 'pending', async () => {}, [], { processRequests: workbench,
+      permissionToolCall: { toolCallId: 'same-call', title: `Bash(${command})`, name: 'Bash', kind: 'execute',
+        rawInput: { command }, locations: [{ path: command.split(' ')[1] }] } });
+    bindA2AExecution(f.local.id, execution);
+    t.after(() => unbindA2AExecution(f.local.id, execution));
+    await collect(f.adapter, f.options(`perm-hash-${command}`));
+    return opened[0];
+  };
+  const first = await run('cat /tmp/one.txt');
+  const second = await run('cat /tmp/two.txt');
+  assert.notEqual(first.requestId, second.requestId);
+  assert.deepEqual(first.argv, ['cat', '/tmp/one.txt']);
+  assert.deepEqual(second.argv, ['cat', '/tmp/two.txt']);
+});
+
+test('M1: ACP permission facts against a strict gateway still open the human workbench card', { timeout: 15000 }, async t => {
+  const execution = { jobId: 'job-acp-strict', attemptId: 'attempt-acp-strict' };
+  const opened = [];
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8');
+      const input = body ? JSON.parse(body) : undefined;
+      if (req.method === 'POST' && req.url.endsWith('/process-requests')) {
+        opened.push(input);
+        if (['toolKind', 'argv', 'paths', 'risk'].some(key => key in input)) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Invalid workbench parameters' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ requestId: input.requestId, deadlineAt: new Date(Date.now() + 60_000).toISOString(), status: 'pending' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ requestId: 'prc-1', jobId: execution.jobId, kind: 'permission', status: 'answered',
+        deadlineAt: '', answer: { clientRequestId: 'wb-perm', outcome: 'approved' } }));
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const client = createWorkbenchProcessClient({ url: `http://127.0.0.1:${server.address().port}`, pollMs: 20 });
+  const f = await fixture(t, false, 'pending', async () => {}, [], { processRequests: client,
+    permissionToolCall: { toolCallId: 'strict-acp', title: 'Bash(cat /tmp/demo.txt)', name: 'Bash', kind: 'execute',
+      rawInput: { command: 'cat /tmp/demo.txt' }, locations: [{ path: '/tmp/demo.txt' }] } });
+  bindA2AExecution(f.local.id, execution);
+  t.after(() => unbindA2AExecution(f.local.id, execution));
+  await collect(f.adapter, f.options('perm-acp-strict'));
+  assert.equal(opened.length, 2, 'the strict 400 falls back to one legacy open');
+  assert.equal(opened[0].toolKind, 'read');
+  assert.deepEqual(opened[0].argv, ['cat', '/tmp/demo.txt']);
+  assert.equal(opened[1].requestId, opened[0].requestId, 'the fallback keeps the original requestId');
+  assert.equal(opened[1].toolKind, undefined);
+  assert.equal(opened[1].argv, undefined);
+  assert.equal(opened[1].paths, undefined);
+  assert.equal(opened[1].risk, undefined);
+  assert.deepEqual(f.permissionResults, [{ outcome: 'selected', optionId: 'once' }], 'the human approval completes the ACP permission');
 });
 
 test('unadvertised initial mode fails before prompting', { timeout: 5000 }, async t => {
@@ -662,6 +787,29 @@ test('an unphased legacy stream keeps its existing transcript without appending 
   assert.equal(chunks.find(c => c.block?.acpResult).block.acpResult.finalAnswer, 'Hello ACP');
 });
 
+test('an unphased turn with an empty terminal finalAnswer does not emit acpResult or erase streamed text', { timeout: 5000 }, async t => {
+  const toolOnly = await fixture(t, false, 'permission', async () => {}, [], {
+    updates: [
+      { sessionUpdate: 'tool_call', toolCallId: 'edit-1', title: 'Edit', kind: 'edit', status: 'in_progress' },
+      { sessionUpdate: 'tool_call_update', toolCallId: 'edit-1', status: 'completed', rawOutput: 'ok' },
+    ],
+    result: promptResult(''),
+  });
+  const toolOnlyChunks = await collect(toolOnly.adapter, toolOnly.options('unphased-tool-only'));
+  assert.equal(toolOnlyChunks.filter(c => c.block?.acpResult).length, 0);
+  assert.equal(toolOnlyChunks.at(-1).type, 'finish');
+  assert.equal(toolOnlyChunks.at(-1).reason.kind, 'stop');
+
+  const streamed = await fixture(t, false, 'permission', async () => {}, [], {
+    updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Streamed unphased answer' } }],
+    result: promptResult(''),
+  });
+  const streamedChunks = await collect(streamed.adapter, streamed.options('unphased-streamed-empty-terminal'));
+  assert.equal(streamedChunks.filter(c => c.type === 'text-delta').map(c => c.text).join(''), 'Streamed unphased answer');
+  assert.equal(streamedChunks.filter(c => c.block?.acpResult).length, 0);
+  assert.equal(streamedChunks.at(-1).type, 'finish');
+});
+
 test('an unknown producer phase stays unphased and does not append another terminal copy', { timeout: 5000 }, async t => {
   const f = await fixture(t, true, 'permission', async () => {}, [], {
     updates: [textUpdate('Legacy final answer', 'vendor_hint', 'legacy')], result: promptResult('Legacy final answer'),
@@ -985,13 +1133,22 @@ test('native commands, models and modes are discovered before prompting and stay
   assert.equal(info.configOptions[0].currentValue, 'native-a');
   assert.equal(info.commands[0].name, 'review');
   assert.ok(!f.commands.has('model'));
+  assert.deepEqual(f.commands.get('review').input, { hint: 'Scope' });
+  // ACP agents that do not broadcast /plan get a session-scoped fallback that
+  // shadows DSH 0.3's global built-in /plan and forwards the line verbatim.
+  assert.ok(f.commands.has('plan'));
+  assert.deepEqual(f.commands.get('plan').input, { hint: 'Arguments' });
   await f.commands.get('review').handler({ rawInput: '  current changes' });
   assert.equal(f.sent[0].content[0].text, '/review  current changes');
   assert.equal(f.sent[0].source.kind, 'user');
+  await f.commands.get('review').handler({ rawInput: 'focus' });
+  assert.equal(f.sent.at(-1).content[0].text, '/review focus');
   const updated = await f.adapter.configure(f.local, 'native-model', 'native-b');
   assert.equal(updated.configOptions[0].currentValue, 'native-b');
   assert.ok(f.commands.has('status'));
   assert.ok(!f.commands.has('review'));
+  assert.deepEqual(f.commands.get('status').input, { hint: 'Arguments' });
+  assert.ok(f.commands.has('plan'));
   assert.equal((await f.adapter.configure(f.local, '$mode', 'write')).modes.currentModeId, 'write');
   await collect(f.adapter, f.options('message-1'));
   assert.equal(f.counts().creations, 1);
@@ -1027,7 +1184,18 @@ test('a saved model that left the catalog no longer blocks a forked ACP session'
   assert.equal(f.prompts.length, 0);
 });
 
-test('pinned settings stay with their own agent and a changed catalog fails before prompting', async t => {
+test('a remote plan command replaces the session-scoped /plan fallback', async t => {
+  const f = await fixture(t, false, 'permission', async () => {}, [], {
+    initialCommands: [{ name: 'plan', description: 'Remote plan mode', input: { hint: 'goal' } }],
+  });
+  await f.adapter.describe(f.local);
+  assert.equal(f.commands.get('plan').description, 'Remote plan mode');
+  assert.deepEqual(f.commands.get('plan').input, { hint: 'goal' });
+  await f.commands.get('plan').handler({ rawInput: ' ship it' });
+  assert.equal(f.sent.at(-1).content[0].text, '/plan ship it');
+});
+
+test('pinned settings stay with their own agent and a changed catalog replays only advertised options', async t => {
   const grokModes = { currentModeId: 'acceptEdits', availableModes: [{ id: 'acceptEdits', name: 'Accept Edits' }, { id: 'bypassPermissions', name: 'Always Approve' }] };
   const codexModes = { currentModeId: 'read', availableModes: [{ id: 'read', name: 'Read' }, { id: 'write', name: 'Write' }] };
   const grokModel = { id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: 'grok-2', options: [{ group: 'Grok', name: 'Grok', options: [{ value: 'grok-2', name: 'Grok 2' }, { value: 'grok-2-mini', name: 'Mini' }] }] };
@@ -1074,10 +1242,84 @@ test('pinned settings stay with their own agent and a changed catalog fails befo
   assert.equal(f.prompts.length, 0);
   dropGrokEffort = true;
   const mismatched = spawn('dsh-grok-mismatch', 'oneagents-acp-grok-build');
-  await assert.rejects(f.adapter.describe(mismatched), /Pinned ACP option "reasoningEffort" value "high" is not advertised by grok-build/);
+  const capabilities = await f.adapter.describe(mismatched);
+  assert.deepEqual(f.changes.slice(6).map(change => [change.configId ?? change.modeId, change.value ?? change.modeId]), [
+    ['model', 'grok-2-mini'], ['bypassPermissions', 'bypassPermissions'],
+  ]);
+  assert.equal(capabilities.configOptions.find(option => option.id === 'reasoningEffort')?.currentValue, 'low');
   assert.equal(f.prompts.length, 0);
-  assert.equal(new State(f.config.stateDirectory).get(mismatched.id), undefined);
-  assert.ok(f.closedSessions.includes('remote-' + f.counts().creations));
+  assert.equal(new State(f.config.stateDirectory).get(mismatched.id)?.agent, 'grok-build');
+});
+
+test('a pinned model switch drops options the new model no longer advertises', { timeout: 10000 }, async t => {
+  let currentModel = 'gemini-4-neon';
+  const modelOption = () => ({ id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: currentModel, options: [
+    { value: 'gemini-4-neon', name: 'Neon' }, { value: 'gemini-pro-orchestrator-neon', name: 'Orchestrator' },
+  ] });
+  const thoughtLevel = () => ({ id: 'thought_level', name: 'Thinking Level', type: 'select', currentValue: 'high', options: [
+    { value: 'low', name: 'Low' }, { value: 'medium', name: 'Medium' }, { value: 'high', name: 'High' }, { value: 'xhigh', name: 'Extra' },
+  ] });
+  const catalog = () => currentModel.startsWith('gemini-pro-orchestrator') ? [modelOption()] : [modelOption(), thoughtLevel()];
+  const f = await fixture(t, false, 'permission', async () => {}, [], {
+    onNew: ({ sessionId }) => ({ sessionId, configOptions: catalog(), modes: { currentModeId: 'default', availableModes: [{ id: 'default' }] } }),
+    onConfig: ({ params }) => { if (params.configId === 'model') currentModel = params.value; return { configOptions: catalog() }; },
+  });
+  f.config.agents.push('agy2');
+  const agents = new Map([[f.local.id, f.local]]);
+  f.ctx.agents.get = id => agents.get(id);
+  const spawn = id => {
+    const agent = { id, session: { header: { cwd: f.local.session.header.cwd, agentPreset: 'oneagents-acp-agy2' }, boundary: { openTurnStartSeq: null, lastTurn: 0 } }, ctx: f.local.ctx, followup: f.local.followup };
+    agents.set(id, agent);
+    return agent;
+  };
+  const original = spawn('dsh-agy2');
+  await f.adapter.describe(original);
+  await f.adapter.configure(original, 'thought_level', 'medium');
+  await f.adapter.configure(original, 'model', 'gemini-pro-orchestrator-neon');
+  f.changes.length = 0;
+  // A fresh agy acp session starts on its default model, which advertises thought_level.
+  currentModel = 'gemini-4-neon';
+  const replay = spawn('dsh-agy2-next');
+  const capabilities = await f.adapter.describe(replay);
+  assert.deepEqual(f.changes.map(change => [change.configId, change.value]), [['model', 'gemini-pro-orchestrator-neon']]);
+  assert.deepEqual(capabilities.configOptions.map(option => option.id), ['model']);
+  assert.equal(new State(f.config.stateDirectory).get(replay.id)?.agent, 'agy2');
+});
+
+test('a pinned model switch skips a pinned value the new model no longer advertises', { timeout: 10000 }, async t => {
+  let currentModel = 'gemini-4-neon';
+  const modelOption = () => ({ id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: currentModel, options: [
+    { value: 'gemini-4-neon', name: 'Neon' }, { value: 'claude-opus-5-5', name: 'Claude Opus' },
+  ] });
+  const thoughtLevel = () => currentModel === 'gemini-4-neon'
+    ? { id: 'thought_level', name: 'Thinking Level', type: 'select', currentValue: 'high', options: [
+      { value: 'low', name: 'Low' }, { value: 'medium', name: 'Medium' }, { value: 'high', name: 'High' }, { value: 'xhigh', name: 'Extra' },
+    ] }
+    : { id: 'thought_level', name: 'Thinking Level', type: 'select', currentValue: 'medium', options: [
+      { value: 'low', name: 'Low' }, { value: 'medium', name: 'Medium' }, { value: 'high', name: 'High' },
+    ] };
+  const f = await fixture(t, false, 'permission', async () => {}, [], {
+    onNew: ({ sessionId }) => ({ sessionId, configOptions: [modelOption(), thoughtLevel()], modes: { currentModeId: 'default', availableModes: [{ id: 'default' }] } }),
+    onConfig: ({ params }) => { if (params.configId === 'model') currentModel = params.value; return { configOptions: [modelOption(), thoughtLevel()] }; },
+  });
+  f.config.agents.push('agy2');
+  const agents = new Map([[f.local.id, f.local]]);
+  f.ctx.agents.get = id => agents.get(id);
+  const spawn = id => {
+    const agent = { id, session: { header: { cwd: f.local.session.header.cwd, agentPreset: 'oneagents-acp-agy2' }, boundary: { openTurnStartSeq: null, lastTurn: 0 } }, ctx: f.local.ctx, followup: f.local.followup };
+    agents.set(id, agent);
+    return agent;
+  };
+  const original = spawn('dsh-agy2-value');
+  await f.adapter.describe(original);
+  await f.adapter.configure(original, 'thought_level', 'xhigh');
+  await f.adapter.configure(original, 'model', 'claude-opus-5-5');
+  f.changes.length = 0;
+  currentModel = 'gemini-4-neon';
+  const replay = spawn('dsh-agy2-value-next');
+  const capabilities = await f.adapter.describe(replay);
+  assert.deepEqual(f.changes.map(change => [change.configId, change.value]), [['model', 'claude-opus-5-5']]);
+  assert.equal(capabilities.configOptions.find(option => option.id === 'thought_level')?.currentValue, 'medium');
 });
 
 test('unstarted sessions switch ACP agents and replace native commands', async t => {
@@ -1545,3 +1787,5 @@ test('adapter suppresses duplicate ask_question fallback text when DSH handles t
   const unavailableText = unavailable.chunks.filter(c => c.type === 'text-delta').map(c => c.text).join('');
   assert.equal(unavailableText, `Before question. ${unavailable.fallbackText}`);
 });
+
+registerM1LocalAnswerTests();

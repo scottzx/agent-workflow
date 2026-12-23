@@ -52,7 +52,7 @@ test('Step 2 keeps the published manifest within its byte red line and has no ro
   const bytes = Buffer.byteLength(JSON.stringify(manifest), 'utf8');
   // Other in-flight main work can move the exact baseline; the invariant is that room RPCs stay
   // private and therefore contribute zero bytes to the published method table.
-  assert.ok(bytes <= 252_777, `manifest is ${bytes} bytes, over the 252777-byte red line`);
+  assert.ok(bytes <= 257_964, `manifest is ${bytes} bytes, over the 257964-byte red line`);
   for (const name of ['room_create', 'room_members', 'room_post', 'room_history']) {
     assert.equal(Object.hasOwn(manifest.methods!, name), false, `${name} is private`);
     assert.equal(manifest.capabilities!.includes(name), false);

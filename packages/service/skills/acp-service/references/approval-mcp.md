@@ -24,7 +24,7 @@
 | 工具 | `action` | 用途与核心约束 |
 | --- | --- | --- |
 | `todo` | `list` \| `update` | 列出或维护当前总会话的异步 Todo 看板（upsert / delete，支持 `expectedBoardRevision` CAS 与 `clientRequestId` 幂等）。 |
-| `task` | `dispatch` \| `continue` \| `query` \| `review` \| `cancel` \| `ack` | **派单强制进待办**：`dispatch` 必须四选一提供 `todoId` / `todo`（行内单条 `{ todoId, title, goal }`）/ `todoIds` / `todos`。支持 `targetId` 或 `remote`（自动归一为 `host:<remote>`）、`sandboxMode`、`isolation`/`isolationMerge`。`query` 传 `jobId` 查单条、省略则分页列单。 |
+| `task` | `dispatch` \| `continue` \| `query` \| `review` \| `cancel` \| `ack` | **派单强制进待办**：`dispatch` 必须四选一提供 `todoId` / `todo`（行内单条 `{ todoId, title, goal }`）/ `todoIds` / `todos`。支持 `targetId` 或 `remote`（自动归一为 `host:<remote>`）、`sandboxMode`、`isolation`/`isolationMerge`。`query` 传 `jobId` 查单条、省略则分页列单；同一调用方 30 秒内重复查询同一 job 会直接短路并返回当前账本状态与 `pollingReminder`（A2A 任务可异步执行、不阻塞，完成后系统会主动提醒）。账本由后台 reconcile 按 `pollIntervalMs`（默认 3 秒）刷新，不是 30 秒旧状态；列表内部详情读与 `review` 内部读带 `x-1agents-query-fresh: 1` 不占此窗口。 |
 | `approval` | `list` \| `answer` \| `decide_proposal` | 查看待审批/委派子树请求，审批/答复 `ProcessRequest`（`outcome`: permission `approved\|rejected\|cancelled`、plan `approved\|rejected\|abandoned`、question `accepted\|cancelled`），或裁决任务单改进提议。 |
 | `discover` | `targets` \| `role_rules` | `targets` 列出可用执行目标并只读扫描 `<cwd>/.1agents/tasks/*`；`role_rules` 读取角色规则与检查清单。 |
 | `observe` | `telemetry` \| `exemplar` | `telemetry` 只读 `GET /workbench/telemetry/*`（`trace` / `timeline` / `handoff` / `distill`，需配置 `A2A_WORKBENCH_TOKEN`）；`exemplar` 收藏样板用于双源蒸馏。 |

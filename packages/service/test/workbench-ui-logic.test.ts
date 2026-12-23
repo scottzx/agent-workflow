@@ -3,6 +3,7 @@
  * lights. None of it needs a DOM, so the same functions the page imports stay checkable in node.
  */
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
     approvalsEmptyText,
@@ -13,12 +14,28 @@ import {
     type ApprovalQueueEntry,
 } from '../workbench-ui/src/approvals-queue.js';
 import { acpWorkflowHash, parseAcpWorkflowHash } from '../workbench-ui/src/model.js';
-import { hashForModule, isCollaborationModule, moduleFromHash, modules, telemetrySubtabFromHash } from '../workbench-ui/src/routing.js';
+import { embedConfigFromSearch, hashForModule, isCollaborationModule, moduleFromHash, modules, telemetrySubtabFromHash } from '../workbench-ui/src/routing.js';
 import { filterWorkflows, summarizeWorkflowVersions, workflowErrorMessage } from '../workbench-ui/src/workflows-model.js';
 import { roleRsiNotice } from '../workbench-ui/src/rsi-notice.js';
 import { ticketLights } from '../workbench-ui/src/ticket-lights.js';
-import { extractDswTokenOverrides, inferHostColorScheme } from '../workbench-ui/src/dsw-theme-sync.js';
+import {
+    DSW_CANONICAL_TOKENS,
+    DSW_HOST_EXTRA_TOKENS,
+    extractDswTokenOverrides,
+    inferHostColorScheme,
+    installDswHostThemeSync,
+    mergeDswTokenOverrides,
+} from '../workbench-ui/src/dsw-theme-sync.js';
 import { CANVAS_PAN_INTERACTIVE, CANVAS_PAN_THRESHOLD } from '../workbench-ui/src/canvas-pan.js';
+import {
+    answerPreviewFromAnswer,
+    buildAnswerPayload,
+    formatAnswerForDisplay,
+    inferOtherOptionLabel,
+    isQuestionAnswered,
+    isOtherOptionText,
+    legacyAnswerForDetail,
+} from '../src/execution/process-answer-view.js';
 
 interface QueueItem extends ApprovalQueueEntry {
     id: string;
@@ -430,17 +447,67 @@ test('CR R1 S5: drilling while the list is open closes the list AND pushes the c
     assert.equal(sessionViewResetsScroll(listed, { kind: 'drill', frame: { sessionId: 'a' } }), true);
 });
 
+test('embedConfigFromSearch parses trajectory embed mode and sanitizes sessionId', () => {
+    assert.deepEqual(embedConfigFromSearch(''), {});
+    assert.deepEqual(embedConfigFromSearch('?embed=trajectory&sessionId=session-123'), {
+        embed: 'trajectory',
+        sessionId: 'session-123',
+    });
+    assert.deepEqual(embedConfigFromSearch('?embed=unknown&sessionId=session-123'), {
+        sessionId: 'session-123',
+    });
+    // Rejects control characters in sessionId.
+    assert.deepEqual(embedConfigFromSearch('?embed=trajectory&sessionId=bad%0Aid'), {
+        embed: 'trajectory',
+    });
+});
+
+function fakeDswElement(attributes: Record<string, string> = {}): any {
+    const properties = new Map<string, string>();
+    const attrs = new Map<string, string>(Object.entries(attributes));
+    return {
+        properties,
+        style: {
+            getPropertyValue: (name: string) => properties.get(name) ?? '',
+            setProperty: (name: string, value: string) => {
+                properties.set(name, value);
+            },
+            removeProperty: (name: string) => {
+                properties.delete(name);
+                return '';
+            },
+        },
+        getAttribute: (name: string) => (attrs.has(name) ? attrs.get(name)! : null),
+        setAttribute: (name: string, value: string) => {
+            attrs.set(name, value);
+        },
+        removeAttribute: (name: string) => {
+            attrs.delete(name);
+        },
+        classList: { contains: (name: string) => (attrs.get('class') ?? '').split(/\s+/).includes(name) },
+    };
+}
+
+function dswComputedStyle(values: Record<string, string>, colorScheme?: string): any {
+    return { getPropertyValue: (name: string) => values[name] ?? '', colorScheme };
+}
+
 test('dsw-theme-sync extracts live --dsw-* custom properties and infers host light/dark theme', () => {
     const map: Record<string, string> = {
         '--dsw-alias-bg-base': ' #151517 ',
         '--dsw-alias-border-l2': 'rgba(255,255,255,0.1)',
         '--dsw-custom-accent': '#4f46e5',
+        '--ds-font-family-code': "'SF Mono', monospace",
+        '--dsh-content-font-size': '15px',
+        '--dsh-content-font-size-secondary': '13px',
         '--unrelated-var': 'red',
+        '--dsh-unknown': 'ignored',
     };
     const style = {
         0: '--dsw-custom-accent',
         1: '--unrelated-var',
-        length: 2,
+        2: '--dsh-content-font-size',
+        length: 3,
         getPropertyValue: (name: string) => map[name] ?? '',
     };
     const tokens = extractDswTokenOverrides(style);
@@ -448,11 +515,186 @@ test('dsw-theme-sync extracts live --dsw-* custom properties and infers host lig
     assert.equal(tokens['--dsw-alias-border-l2'], 'rgba(255,255,255,0.1)');
     assert.equal(tokens['--dsw-custom-accent'], '#4f46e5');
     assert.equal('--unrelated-var' in tokens, false);
+    // DSH 0.3's :root reading-size/font tokens are not --dsw-* prefixed but must travel too.
+    assert.equal(tokens['--ds-font-family-code'], "'SF Mono', monospace");
+    assert.equal(tokens['--dsh-content-font-size'], '15px');
+    assert.equal(tokens['--dsh-content-font-size-secondary'], '13px');
+    assert.equal('--dsh-unknown' in tokens, false);
 
     assert.equal(inferHostColorScheme({ getAttribute: name => (name === 'data-theme' ? 'dark' : null) }), 'dark');
     assert.equal(inferHostColorScheme({ classList: { contains: cls => cls === 'light' } }), 'light');
     assert.equal(inferHostColorScheme({}, 'dark'), 'dark');
     assert.equal(inferHostColorScheme({}, 'normal'), undefined);
+    // DSH 0.3: body[data-ds-dark-theme] is a boolean attribute — even the empty string means dark.
+    assert.equal(inferHostColorScheme({ getAttribute: name => (name === 'data-ds-dark-theme' ? '' : null) }), 'dark');
+    assert.equal(inferHostColorScheme({ getAttribute: name => (name === 'data-ds-dark-theme' ? 'dark' : null) }), 'dark');
+    assert.equal(inferHostColorScheme({ hasAttribute: name => name === 'data-ds-dark-theme' }), 'dark');
+    assert.equal(inferHostColorScheme({ getAttribute: name => (name === 'data-color-scheme' ? 'dark' : null) }), 'dark');
+    assert.equal(inferHostColorScheme({ classList: { contains: cls => cls === 'dark' } }), 'dark');
+    // The official body boolean wins over a contradicting legacy data-theme attribute.
+    assert.equal(
+        inferHostColorScheme({ getAttribute: name => (name === 'data-ds-dark-theme' ? '' : name === 'data-theme' ? 'light' : null) }),
+        'dark',
+    );
+});
+
+test('DSW_CANONICAL_TOKENS covers the DSH 0.3 radius, elevation, font, link, scrollbar, settings and focus tokens', () => {
+    const canonical: readonly string[] = DSW_CANONICAL_TOKENS;
+    for (const token of [
+        '--dsw-radius-xs',
+        '--dsw-radius-sm',
+        '--dsw-radius-md',
+        '--dsw-radius-lg',
+        '--dsw-radius-xl',
+        '--dsw-radius-panel',
+        '--dsw-elevation-panel',
+        '--dsw-elevation-prominent',
+        '--dsw-elevation-soft',
+        '--dsw-font-family',
+        '--ds-font-family-code',
+        '--dsw-alias-bg-module-platform',
+        '--dsw-alias-settings-card-fill',
+        '--dsw-alias-settings-card-stroke',
+        '--dsw-alias-link',
+        '--dsw-alias-scrollbar-bg-l1',
+        '--dsw-alias-scrollbar-bg-l2',
+        '--dsw-focus-ring-width',
+        '--dsw-focus-ring-color',
+        '--dsh-content-font-size',
+        '--dsh-content-font-size-secondary',
+    ]) {
+        assert.ok(canonical.includes(token), `${token} missing from DSW_CANONICAL_TOKENS`);
+    }
+    assert.deepEqual([...DSW_HOST_EXTRA_TOKENS], [
+        '--ds-font-family-code',
+        '--dsh-content-font-size',
+        '--dsh-content-font-size-secondary',
+    ]);
+});
+
+test('dsw-theme-sync merges the documentElement and body snapshots with body precedence', () => {
+    const rootStyle = dswComputedStyle({
+        '--dsw-alias-bg-base': '#ffffff',
+        '--dsw-alias-label-primary': '#111111',
+        '--dsw-radius-panel': '28px',
+    });
+    const bodyStyle = dswComputedStyle({
+        '--dsw-alias-bg-base': '#151517',
+        '--dsw-alias-label-primary': '#eeeeee',
+        '--dsh-content-font-size': '16px',
+    });
+    const merged = mergeDswTokenOverrides(rootStyle, bodyStyle);
+    assert.equal(merged['--dsw-alias-bg-base'], '#151517');
+    assert.equal(merged['--dsw-alias-label-primary'], '#eeeeee');
+    assert.equal(merged['--dsw-radius-panel'], '28px');
+    assert.equal(merged['--dsh-content-font-size'], '16px');
+    assert.equal(mergeDswTokenOverrides(rootStyle)['--dsw-alias-bg-base'], '#ffffff');
+});
+
+test('dsw-theme-sync mirrors both DSH 0.3 roots and writes data-theme + body[data-ds-dark-theme] to the iframe', () => {
+    const parentRoot = fakeDswElement();
+    const parentBody = fakeDswElement({ 'data-ds-dark-theme': '' });
+    const localRoot = fakeDswElement();
+    const localBody = fakeDswElement();
+    let rootValues: Record<string, string> = {
+        '--dsw-radius-panel': '28px',
+        '--dsw-alias-bg-base': '#ffffff',
+        '--dsw-alias-label-primary': '#111111',
+        '--ds-font-family-code': "'SF Mono', monospace",
+    };
+    let bodyValues: Record<string, string> = {
+        '--dsw-alias-bg-base': '#151517',
+        '--dsw-alias-label-primary': '#eeeeee',
+        '--dsw-alias-link': '#7aaaff',
+        '--dsh-content-font-size': '15px',
+        '--dsh-content-font-size-secondary': '14px',
+    };
+    let hostColorScheme: string | undefined;
+    const parentWin: any = {
+        getComputedStyle: (el: any) => dswComputedStyle(el === parentRoot ? rootValues : bodyValues, hostColorScheme),
+    };
+    const parentDoc: any = { documentElement: parentRoot, body: parentBody, defaultView: parentWin };
+    parentWin.document = parentDoc;
+    const iframeWin: any = { parent: parentWin };
+    let notify: (() => void) | undefined;
+    class FakeMutationObserver {
+        constructor(callback: () => void) {
+            notify = callback;
+        }
+        observe(): void {}
+        disconnect(): void {}
+    }
+    const env: any = {
+        window: iframeWin,
+        document: { documentElement: localRoot, body: localBody },
+        MutationObserver: FakeMutationObserver,
+    };
+
+    const dispose = installDswHostThemeSync(env);
+    // body overrides the same token from :root; root-only tokens stay visible.
+    assert.equal(localRoot.properties.get('--dsw-alias-bg-base'), '#151517');
+    assert.equal(localRoot.properties.get('--dsw-radius-panel'), '28px');
+    assert.equal(localRoot.properties.get('--dsh-content-font-size'), '15px');
+    assert.equal(localRoot.properties.get('--dsh-content-font-size-secondary'), '14px');
+    assert.equal(localRoot.properties.get('--ds-font-family-code'), "'SF Mono', monospace");
+    assert.equal(localBody.properties.get('--dsw-alias-bg-base'), '#151517');
+    assert.equal(localBody.properties.get('--dsw-alias-link'), '#7aaaff');
+    assert.equal(localRoot.getAttribute('data-theme'), 'dark');
+    assert.equal(localBody.getAttribute('data-ds-dark-theme'), '');
+
+    // Host goes light: the boolean body attribute is removed and both iframe roots follow.
+    parentBody.removeAttribute('data-ds-dark-theme');
+    hostColorScheme = 'light';
+    bodyValues = { ...bodyValues, '--dsw-alias-bg-base': '#ffffff' };
+    delete bodyValues['--dsw-alias-link'];
+    notify?.();
+    assert.equal(localRoot.getAttribute('data-theme'), 'light');
+    assert.equal(localBody.getAttribute('data-ds-dark-theme'), null);
+    assert.equal(localRoot.properties.get('--dsw-alias-bg-base'), '#ffffff');
+    assert.equal(localRoot.properties.has('--dsw-alias-link'), false);
+    assert.equal(localBody.properties.has('--dsw-alias-link'), false);
+    dispose();
+});
+
+test('dsw-theme-sync MutationObserver watches both DSH 0.3 roots and cleanup disconnects', () => {
+    const parentRoot = fakeDswElement({ 'data-theme': 'dark' });
+    const parentBody = fakeDswElement();
+    const localRoot = fakeDswElement();
+    const localBody = fakeDswElement();
+    const parentWin: any = { getComputedStyle: () => dswComputedStyle({}) };
+    const parentDoc: any = { documentElement: parentRoot, body: parentBody, defaultView: parentWin };
+    parentWin.document = parentDoc;
+    const observed: Array<{ target: unknown; options: any }> = [];
+    let disconnectCount = 0;
+    class FakeMutationObserver {
+        observe(target: unknown, options: any): void {
+            observed.push({ target, options });
+        }
+        disconnect(): void {
+            disconnectCount += 1;
+        }
+    }
+    const env: any = {
+        window: { parent: parentWin },
+        document: { documentElement: localRoot, body: localBody },
+        MutationObserver: FakeMutationObserver,
+    };
+    const dispose = installDswHostThemeSync(env);
+
+    assert.equal(observed.length, 2);
+    assert.equal(observed[0].target, parentRoot);
+    assert.equal(observed[1].target, parentBody);
+    for (const { options } of observed) {
+        assert.equal(options.attributes, true);
+        assert.deepEqual(
+            [...options.attributeFilter].sort(),
+            ['class', 'data-color-scheme', 'data-ds-dark-theme', 'data-theme', 'style'],
+        );
+    }
+    dispose();
+    assert.equal(disconnectCount, 1);
+    dispose();
+    assert.equal(disconnectCount, 1);
 });
 
 test('canvas panning only hijacks a mouse drag on empty canvas, never a click on a control', () => {
@@ -490,4 +732,95 @@ test('approval badge counts separate urgent execution/business decisions from go
     assert.equal(countUrgentApprovals({ process_request: 0, step_gate: 0, review: 0, handoff: 0, proposal: 5 }), 0);
     assert.equal(countUrgentApprovals(undefined), 0);
     assert.equal(countGovernanceApprovals(null), 0);
+});
+
+test('the other option is inferred from a strict label rule, and ordinary options never match', () => {
+    // The plugin keeps a byte-identical copy of this rule; both surfaces are checked against one table.
+    const table = JSON.parse(readFileSync(new URL('../../dsh-plugin/test/helpers/other-option-cases.json', import.meta.url), 'utf8')) as { label: string; other: boolean }[];
+    for (const item of table) assert.equal(isOtherOptionText(item.label), item.other, `shared case ${item.label}`);
+    const other = { question: 'Pick one', options: [{ label: 'A' }, { label: 'C（其他，请说明）' }] };
+    assert.equal(inferOtherOptionLabel(other), 'C（其他，请说明）');
+    assert.equal(inferOtherOptionLabel({ question: 'Pick one', options: [{ label: '其他' }] }), '其他');
+    assert.equal(inferOtherOptionLabel({ question: 'Pick one', options: [{ label: 'Other' }] }), 'Other');
+    assert.equal(inferOtherOptionLabel({ question: 'Pick one', options: [{ label: '请说明' }] }), '请说明');
+    assert.equal(inferOtherOptionLabel({ question: 'Pick one', options: [{ label: 'C（其他/请说明）' }] }), 'C（其他/请说明）');
+    // A word that merely CONTAINS the marker is an ordinary option, never the "other" choice.
+    assert.equal(inferOtherOptionLabel({ question: 'Pick one', options: [{ label: 'Customer data' }] }), undefined);
+    assert.equal(inferOtherOptionLabel({ question: 'Pick one', options: [{ label: 'Use another branch' }] }), undefined);
+    assert.equal(inferOtherOptionLabel({ question: 'Pick one', options: [{ label: 'Another option' }] }), undefined);
+    // A real "other" option is found even when an ordinary option sits in front of it.
+    assert.equal(inferOtherOptionLabel({ question: 'Pick one',
+        options: [{ label: 'Customer data' }, { label: 'C（其他/请说明）' }] }), 'C（其他/请说明）');
+    // A short description is a hint; a long sentence that merely mentions the word is not.
+    assert.equal(inferOtherOptionLabel({ question: 'Pick one', options: [{ label: 'C', description: 'Other — please specify' }] }), 'C');
+    assert.equal(inferOtherOptionLabel({ question: 'Pick one',
+        options: [{ label: 'D', description: 'Please specify the number of targets' }] }), undefined);
+    // An explicit label from the upstream always wins.
+    assert.equal(inferOtherOptionLabel({ ...other, otherOptionLabel: 'A' }), 'A');
+});
+
+test('selecting the other option keeps the submit disabled until non-blank text is entered', () => {
+    const question = { question: 'Pick one', options: [{ label: 'A' }, { label: 'C（其他，请说明）' }] };
+    assert.equal(isQuestionAnswered(question, undefined, undefined), false);
+    assert.equal(isQuestionAnswered(question, 'A', undefined), true);
+    assert.equal(isQuestionAnswered(question, 'C（其他，请说明）', undefined), false);
+    assert.equal(isQuestionAnswered(question, 'C（其他，请说明）', '   '), false);
+    assert.equal(isQuestionAnswered(question, 'C（其他，请说明）', '  想看测试报告  '), true);
+    // Multi-select keeps its old rule unless the other option is among the choices.
+    assert.equal(isQuestionAnswered({ ...question, multiSelect: true }, ['A'], undefined), true);
+    assert.equal(isQuestionAnswered({ ...question, multiSelect: true }, ['C（其他，请说明）'], ''), false);
+    // A free-text question answers nothing when the box only holds whitespace.
+    const free = { question: 'Free text' };
+    assert.equal(isQuestionAnswered(free, '   ', undefined), false);
+    assert.equal(isQuestionAnswered(free, '', undefined), false);
+    assert.equal(isQuestionAnswered(free, ' 答复 ', undefined), true);
+    // A padded option value still counts as the option it names.
+    assert.equal(isQuestionAnswered(question, '  A  ', undefined), true);
+});
+
+test('a page answer submits both the legacy value and the structured detail', () => {
+    const questions = [
+        { question: 'Pick one', options: [{ label: 'A' }, { label: 'C（其他，请说明）' }] },
+        { question: 'Free text' },
+    ];
+    const payload = buildAnswerPayload(questions,
+        { 'Pick one': 'C（其他，请说明）', 'Free text': '  自定义答复  ' },
+        { 'Pick one': '  想看测试报告  ' });
+    assert.deepEqual(payload.answerDetails, {
+        'Pick one': { value: 'C（其他，请说明）', otherText: '想看测试报告' },
+        'Free text': { value: '自定义答复' },
+    });
+    // The legacy array is what DSH's selected + custom mapper already understands: no plugin byte change.
+    assert.deepEqual(payload.answers, {
+        'Pick one': ['C（其他，请说明）', '想看测试报告'],
+        'Free text': '自定义答复',
+    });
+    assert.deepEqual(legacyAnswerForDetail({ value: ['A', 'B'] }), ['A', 'B']);
+    assert.deepEqual(legacyAnswerForDetail({ value: 'A', otherText: '  x  ' }), ['A', 'x']);
+});
+
+test('answered cards and resolved notices show the explanatory text, not just the option label', () => {
+    const question = { question: 'Pick one', options: [{ label: 'A' }, { label: 'C（其他，请说明）' }] };
+    const detail = { value: 'C（其他，请说明）', otherText: '想看测试报告' };
+    assert.equal(formatAnswerForDisplay(detail, { otherOptionLabel: 'C（其他，请说明）' }), 'C（其他，请说明） · 补充说明：想看测试报告');
+    assert.equal(formatAnswerForDisplay(detail), 'C（其他，请说明） · 想看测试报告');
+    // Legacy answers stay readable: option label followed by free text.
+    assert.equal(formatAnswerForDisplay(['A', 'C（其他，请说明）', '旧答案'], { otherOptionLabel: 'C（其他，请说明）' }), 'A、C（其他，请说明） · 补充说明：旧答案');
+    assert.equal(formatAnswerForDisplay('A'), 'A');
+    const preview = answerPreviewFromAnswer(
+        { 'Pick one': ['C（其他，请说明）', '想看测试报告'] }, { 'Pick one': detail }, [question]);
+    assert.equal(preview, 'C（其他，请说明） · 补充说明：想看测试报告');
+    assert.equal(answerPreviewFromAnswer({ 'Pick one': 'A' }, undefined, [question]), 'A');
+});
+
+test('a legacy multi-select answer keeps every chosen option and separates the free text', () => {
+    const question = { question: 'Pick many', options: [{ label: 'A' }, { label: 'C（其他，请说明）' }], multiSelect: true };
+    // The offered options tell the choices from the explanation: 'A' is a choice, not part of the text.
+    assert.equal(formatAnswerForDisplay(['C（其他，请说明）', 'A', '我的说明'],
+        { otherOptionLabel: 'C（其他，请说明）', options: question.options }), 'C（其他，请说明）、A · 补充说明：我的说明');
+    assert.equal(answerPreviewFromAnswer({ 'Pick many': ['C（其他，请说明）', 'A', '我的说明'] }, undefined, [question]),
+        'C（其他，请说明）、A · 补充说明：我的说明');
+    // Without the option list the legacy "marker then text" convention still applies.
+    assert.equal(formatAnswerForDisplay(['C（其他，请说明）', 'A', '我的说明'], { otherOptionLabel: 'C（其他，请说明）' }),
+        'C（其他，请说明） · 补充说明：A 我的说明');
 });

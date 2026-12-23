@@ -65,7 +65,13 @@ jobs:
                   .1agents/*|examples/*)
                     run_service=true
                     ;;
-                  packages/dsh-plugin/*|packages/dsh-a2a/*|packages/dsh-path-fence/*)
+                  packages/dsh-plugin/*)
+                    # service 的跨表面逐字一致性用例直接比对 dsh-plugin 构建产物；
+                    # 插件改动也必须触发 service-test，否则该契约在 CI 中不会执行。
+                    run_service=true
+                    run_dsh=true
+                    ;;
+                  packages/dsh-a2a/*|packages/dsh-path-fence/*)
                     run_dsh=true
                     ;;
                 esac
@@ -194,6 +200,8 @@ jobs:
           name: service-build
       - name: Restore service build with executable permissions
         run: tar -xzf service-build.tgz -C packages/service
+      - name: Build DSH plugin for the cross-surface coordinator contract test
+        run: pnpm --filter @1agents/dsh-acp build
       # The RSI role checks run check_outline.py, which needs a jsonschema with Draft 2020-12.
       - uses: actions/setup-python@v5
         with:

@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { createServer } from 'node:http';
 import test from 'node:test';
 import { bindA2AExecution, unbindA2AExecution } from '@1agents/acp-service/a2a';
 import { registerNativeApprovals } from '../dist/native-approvals.js';
+import { createWorkbenchProcessClient } from '../dist/process-requests.js';
 
 const execution = { jobId: 'job-native', attemptId: 'attempt-native' };
 
@@ -24,20 +26,33 @@ function steerableAgent(overrides = {}) {
   return { agent, steered };
 }
 
-/** The registered listener, plus a process-request client whose answer each test sets. */
+/** The registered listeners, plus a process-request client whose answer each test sets. */
 function harness(answer = async () => ({ status: 'answered', answer: { outcome: 'approved' } }), options = {}) {
   const calls = { open: [], wait: [], report: [] };
+  const listeners = new Map();
+  const disposers = [];
   let registered;
-  const ctx = { on(name, listener, options) { registered = { name, listener, options }; return () => {}; } };
+  const ctx = { on(name, listener, options) {
+    registered = { name, listener, options };
+    const list = listeners.get(name) ?? [];
+    list.push(listener);
+    listeners.set(name, list);
+    return () => { const index = list.indexOf(listener); if (index >= 0) list.splice(index, 1); };
+  } };
   const client = {
     async open(input) { calls.open.push(input); if (harness.failOpen) throw new Error('gateway unreachable'); return { requestId: input.requestId, deadlineAt: '2099-01-01T00:00:00.000Z', status: 'pending' }; },
     async wait(input) { calls.wait.push(input); return answer(input); },
     async report(input) { calls.report.push(input); },
   };
-  registerNativeApprovals(ctx, client, options);
+  disposers.push(registerNativeApprovals(ctx, client, options));
   const ask = (req, next = async () => 'unavailable') => registered.listener({ toolName: 'bash', reason: 'pip install jsonschema', signal: new AbortController().signal,
-    ...req, agent: { id: 'dsh-native', session: { header: { agentPreset: 'standard' } }, ...req.agent } }, next);
-  return { registered, calls, ask };
+    ...req, agent: { id: 'dsh-native', ...req.agent, session: { header: { agentPreset: 'standard' }, ...req.agent?.session } } }, next);
+  const preExecute = (exec, next = async () => ({ kind: 'allow' })) => {
+    const listener = (listeners.get('tools/pre-execute') ?? [])[0];
+    assert.equal(typeof listener, 'function', 'tools/pre-execute observer is registered');
+    return listener(exec, next);
+  };
+  return { registered, listeners, calls, ask, preExecute, dispose: () => disposers.forEach(fn => fn()) };
 }
 
 test('the listener runs ahead of the host UI on approval/request', () => {
@@ -271,4 +286,142 @@ test('the workbench client open timeout defaults to 15_000 ms and can be overrid
   }
   assert.equal(captured[0], 15_000, 'the default open timeout is 15s, not the old hard-coded 5s');
   assert.equal(captured[1], 250, 'the timeout option overrides the default');
+});
+
+/** Request id derived from structured facts included in the idempotency hash. */
+function requestIdForFacts(callId, toolName, reason, facts) {
+  const body = [callId, toolName, reason, [facts.toolKind, facts.argv ?? null, facts.paths ?? null, facts.risk ?? null]];
+  return `prc-${createHash('sha256').update(JSON.stringify([execution.jobId, execution.attemptId, 'permission', body])).digest('hex').slice(0, 32)}`;
+}
+
+test('pre-execute facts correlate by agentId+callId and pass structured fields to client.open', async t => {
+  bindA2AExecution('dsh-native', execution);
+  t.after(() => unbindA2AExecution('dsh-native'));
+  const { calls, ask, preExecute, dispose } = harness();
+  t.after(dispose);
+  const next = async () => ({ kind: 'allow' });
+  const exec = { name: 'bash', callId: 'call-fact', arguments: { command: 'cat /tmp/demo.txt' }, agent: { session: { id: 'dsh-native' } } };
+  assert.deepEqual(await preExecute(exec, next), { kind: 'allow' }, 'the observer does not alter the fence decision');
+  assert.equal(await ask({ callId: 'call-fact', toolName: 'bash', reason: 'run cat /tmp/demo.txt' }), 'allowed-once');
+  const facts = { toolKind: 'read', argv: ['cat', '/tmp/demo.txt'], paths: ['/tmp/demo.txt'], risk: 'low' };
+  assert.deepEqual({ ...calls.open[0], requestId: undefined }, {
+    requestId: undefined, jobId: 'job-native', attemptId: 'attempt-native', sessionId: 'dsh-native',
+    kind: 'permission', toolTitle: 'cat', toolDetail: 'run cat /tmp/demo.txt', ...facts,
+  });
+  assert.equal(calls.open[0].requestId, requestIdForFacts('call-fact', 'bash', 'run cat /tmp/demo.txt', facts));
+});
+
+test('without correlated pre-execute facts there is no regex inference and no structured field', async t => {
+  bindA2AExecution('dsh-native', execution);
+  t.after(() => unbindA2AExecution('dsh-native'));
+  const { calls, ask, preExecute } = harness();
+  await preExecute({ name: 'bash', callId: 'call-shell-meta', arguments: { command: 'cat /tmp/demo.txt; rm -rf /tmp/x' }, agent: { session: { id: 'dsh-native' } } });
+  assert.equal(await ask({ callId: 'call-shell-meta', toolName: 'bash', reason: 'cat /tmp/demo.txt' }), 'allowed-once');
+  assert.equal(await ask({ callId: 'call-missing', toolName: 'bash', reason: 'cat /tmp/demo.txt' }), 'allowed-once');
+  for (const open of calls.open) {
+    assert.equal(open.toolKind, undefined);
+    assert.equal(open.argv, undefined);
+    assert.equal(open.paths, undefined);
+    assert.equal(open.risk, undefined);
+    assert.equal(open.toolTitle, 'bash');
+  }
+  assert.equal(calls.open[0].requestId, requestIdFor('call-shell-meta', 'bash', 'cat /tmp/demo.txt'));
+  assert.equal(calls.open[1].requestId, requestIdFor('call-missing', 'bash', 'cat /tmp/demo.txt'));
+});
+
+test('facts are consumed once, isolated by agentId+callId, and expire after the short TTL', async t => {
+  bindA2AExecution('dsh-native', execution);
+  bindA2AExecution('dsh-other', execution);
+  t.after(() => { unbindA2AExecution('dsh-native'); unbindA2AExecution('dsh-other'); });
+  const { calls, ask, preExecute, dispose } = harness(undefined, { approvalFactsTtlMs: 100 });
+  t.after(dispose);
+  await preExecute({ name: 'bash', callId: 'shared', arguments: { command: 'cat /tmp/a.txt' }, agent: { session: { id: 'dsh-native' } } });
+  await preExecute({ name: 'bash', callId: 'shared', arguments: { command: 'cat /tmp/b.txt' }, agent: { session: { id: 'dsh-other' } } });
+  assert.equal(await ask({ callId: 'shared', toolName: 'bash' }), 'allowed-once');
+  assert.equal(await ask({ callId: 'shared', toolName: 'bash', agent: { id: 'dsh-other', session: { id: 'dsh-other' } } }), 'allowed-once');
+  assert.equal(await ask({ callId: 'shared', toolName: 'bash' }), 'allowed-once', 'consumed facts are never reused');
+  assert.equal(calls.open[0].argv.join(' '), 'cat /tmp/a.txt');
+  assert.equal(calls.open[1].argv.join(' '), 'cat /tmp/b.txt');
+  assert.equal(calls.open[2].argv, undefined);
+  await preExecute({ name: 'bash', callId: 'expired', arguments: { command: 'cat /tmp/expired.txt' }, agent: { session: { id: 'dsh-native' } } });
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.equal(await ask({ callId: 'expired', toolName: 'bash' }), 'allowed-once');
+  assert.equal(calls.open[3].argv, undefined, 'expired facts fail closed');
+  await preExecute({ name: 'bash', callId: 'different', arguments: { command: 'cat /tmp/c.txt' }, agent: { session: { id: 'dsh-native' } } });
+  assert.equal(await ask({ callId: 'different', toolName: 'bash' }), 'allowed-once');
+  assert.equal(calls.open[4].argv.join(' '), 'cat /tmp/c.txt', 'other call ids keep their own facts');
+});
+
+test('same callId with different argv produces different idempotent request ids', async t => {
+  bindA2AExecution('dsh-native', execution);
+  t.after(() => unbindA2AExecution('dsh-native'));
+  const { calls, ask, preExecute } = harness();
+  await preExecute({ name: 'bash', callId: 'same-call', arguments: { command: 'cat /tmp/one.txt' }, agent: { session: { id: 'dsh-native' } } });
+  await ask({ callId: 'same-call', toolName: 'bash' });
+  await preExecute({ name: 'bash', callId: 'same-call', arguments: { command: 'cat /tmp/two.txt' }, agent: { session: { id: 'dsh-native' } } });
+  await ask({ callId: 'same-call', toolName: 'bash' });
+  assert.notEqual(calls.open[0].requestId, calls.open[1].requestId);
+  assert.deepEqual(calls.open[0].argv, ['cat', '/tmp/one.txt']);
+  assert.deepEqual(calls.open[1].argv, ['cat', '/tmp/two.txt']);
+});
+
+test('M1: a strict gateway rejecting structured facts still opens the native human approval card', async t => {
+  bindA2AExecution('dsh-native', execution);
+  t.after(() => unbindA2AExecution('dsh-native'));
+  const opened = [];
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8');
+      const input = body ? JSON.parse(body) : undefined;
+      if (req.method === 'POST' && req.url.endsWith('/process-requests')) {
+        opened.push(input);
+        if (['toolKind', 'argv', 'paths', 'risk'].some(key => key in input)) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Invalid workbench parameters' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ requestId: input.requestId, deadlineAt: '2099-01-01T00:00:00.000Z', status: 'pending' }));
+        return;
+      }
+      // The human answered "reject" on the workbench card.
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ requestId: 'prc-1', jobId: execution.jobId, kind: 'permission', status: 'answered',
+        deadlineAt: '2099-01-01T00:00:00.000Z', answer: { clientRequestId: 'wb-reject', outcome: 'rejected', note: 'not allowed' } }));
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const listeners = new Map();
+  const ctx = { on(name, listener) {
+    const list = listeners.get(name) ?? [];
+    list.push(listener);
+    listeners.set(name, list);
+    return () => { const i = list.indexOf(listener); if (i >= 0) list.splice(i, 1); };
+  } };
+  const client = createWorkbenchProcessClient({ url: `http://127.0.0.1:${server.address().port}` });
+  const dispose = registerNativeApprovals(ctx, client);
+  t.after(dispose);
+  const { agent, steered } = steerableAgent();
+  const preExecute = (listeners.get('tools/pre-execute') ?? [])[0];
+  const approval = (listeners.get('approval/request') ?? [])[0];
+  await preExecute({ name: 'bash', callId: 'strict-call', arguments: { command: 'cat /tmp/demo.txt' }, agent: { session: { id: 'dsh-native' } } },
+    async () => ({ kind: 'allow' }));
+  const outcome = await approval({ toolName: 'bash', reason: 'run cat /tmp/demo.txt', callId: 'strict-call',
+    signal: new AbortController().signal, agent }, async () => 'allowed-once');
+  assert.equal(outcome, 'rejected', 'the human rejection reaches the native approval fence');
+  assert.equal(opened.length, 2, 'the structured open is rejected 400 and the legacy open creates one card');
+  assert.equal(opened[0].toolKind, 'read');
+  assert.deepEqual(opened[0].argv, ['cat', '/tmp/demo.txt']);
+  assert.equal(opened[0].requestId, requestIdForFacts('strict-call', 'bash', 'run cat /tmp/demo.txt',
+    { toolKind: 'read', argv: ['cat', '/tmp/demo.txt'], paths: ['/tmp/demo.txt'], risk: 'low' }));
+  assert.equal(opened[1].requestId, opened[0].requestId, 'the fallback keeps the original requestId');
+  assert.equal(opened[1].toolKind, undefined);
+  assert.equal(opened[1].argv, undefined);
+  assert.equal(opened[1].paths, undefined);
+  assert.equal(opened[1].risk, undefined);
+  assert.equal(opened[1].toolTitle, 'cat');
+  assert.equal(steered.length, 1, 'the rejection note is steered back to the child session');
 });

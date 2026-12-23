@@ -135,6 +135,39 @@ export const todoItemProperty: CoordinatorProperty = {
   },
 };
 
+const selectedOptionsProperty: CoordinatorProperty = {
+  type: 'object',
+  description: 'continue 确认选参结果；与 dispatch 的 optionMode="select" 互斥，不要同传。standard 传 {kind:"standard", provider, model, reasoning?} 或 {kind:"standard", confirmDefault:true}；ACP 传 {kind:"acp", modeId?, options:[{id,value}]} 或 {kind:"acp", confirmDefault:true}。',
+  additionalProperties: false,
+  properties: {
+    kind: { type: 'string', enum: ['standard', 'acp'], description: '预设类别：standard 或 acp。' },
+    confirmDefault: { type: 'boolean', description: 'true 表示接受当前默认配置（不得与其他选项同传）。' },
+    provider: { type: 'string', description: 'standard：模型提供方 ID。', maxLength: 256 },
+    model: { type: 'string', description: 'standard：模型 ID。', maxLength: 512 },
+    reasoning: { type: 'string', description: 'standard：思考深度 ID。', maxLength: 64 },
+    modeId: { type: 'string', description: 'acp：可选 ACP 模式 ID。', maxLength: 128 },
+    options: {
+      type: 'array',
+      description: 'acp：ACP session/set_config_option 选项列表（如 model、thought_level）。',
+      maxItems: 32,
+      items: {
+        type: 'object',
+        description: '单个 ACP 选项键值。',
+        additionalProperties: false,
+        properties: {
+          id: { type: 'string', description: '选项 ID。', minLength: 1, maxLength: 128 },
+          value: { type: 'string', description: '选项值。', minLength: 1, maxLength: 256 },
+        },
+        required: ['id', 'value'],
+      },
+    },
+  },
+  required: ['kind'],
+};
+
+/** Keep byte-identical to packages/service/src/a2a/approval-mcp.ts::COORDINATOR_TASK_DESCRIPTION. */
+export const COORDINATOR_TASK_DESCRIPTION = 'A2A 子任务全生命周期唯一入口。dispatch 必填 optionMode（"select"|"last"）或在直传 selectedOptions 时省略 optionMode；optionMode="select" 与 selectedOptions 互斥，不得同时传。select 会停在 executionStatus="input_required"（awaitingOptions=true，displayState=awaiting_options_confirmation）并快速返回；随后用 task(action="continue", jobId=..., selectedOptions=...) 正式启动，省略 selectedOptions 等价于确认当前默认配置。dispatch/continue 可选 clientRequestId 幂等键（省略时同会话同逻辑请求自动生成并复用；网关超时/中断返回 outcome=unknown + reconcile 提示，可按 clientRequestId 反查）。action="dispatch" 派发新任务（必填待办四选一 todoId|todo|todoIds|todos，且每项 goal 必填 ≥8 字符；首次派单自动绑定会话）；"continue" 续派/返工已有 jobId；"query" 查单条（jobId 或 clientRequestId）或分页列表；"review" 记录业务验收；"cancel" 取消任务；"ack" 确认通知。dispatch/continue 成功后立即结束当前 turn，等待系统自动推送完成/审批通知；禁止同 turn 轮询。';
+
 export const COORDINATOR_TOOLS: readonly CoordinatorToolSpec[] = [
   {
     name: 'todo',
@@ -153,7 +186,9 @@ export const COORDINATOR_TOOLS: readonly CoordinatorToolSpec[] = [
   },
   {
     name: 'task',
-    description: 'A2A 子任务全生命周期唯一入口：action="dispatch" 派发新任务（必填待办四选一 todoId|todo|todoIds|todos，且每项 goal 必填 ≥8 字符；首次派单自动绑定会话）；"continue" 续派/返工已有 jobId；"query" 查单条详情（传 jobId）或分页列表；"review" 记录业务验收；"cancel" 取消任务；"ack" 确认通知。',
+    // The description prefix is co-signed with acp-gateway-pm; keep it byte-identical to
+    // packages/service/src/a2a/approval-mcp.ts::COORDINATOR_TASK_DESCRIPTION.
+    description: COORDINATOR_TASK_DESCRIPTION,
     parameters: {
       action: { type: 'string', enum: ['dispatch', 'continue', 'query', 'review', 'cancel', 'ack'], description: '动作：dispatch / continue / query / review / cancel / ack。' },
       // dispatch: mandatory Todo 4-choose-1
@@ -169,6 +204,8 @@ export const COORDINATOR_TOOLS: readonly CoordinatorToolSpec[] = [
       title: { type: 'string', description: 'dispatch：任务标题。', maxLength: 512 },
       cwd: { type: 'string', description: 'dispatch：工作目录；固定角色/固定 cwd 目标不要传。', maxLength: 4096 },
       agentPreset: { type: 'string', description: 'dispatch：ACP agent preset；固定角色目标不要传。', maxLength: 512 },
+      optionMode: { type: 'string', enum: ['select', 'last'], description: 'dispatch 选参模式，与 selectedOptions 互斥；直传 selectedOptions 时可省略。"select" 停在 input_required（awaitingOptions=true）并快速返回，随后用 continue + selectedOptions 正式启动；"last" 复用本会话上次选择（无则退回 select）。' },
+      selectedOptions: selectedOptionsProperty,
       sandboxMode: { type: 'string', enum: ['read-only'], description: 'dispatch：只读沙箱。' },
       isolation: { type: 'string', enum: ['worktree'], description: 'dispatch：声明式隔离 git worktree。' },
       isolationMerge: { type: 'string', enum: ['ff-only'], description: 'dispatch：仅显式指定时允许验收后快进合并。' },
@@ -180,8 +217,8 @@ export const COORDINATOR_TOOLS: readonly CoordinatorToolSpec[] = [
       peerJobId: idStr('dispatch：异模型同族约束校验用的对端任务 ID。'),
       replacesJobId: idStr('dispatch：被本任务替换的任务 ID。'),
       purpose: { type: 'string', description: 'dispatch：任务用途。', maxLength: 512 },
-      prompt: { type: 'string', description: 'continue 必填（本轮提示词）；dispatch 可选（≤4000 字符批次补充上下文，不替代 todo.goal）。', minLength: 1, maxLength: 262144 },
-      clientRequestId: { type: 'string', description: 'dispatch/continue：幂等键；省略自动生成。', maxLength: 512 },
+      prompt: { type: 'string', description: 'continue 常规返工必填（处于 awaiting_options 选参态时可省略，自动复用首轮冻结提示词）；dispatch 可选（≤4000 字符批次补充上下文，不替代 todo.goal）。', minLength: 1, maxLength: 262144 },
+      clientRequestId: { type: 'string', description: 'dispatch/continue/query：幂等键或反查键；省略时同会话同逻辑请求自动生成并复用。', maxLength: 512 },
       // continue / query / review / cancel
       jobId: idStr('continue/review/cancel 必填；query 传入查单条详情，省略查分页列表。'),
       includeAttempts: { type: 'boolean', description: 'query(单条)：是否返回执行轮次历史。' },
@@ -389,11 +426,19 @@ function contextualValidation(name: CoordinatorToolName, value: Record<string, u
           if ('message' in checked) return { ok: false, error: `todos[${index}].goal: ${checked.message}` };
         }
       }
+      if (value.selectedOptions !== undefined) {
+        if (value.optionMode === 'select') return { ok: false, error: 'optionMode="select" cannot be combined with selectedOptions' };
+      } else if (value.optionMode !== 'select' && value.optionMode !== 'last') {
+        return { ok: false, error: 'task(action="dispatch") requires optionMode ("select" | "last") or selectedOptions' };
+      }
+      return undefined;
+    }
+    if (action === 'query') {
+      if (value.jobId !== undefined || value.clientRequestId !== undefined) return undefined;
       return undefined;
     }
     if (action === 'continue') {
       if (!value.jobId) return { ok: false, error: 'task(action="continue") requires jobId' };
-      if (!value.prompt) return { ok: false, error: 'task(action="continue") requires prompt' };
       return undefined;
     }
     if (action === 'review') {

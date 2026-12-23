@@ -7,6 +7,15 @@ import { caseKey, caseOpenSchema } from './cases.js';
 import { assertPassedCaseNodesUnchanged, CaseDagError } from './case-dag.js';
 import type { CaseFact, CaseReceipt } from './externals.js';
 import { TicketError, type Ticket, type TicketChange } from './ticket.js';
+import {
+  applyExecutorTicketSubmit,
+  hasInflightExecutorCompanionTurn,
+  stepNeedsStaleCandidateInvalidation,
+  ticketSubmitIdempotencyKey,
+  findTicketSubmitReplay,
+  type ExecutorTicketSubmitPayload,
+  type TicketSubmitIdempotencyRecord,
+} from './ticket-submission.js';
 import type { SafeErrorSummary } from '../safe-error-summary.js';
 import {
   foldStepsToExecutionStatus, initializeSteps, transitionStep,
@@ -19,7 +28,9 @@ import {
 } from './async-todo-compiler.js';
 import {
   AsyncTodoError,
+  MAX_HEARTBEAT_DEDUPE_KEYS,
   MAX_NON_TOMBSTONE_TODOS,
+  MAX_NUDGE_DEDUPE_KEYS,
   MAX_TOMBSTONES,
   MAX_WAVE_SETTLEMENTS,
   RESERVED_SYSTEM_TODO_ID_RE,
@@ -28,15 +39,20 @@ import {
   asyncTodoNudgeSlotKey,
   computeTodoContractDigest,
   frozenTodoWaveKey,
+  heartbeatConfigSchema,
+  heartbeatQuietAnchor,
   isAsyncTodoJob,
   latestReviewStatus,
   normalizeTodoGates,
   queueDeliveryResultRevision,
   projectTodoLifecycle,
+  resolveHeartbeatConfig,
   todoJobFactsOf,
   todoUpdateItemInputSchema,
   todoWakePolicySchema,
   type AsyncTodoBoard,
+  type AsyncTodoHeartbeatState,
+  type AsyncTodoHeartbeatView,
   type QueueDeliveryBinding,
   type TodoAcceptanceSpec,
   type TodoContractFields,
@@ -54,6 +70,13 @@ import {
 import type { LedgerBackend, LedgerDelta } from '../a2a/gateway-storage.js';
 import { hostCostUsd } from '../a2a/result-metadata.js';
 import type { AcceptanceLock, MountedSkill } from '../roles/skill-pack.js';
+import {
+  canConvergeAwaitingOptionsSubmissionUnknown,
+  projectExecutionFields,
+  resetAwaitingOptionsUnknownAttempt,
+  type ExecutionProjectionHints,
+  type JobAttemptByClientRequestId,
+} from './execution-projection.js';
 
 export type ExecutionStatus = 'not_started' | 'submitted' | 'working' | 'input_required' | 'auth_required' | 'completed' | 'failed' | 'canceled' | 'rejected' | 'unknown';
 export type SubmissionStatus = 'prepared' | 'dispatching' | 'accepted' | 'known_not_submitted' | 'submission_unknown';
@@ -75,6 +98,9 @@ export interface BackendRunRef {
 export interface LedgerResult {
   attemptId: string;
   resultSummary?: string;
+  /** Optional bounded completion brief for owner notifications; frozen once written. */
+  resultBrief?: string;
+  resultBriefMeta?: { source: string; sessionReaderVersion?: string; textArtifactPaths?: string[]; warnings?: string[]; frozenAt: string };
   structuredResultRef?: unknown;
   resultDigest?: string;
   resultRevision?: string;
@@ -268,6 +294,8 @@ export interface LedgerState {
   acceptances: Record<string, BusinessAcceptance[]>;
   /** Task tickets by executor jobId; absent in state written before tickets existed. */
   tickets?: Record<string, Ticket>;
+  /** ticket-submit:<jobId>:<step>:<round>:<clientRequestId> idempotency (isolated from dispatch `requests`). */
+  ticketSubmitRequests?: Record<string, TicketSubmitIdempotencyRecord>;
   /** Absent in state written before handoffs existed. */
   handoffs?: Handoff[];
   conventions?: HandoffConvention[];
@@ -338,10 +366,17 @@ export interface LedgerPrepareInput {
     expectedBoardRevision?: number;
     expectedTodoRevision?: number;
   };
+  /**
+   * Trusted adapter only: converge a no-remote-ref `submission_unknown` on an options-pause round when
+   * continuing or replaying under the same `clientRequestId`, without creating a duplicate attempt.
+   */
+  submissionUnknownConvergence?: 'awaiting_options';
 }
 export interface LedgerObservation {
   executionStatus?: ExecutionStatus; providerState?: string; phase?: string; checkedAt?: string; stale?: boolean;
   resultSummary?: string; structuredResultRef?: unknown; resultDigest?: string; resultRevision?: string;
+  resultBrief?: string;
+  resultBriefMeta?: LedgerResult['resultBriefMeta'];
   artifactLinks?: unknown[]; resultArtifacts?: unknown[]; resultAvailable?: boolean; diagnostic?: string;
   /** Actual selected route & fallback trail recorded at dispatch acceptance. */
   routing?: AttemptRoutingRecord;
@@ -365,6 +400,9 @@ export interface LedgerJobView extends LedgerJob {
   businessAcceptance?: BusinessAcceptance; acceptanceHistory: BusinessAcceptance[];
   /** The whitelisted failure facts of the current round. */
   error?: SafeErrorSummary;
+  submissionStatus?: SubmissionStatus;
+  awaitingOptions?: true;
+  optionSelection?: unknown;
 }
 /** Terminal job facts moved out of the hot ledger into the gateway archive file, read back on demand. */
 export interface ArchivedLedgerRecords {
@@ -499,6 +537,16 @@ const jobHasAsyncTodoBinding = (job: Pick<LedgerJob, 'asyncTodoId' | 'asyncTodoQ
   || (Array.isArray(job.steps) && job.steps.some(step => typeof step?.asyncTodoId === 'string'));
 
 const terminal = new Set<ExecutionStatus>(['completed', 'failed', 'canceled', 'rejected']);
+/**
+ * True when a multi-step flow has fully ended: every step is `passed` or `canceled`.
+ * `StepStatus` (step-orchestration.ts) has no `failed` member — a failed executor turn blocks its step
+ * (`blocked`), which folds to `input_required` and is NOT terminal; `awaiting_approval` / `blocked` /
+ * `locked` / `running` / `checking` therefore keep folding from the steps. This one predicate is shared
+ * with the gateway's `stepJobIncomplete()` so the ledger and notice paths can never disagree.
+ */
+export function stepFlowIsTerminal(steps: readonly Pick<StepRecord, 'status'>[] | undefined | null): boolean {
+  return Array.isArray(steps) && steps.length > 0 && steps.every(step => step.status === 'passed' || step.status === 'canceled');
+}
 /** Prepared and dispatching attempts reserve the round before backend acceptance. */
 const inFlight = (attempt: LedgerAttempt): boolean =>
   !terminal.has(attempt.executionStatus) && ['prepared', 'dispatching', 'accepted'].includes(attempt.submissionStatus);
@@ -576,6 +624,15 @@ export const latestTimestampMs = (...values: Array<string | null | undefined>): 
   values.reduce((max, value) => { const t = value ? Date.parse(value) : NaN; return Number.isFinite(t) && t > max ? t : max; }, 0);
 const resultContent = (result: LedgerResult) => canonical({ resultSummary: result.resultSummary,
   structuredResultRef: result.structuredResultRef, artifactLinks: result.artifactLinks, resultArtifacts: result.resultArtifacts ?? [] });
+/** A derived write-once brief attach carries no execution/result fact and must not emit events or re-anchor quiet clocks. */
+const isResultBriefOnlyObservation = (input: LedgerObservation): boolean =>
+  (input.resultBrief !== undefined || input.resultBriefMeta !== undefined)
+  && input.executionStatus === undefined && input.providerState === undefined && input.phase === undefined
+  && input.checkedAt === undefined && input.stale === undefined && input.resultSummary === undefined
+  && input.structuredResultRef === undefined && input.resultDigest === undefined && input.resultRevision === undefined
+  && input.artifactLinks === undefined && input.resultArtifacts === undefined && input.resultAvailable === undefined
+  && input.diagnostic === undefined && input.routing === undefined && input.error === undefined
+  && input.metrics === undefined && input.backendSessionId === undefined && input.allowManualRecovery === undefined;
 function nonempty(value: unknown, name: string): asserts value is string {
   if (typeof value !== 'string' || !value.trim()) throw new Error(`${name} must be a nonempty string`);
 }
@@ -590,6 +647,19 @@ function canonical(value: unknown): string {
   }
   throw new Error('Ledger request must contain JSON values');
 }
+
+/** Canonical idempotency key for a clientRequestId within one origin + operation (shared with gateway replay). */
+export function ledgerRequestKey(sourceId: string, originSessionId: string, operation: string, clientRequestId: string): string {
+  return canonical([sourceId, originSessionId, operation, clientRequestId]);
+}
+
+/** Dedup identity for queue-delivery artifact aggregation; NUL cannot appear in normalized artifact paths. */
+export function queueDeliveryArtifactDedupKey(path: string, digest: string): string {
+  return `${path}\0${digest}`;
+}
+
+export { type ExecutionProjectionHints, type JobAttemptByClientRequestId };
+
 /** A frozen workflow reference: a 64-hex digest names exactly the bytes the job runs. */
 function validatedWorkflowRef(ref: WorkflowRef): WorkflowRef {
   if (!ref || typeof ref !== 'object') throw new Error('workflowRef must be an object');
@@ -739,6 +809,7 @@ class LedgerOverlay {
   private readonly jobs: CowMap<LedgerJob>;
   private readonly attempts: CowMap<LedgerAttempt>;
   private readonly requests: CowMap<RequestRecord>;
+  private readonly ticketSubmitRequests: CowMap<TicketSubmitIdempotencyRecord>;
   private readonly acceptances: CowMap<BusinessAcceptance[]>;
   private readonly tickets: CowMap<Ticket>;
   private readonly cases: CowMap<CaseRecord>;
@@ -747,6 +818,7 @@ class LedgerOverlay {
   private readonly jobsProxy: Record<string, LedgerJob>;
   private readonly attemptsProxy: Record<string, LedgerAttempt>;
   private readonly requestsProxy: Record<string, RequestRecord>;
+  private readonly ticketSubmitRequestsProxy: Record<string, TicketSubmitIdempotencyRecord>;
   private readonly acceptancesProxy: Record<string, BusinessAcceptance[]>;
   private readonly ticketsProxy: Record<string, Ticket>;
   private readonly casesProxy: Record<string, CaseRecord>;
@@ -758,6 +830,7 @@ class LedgerOverlay {
     this.jobs = new CowMap(liveState.jobs);
     this.attempts = new CowMap(liveState.attempts);
     this.requests = new CowMap(liveState.requests);
+    this.ticketSubmitRequests = new CowMap(liveState.ticketSubmitRequests ?? {});
     this.acceptances = new CowMap(liveState.acceptances);
     this.tickets = new CowMap(liveState.tickets ?? {});
     this.cases = new CowMap(liveState.cases ?? {});
@@ -766,6 +839,7 @@ class LedgerOverlay {
     this.jobsProxy = cowMapProxy(this.jobs);
     this.attemptsProxy = cowMapProxy(this.attempts);
     this.requestsProxy = cowMapProxy(this.requests);
+    this.ticketSubmitRequestsProxy = cowMapProxy(this.ticketSubmitRequests);
     this.acceptancesProxy = cowMapProxy(this.acceptances);
     this.ticketsProxy = cowMapProxy(this.tickets);
     this.casesProxy = cowMapProxy(this.cases);
@@ -780,7 +854,7 @@ class LedgerOverlay {
       set: (_target, prop, value) => { this.write(prop, value); return true; },
       has: (_target, prop) => typeof prop === 'string',
       ownKeys: () => ['version', 'sourceId', 'jobs', 'attempts', 'requests', 'events', 'nextSequence',
-        'acceptances', 'tickets', 'handoffs', 'conventions', 'artifactSpaces', 'cases', 'receipts', 'facts', 'asyncTodos'],
+        'acceptances', 'tickets', 'ticketSubmitRequests', 'handoffs', 'conventions', 'artifactSpaces', 'cases', 'receipts', 'facts', 'asyncTodos'],
       getOwnPropertyDescriptor: (_target, prop) => {
         if (typeof prop === 'string') return { configurable: true, enumerable: true, writable: true, value: this.read(prop) };
         return undefined;
@@ -797,6 +871,7 @@ class LedgerOverlay {
       case 'jobs': return this.jobsProxy;
       case 'attempts': return this.attemptsProxy;
       case 'requests': return this.requestsProxy;
+      case 'ticketSubmitRequests': return this.ticketSubmitRequestsProxy;
       case 'acceptances': return this.acceptancesProxy;
       case 'tickets': return this.ticketsProxy;
       case 'cases': return this.casesProxy;
@@ -901,6 +976,13 @@ class LedgerOverlay {
       if (!previous || !sameJson(previous, record)) upsertRequests[key] = record;
     }
     const deleteRequestKeys = this.requests.removedKeys();
+    const liveTicketSubmit = live.ticketSubmitRequests ?? {};
+    const upsertTicketSubmitRequests: Record<string, TicketSubmitIdempotencyRecord> = {};
+    for (const [key, record] of this.ticketSubmitRequests.changedEntries()) {
+      const previous = owns(liveTicketSubmit, key) ? liveTicketSubmit[key] : undefined;
+      if (!previous || !sameJson(previous, record)) upsertTicketSubmitRequests[key] = record;
+    }
+    const deleteTicketSubmitRequestKeys = this.ticketSubmitRequests.removedKeys();
     const appendEvents = this.events.appendedEvents.filter(event => !(rehydratedEventIds?.has(event.eventId) ?? false));
     const replaceEvents = this.events.replacedEvents;
 
@@ -937,6 +1019,8 @@ class LedgerOverlay {
     return {
       sourceId: this.scalars.sourceId, nextSequence: this.scalars.nextSequence,
       upsertJobs, deleteJobIds, upsertAttempts, deleteAttemptIds, upsertRequests, deleteRequestKeys,
+      ...(Object.keys(upsertTicketSubmitRequests).length ? { upsertTicketSubmitRequests } : {}),
+      ...(deleteTicketSubmitRequestKeys.length ? { deleteTicketSubmitRequestKeys } : {}),
       appendEvents, ...(replaceEvents ? { replaceEvents } : {}),
       acceptancesChanged: Object.keys(acceptances).length > 0, acceptances,
       ticketsChanged: Object.keys(tickets).length > 0, tickets,
@@ -970,6 +1054,11 @@ class LedgerOverlay {
     for (const [attemptId, attempt] of this.attempts.changedEntries()) { state.attempts[attemptId] = attempt; this.index(attempt.jobId, attemptId); }
     for (const key of this.requests.removedKeys()) delete state.requests[key];
     for (const [key, record] of this.requests.changedEntries()) state.requests[key] = record;
+    if (this.ticketSubmitRequests.changedEntries().length || this.ticketSubmitRequests.removedKeys().length) {
+      state.ticketSubmitRequests ??= {};
+      for (const key of this.ticketSubmitRequests.removedKeys()) delete state.ticketSubmitRequests[key];
+      for (const [key, record] of this.ticketSubmitRequests.changedEntries()) state.ticketSubmitRequests[key] = record;
+    }
     for (const [key, list] of this.acceptances.changedEntries()) state.acceptances[key] = list;
     if (this.tickets.changedEntries().length) { state.tickets ??= {}; for (const [key, ticket] of this.tickets.changedEntries()) state.tickets[key] = ticket; }
     if (this.cases.changedEntries().length) { state.cases ??= {}; for (const [key, record] of this.cases.changedEntries()) state.cases[key] = record; }
@@ -1020,11 +1109,13 @@ export class JobLedger {
       if (initial.version !== 1 || !initial.sourceId || !initial.jobs || !initial.attempts || !initial.requests || !Array.isArray(initial.events)
         || !Number.isSafeInteger(initial.nextSequence) || !initial.acceptances) throw new Error('Invalid execution ledger state');
       this.state = { ...clone(initial), tickets: clone(initial.tickets ?? {}), handoffs: clone(initial.handoffs ?? []),
+        ticketSubmitRequests: clone(initial.ticketSubmitRequests ?? {}),
         conventions: clone(initial.conventions ?? []), artifactSpaces: clone(initial.artifactSpaces ?? []),
         cases: clone(initial.cases ?? {}), receipts: clone(initial.receipts ?? []), facts: clone(initial.facts ?? []),
         asyncTodos: clone(initial.asyncTodos ?? {}) };
     } else {
       this.state = { version: 1, sourceId: randomUUID(), jobs: {}, attempts: {}, requests: {}, events: [], nextSequence: 1, acceptances: {}, tickets: {},
+        ticketSubmitRequests: {},
         handoffs: [], conventions: [], artifactSpaces: [], cases: {}, receipts: [], facts: [], asyncTodos: {} };
     }
     for (const [attemptId, attempt] of Object.entries(this.state.attempts)) this.indexAttempt(attempt.jobId, attemptId);
@@ -1261,7 +1352,7 @@ export class JobLedger {
     for (const step of job.steps ?? []) {
       if (step.status !== 'passed') continue;
       for (const artifact of step.frozenArtifacts ?? []) {
-        const key = `${artifact.path} ${artifact.digest}`;
+        const key = queueDeliveryArtifactDedupKey(artifact.path, artifact.digest);
         if (seenArtifacts.has(key)) continue;
         seenArtifacts.add(key);
         artifacts.push(clone(artifact));
@@ -1330,7 +1421,7 @@ export class JobLedger {
   listActiveStepJobs(): Array<{ jobId: string; originSessionId: string; currentStepId?: string; executionStatus: ExecutionStatus }> {
     return Object.values(this.state.jobs)
       .filter(job => Array.isArray(job.steps) && job.steps.length > 0
-        && !job.steps.every(step => step.status === 'passed' || step.status === 'canceled'))
+        && !stepFlowIsTerminal(job.steps))
       .map(job => ({ jobId: job.jobId, originSessionId: job.originSessionId,
         ...(job.currentStepId ? { currentStepId: job.currentStepId } : {}), executionStatus: job.executionStatus }));
   }
@@ -1395,9 +1486,16 @@ export class JobLedger {
 
   /** Job facts for the pure projection, read without cloning (an absent/archived job counts as finished). */
   private asyncTodoJobFacts(state: LedgerState): (jobId: string) => TodoJobFacts | undefined {
+    // O(1) in the JSON backend and overlay-indexed in SQLite mode: this lookup runs per todo inside
+    // every status-triggered re-projection, so it must NOT scan all attempts.
+    const overlay = this.overlayOf.get(state as object);
     return (jobId: string): TodoJobFacts | undefined => {
       const job = this.peekJob(state, jobId);
-      return job ? todoJobFactsOf(job) : undefined;
+      if (!job) return undefined;
+      const attempt = overlay
+        ? overlay.attemptsForJob(jobId).find(item => item.attemptId === job.currentAttemptId)
+        : (Object.hasOwn(state.attempts, job.currentAttemptId) ? state.attempts[job.currentAttemptId] : undefined);
+      return todoJobFactsOf(job, attempt?.result, attempt);
     };
   }
 
@@ -1462,7 +1560,9 @@ export class JobLedger {
       // partition) before reporting "unknown", otherwise a settled wave would look unknown forever
       // (Round 2 CR S2). `externalJob()` answers a missing id cheaply and never rehydrates.
       const job = hot ?? this.externalJob(jobId);
-      return job && job.originSessionId === originSessionId ? todoJobFactsOf(job) : undefined;
+      if (!job || job.originSessionId !== originSessionId) return undefined;
+      const attempt = this.hotAttempt(job.currentAttemptId) ?? this.externalAttempt(job.currentAttemptId);
+      return todoJobFactsOf(job, attempt?.result);
     };
   }
 
@@ -1998,6 +2098,12 @@ export class JobLedger {
    */
   recordAsyncTodoNudge(originSessionId: string, input: {
     epoch: number; nudgeIndex: number; boardRevision: number; generatedAt: string; textSha256: string; signature: string; messageId: string;
+    /**
+     * Per-task dedupe keys this nudge covers. Recorded in the SAME transaction as the slot, so a crash
+     * can neither remind a task twice nor lose the fact that it was reminded. They live outside the
+     * epoch reset (`nudgeDedupe` is never cleared by {@link touchAsyncTodoQuietEpoch}).
+     */
+    dedupeKeys?: readonly string[];
   }): { outcome: 'recorded' | 'duplicate' | 'conflict' | 'stale'; epoch: number; nudgesInEpoch: number; circuitOpen: boolean } {
     nonempty(originSessionId, 'originSessionId'); nonempty(input.messageId, 'messageId');
     if (!Number.isSafeInteger(input.nudgeIndex) || input.nudgeIndex < 1) throw new AsyncTodoError('invalid', 'nudgeIndex must be a positive integer');
@@ -2032,8 +2138,44 @@ export class JobLedger {
       watchdog.nudgesInEpoch = Math.max(watchdog.nudgesInEpoch, input.nudgeIndex);
       watchdog.lastNudgeAt = input.generatedAt;
       watchdog.lastSignature = input.signature;
-      watchdog.quietSince ??= input.generatedAt;
+      // The nudge is NOT a quiet anchor: never write quietSince (or board.updatedAt) here, or the
+      // Watchdog would refresh the very clock it reads and silence itself forever (P0).
+      const dedupeKeys = [...new Set((input.dedupeKeys ?? []).filter(key => typeof key === 'string' && key.length > 0))];
+      if (dedupeKeys.length > 0) {
+        const dedupe = watchdog.nudgeDedupe ??= {};
+        for (const key of dedupeKeys) dedupe[key] = input.generatedAt;
+        const entries = Object.entries(dedupe);
+        if (entries.length > MAX_NUDGE_DEDUPE_KEYS) {
+          entries.sort((a, b) => (a[1] === b[1] ? (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0) : (a[1] < b[1] ? -1 : 1)));
+          watchdog.nudgeDedupe = Object.fromEntries(entries.slice(entries.length - MAX_NUDGE_DEDUPE_KEYS));
+        }
+      }
       return { outcome: 'recorded' as const, epoch: watchdog.epoch, nudgesInEpoch: watchdog.nudgesInEpoch, circuitOpen: false };
+    });
+  }
+
+  /**
+   * Record that the gateway just woke the owner (a terminal/owner notice was emitted) for this origin.
+   *
+   * It is a quiet anchor, NOT business activity: no epoch advance, no counter/slot reset, no
+   * board.updatedAt/boardRevision change. The nudge gate reads max(..., lastOwnerWakeAt), so the owner
+   * gets a FULL quietGraceMs of silence after any terminal notification. Monotonic: an older timestamp
+   * never moves the anchor backwards. Returns whether the anchor moved.
+   */
+  recordAsyncTodoOwnerWake(originSessionId: string, timestamp: string): boolean {
+    nonempty(originSessionId, 'originSessionId');
+    if (!Number.isFinite(Date.parse(timestamp))) throw new AsyncTodoError('invalid', 'owner wake timestamp must be an ISO timestamp');
+    const current = this.state.asyncTodos;
+    if (!current || !Object.hasOwn(current, originSessionId)) return false;
+    const previous = current[originSessionId]!.watchdog.lastOwnerWakeAt;
+    if (previous !== undefined && Date.parse(previous) >= Date.parse(timestamp)) return false;
+    return this.mutate(state => {
+      const board = this.asyncTodoBoardIn(state, originSessionId);
+      if (!board) return false;
+      const last = board.watchdog.lastOwnerWakeAt;
+      if (last !== undefined && Date.parse(last) >= Date.parse(timestamp)) return false;
+      board.watchdog.lastOwnerWakeAt = timestamp;
+      return true;
     });
   }
 
@@ -2051,6 +2193,155 @@ export class JobLedger {
       if (!board) return false;
       if (board.watchdog.circuitOpen === true) return false;
       board.watchdog.circuitOpen = true;
+      return true;
+    });
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // Session-level idle heartbeat (opt-in, independent from the todo Watchdog).
+  //
+  // Same board blob and the same `mutate()` CAS as every other board write, but NONE of these methods
+  // touch `items`, `boardRevision`, `board.updatedAt`, the Watchdog counters/slots or the SSE event
+  // log. The ONLY fact shared with the Watchdog is a READ of `watchdog.lastOwnerWakeAt` for cooldown.
+  // -----------------------------------------------------------------------------------------------
+
+  /** Configure (or disable) one origin's session heartbeat. Invalid input throws `invalid` (400). */
+  configureHeartbeat(originSessionId: string, config: unknown, at: string): AsyncTodoHeartbeatView {
+    nonempty(originSessionId, 'originSessionId');
+    if (!Number.isFinite(Date.parse(at))) throw new AsyncTodoError('invalid', 'configureHeartbeat requires a timestamp');
+    const parsed = heartbeatConfigSchema.safeParse(config);
+    if (!parsed.success) {
+      throw new AsyncTodoError('invalid', `invalid heartbeat config: ${parsed.error.issues.map(issue => issue.path.join('.') || 'root').join(', ')}`);
+    }
+    return this.mutate(state => {
+      // Reuse (or lazily create) the empty board row; a heartbeat NEVER creates a todo item.
+      const board = this.asyncTodoBoard(state, originSessionId, at);
+      const resolved = resolveHeartbeatConfig(parsed.data);
+      board.heartbeat = {
+        config: parsed.data,
+        ...(resolved.enabled ? { state: { windowStart: at, nudgesInWindow: 0 } satisfies AsyncTodoHeartbeatState } : {}),
+      };
+      // Deliberately no boardRevision/updatedAt bump, no quiet-epoch touch, no SSE event.
+      return this.heartbeatViewOf(board);
+    });
+  }
+
+  /** Read resolved heartbeat config + cloned state; a disabled/absent board is the default view. */
+  getHeartbeatState(originSessionId: string): AsyncTodoHeartbeatView {
+    nonempty(originSessionId, 'originSessionId');
+    const boards = this.state.asyncTodos;
+    const board = boards && Object.hasOwn(boards, originSessionId) ? boards[originSessionId] : undefined;
+    return board ? this.heartbeatViewOf(board) : { config: resolveHeartbeatConfig(undefined) };
+  }
+
+  private heartbeatViewOf(board: AsyncTodoBoard): AsyncTodoHeartbeatView {
+    const config = resolveHeartbeatConfig(board.heartbeat?.config);
+    const state = board.heartbeat?.state;
+    return { config, ...(state ? { state: clone(state) } : {}) };
+  }
+
+  /**
+   * Record one heartbeat nudge for an idle origin — a no-op when disabled.
+   *
+   * Gateway contract outcomes:
+   *   - `disabled`: no board/config or explicitly disabled; ZERO writes;
+   *   - `stale`: `expectedWindowStart` no longer matches a concurrent reconfigure/window advance;
+   *   - `conflict`: the window's breaker is open (a message/content collision was detected);
+   *   - `duplicate`: this logical reason was already nudged (idempotent delivery heal);
+   *   - `throttled`: idle quiet not yet satisfied since window/last nudge/shared owner wake;
+   *   - `budget_exhausted`: `maxNudges` spent in the current window;
+   *   - `recorded`: budget slot claimed and dedupe key stamped.
+   */
+  recordHeartbeatNudge(originSessionId: string, input: {
+    now: string;
+    dedupeKey?: string;
+    /** CAS guard: the `windowStart` the caller read; a stale read loses without spending budget. */
+    expectedWindowStart?: string;
+  }): {
+    outcome: 'recorded' | 'duplicate' | 'throttled' | 'budget_exhausted' | 'disabled' | 'stale' | 'conflict';
+    view: AsyncTodoHeartbeatView;
+  } {
+    nonempty(originSessionId, 'originSessionId');
+    if (!Number.isFinite(Date.parse(input.now))) throw new AsyncTodoError('invalid', 'heartbeat now must be a timestamp');
+    const boards = this.state.asyncTodos;
+    const board = boards && Object.hasOwn(boards, originSessionId) ? boards[originSessionId] : undefined;
+    if (!board) return { outcome: 'disabled', view: { config: resolveHeartbeatConfig(undefined) } };
+    if (!resolveHeartbeatConfig(board.heartbeat?.config).enabled) {
+      return { outcome: 'disabled', view: this.heartbeatViewOf(board) };
+    }
+    return this.mutate(state => {
+      const target = this.asyncTodoBoardIn(state, originSessionId);
+      if (!target) return { outcome: 'disabled' as const, view: { config: resolveHeartbeatConfig(undefined) } };
+      const config = resolveHeartbeatConfig(target.heartbeat?.config);
+      if (!config.enabled) return { outcome: 'disabled' as const, view: this.heartbeatViewOf(target) };
+      const nowMs = Date.parse(input.now);
+      const heartbeat = target.heartbeat ??= { config: { enabled: false } };
+      const state0 = heartbeat.state ??= { windowStart: input.now, nudgesInWindow: 0 } satisfies AsyncTodoHeartbeatState;
+      // CAS: a caller that read an older window must re-read instead of spending a slot.
+      if (input.expectedWindowStart !== undefined && input.expectedWindowStart !== state0.windowStart) {
+        return { outcome: 'stale' as const, view: this.heartbeatViewOf(target) };
+      }
+      // M1: the quiet gate is measured on the PRE-advance state. A window advance moves `windowStart`
+      // to `now`, so anchoring this round on the NEW windowStart would make `now - anchor` zero and
+      // throttle every claim at a window boundary forever (with the default quietGraceMs == intervalMs
+      // the heartbeat could never fire at all). The anchor therefore reflects the REAL idle time — the
+      // old window start, the last heartbeat and the shared owner wake.
+      const quietAnchor = heartbeatQuietAnchor(state0, target.watchdog.lastOwnerWakeAt);
+      // A fresh window clears the budget AND the breaker; dedupe keys deliberately survive it.
+      if (nowMs - Date.parse(state0.windowStart) >= config.intervalMs) {
+        state0.windowStart = input.now;
+        state0.nudgesInWindow = 0;
+        delete state0.circuitOpen;
+      }
+      if (state0.circuitOpen === true) return { outcome: 'conflict' as const, view: this.heartbeatViewOf(target) };
+      if (input.dedupeKey !== undefined && state0.nudgeDedupe && Object.hasOwn(state0.nudgeDedupe, input.dedupeKey)) {
+        return { outcome: 'duplicate' as const, view: this.heartbeatViewOf(target) };
+      }
+      // Owner cooldown is READ from the watchdog only; heartbeat code never writes it.
+      if (Number.isFinite(quietAnchor) && nowMs - quietAnchor < config.quietGraceMs) {
+        return { outcome: 'throttled' as const, view: this.heartbeatViewOf(target) };
+      }
+      if (state0.nudgesInWindow >= config.maxNudges) {
+        return { outcome: 'budget_exhausted' as const, view: this.heartbeatViewOf(target) };
+      }
+      state0.nudgesInWindow += 1;
+      state0.lastNudgeAt = input.now;
+      if (input.dedupeKey !== undefined) {
+        const dedupe = state0.nudgeDedupe ??= {};
+        dedupe[input.dedupeKey] = input.now;
+        const entries = Object.entries(dedupe);
+        if (entries.length > MAX_HEARTBEAT_DEDUPE_KEYS) {
+          entries.sort((a, b) => (a[1] === b[1] ? (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0) : (a[1] < b[1] ? -1 : 1)));
+          state0.nudgeDedupe = Object.fromEntries(entries.slice(entries.length - MAX_HEARTBEAT_DEDUPE_KEYS));
+        }
+      }
+      return { outcome: 'recorded' as const, view: this.heartbeatViewOf(target) };
+    });
+  }
+
+  /** Open the heartbeat breaker for the current window (a collision was detected by the caller). */
+  openHeartbeatCircuit(originSessionId: string): boolean {
+    nonempty(originSessionId, 'originSessionId');
+    return this.mutate(state => {
+      const board = this.asyncTodoBoardIn(state, originSessionId);
+      if (!board?.heartbeat?.state) return false;
+      if (board.heartbeat.state.circuitOpen === true) return false;
+      board.heartbeat.state.circuitOpen = true;
+      return true;
+    });
+  }
+
+  /** Explicitly open a fresh heartbeat budget window (e.g. the gateway's start-of-day tick). */
+  resetHeartbeatWindow(originSessionId: string, at: string): boolean {
+    nonempty(originSessionId, 'originSessionId');
+    if (!Number.isFinite(Date.parse(at))) throw new AsyncTodoError('invalid', 'resetHeartbeatWindow requires a timestamp');
+    return this.mutate(state => {
+      const board = this.asyncTodoBoardIn(state, originSessionId);
+      if (!board?.heartbeat?.state || !resolveHeartbeatConfig(board.heartbeat.config).enabled) return false;
+      const heartbeat = board.heartbeat.state;
+      heartbeat.windowStart = at;
+      heartbeat.nudgesInWindow = 0;
+      delete heartbeat.circuitOpen;
       return true;
     });
   }
@@ -2367,7 +2658,7 @@ export class JobLedger {
         throw new AsyncTodoError('conflict', `Board revision conflict: expected ${input.expectedBoardRevision}, found ${board.boardRevision}`);
       }
       // A terminal queue can only continue as a NEW contract job (a settled scan must never be widened).
-      if (terminal.has(job.executionStatus) || job.steps.every(step => step.status === 'passed' || step.status === 'canceled')) {
+      if (terminal.has(job.executionStatus) || stepFlowIsTerminal(job.steps)) {
         throw new AsyncTodoError('conflict', `Queue job ${jobId} is terminal; open a new contract job (optionally with replacesJobRef)`);
       }
       const lastUnlockedIndex = job.steps.reduce((acc, step, index) => (step.status === 'locked' ? acc : index), -1);
@@ -2646,7 +2937,17 @@ export class JobLedger {
     // current attempt must survive the fold, so it is not silently reverted to `working`.
     if (job.steps && job.steps.length) {
       const hasPendingProcessRequest = current?.executionStatus === 'input_required' || current?.executionStatus === 'auth_required';
-      job.executionStatus = foldStepsToExecutionStatus(job.steps, { hasPendingProcessRequest });
+      // A completed step flow can still receive an explicit `continue` round (rework after the whole flow).
+      // Those passed steps stay frozen history, so the fresh continue attempt owns the job-level status
+      // until it ends; folding all-passed steps here would immediately lock the job back to `completed`.
+      // An unfinished flow — including a rollback that re-opened a step — keeps folding from its steps.
+      const stepsAllTerminal = stepFlowIsTerminal(job.steps);
+      job.executionStatus = stepsAllTerminal && current?.operation === 'continue'
+        ? current.executionStatus
+        : foldStepsToExecutionStatus(job.steps, {
+          hasPendingProcessRequest,
+          ...(current ? { currentAttempt: current } : {}),
+        });
     } else {
       if (!current) throw new Error('Current attempt not found for job');
       job.executionStatus = current.executionStatus;
@@ -2716,6 +3017,36 @@ export class JobLedger {
     }
     return undefined;
   }
+
+  private convergeAwaitingOptionsUnknown(
+    state: LedgerState,
+    originSessionId: string,
+    job: LedgerJob,
+    attempt: LedgerAttempt,
+  ): LedgerAttempt {
+    if (!canConvergeAwaitingOptionsSubmissionUnknown(attempt)) {
+      throw new Error('Attempt is not eligible for awaiting-options submission_unknown convergence');
+    }
+    resetAwaitingOptionsUnknownAttempt(attempt);
+    attempt.updatedAt = now();
+    this.event(state, job, attempt.attemptId, 'attempt.submission_unknown_converged', { kind: 'awaiting_options' });
+    return attempt;
+  }
+
+  private tryAwaitingOptionsConvergence(
+    state: LedgerState,
+    input: LedgerPrepareInput,
+  ): { job: LedgerJob; attempt: LedgerAttempt; idempotent: true } | undefined {
+    if (!input.jobId || input.submissionUnknownConvergence !== 'awaiting_options' || !input.clientRequestId) return undefined;
+    this.rehydrateInto(state, input.jobId);
+    const job = this.job(state, input.originSessionId, input.jobId);
+    const match = this.attemptsOf(state, job.jobId).find(attempt => attempt.clientRequestId === input.clientRequestId
+      && canConvergeAwaitingOptionsSubmissionUnknown(attempt));
+    if (!match) return undefined;
+    this.convergeAwaitingOptionsUnknown(state, input.originSessionId, job, match);
+    return { job: clone(job), attempt: clone(match), idempotent: true };
+  }
+
   prepare(input: LedgerPrepareInput): { job: LedgerJob; attempt: LedgerAttempt; idempotent: boolean } {
     safeSnapshot(input.targetSnapshot);
     let autoCase: CaseRecord | undefined;
@@ -2735,9 +3066,25 @@ export class JobLedger {
     const mountedSkills = input.mountedSkills === undefined ? undefined : validatedMountedSkills(input.mountedSkills);
     const acceptanceLock = input.acceptanceLock === undefined ? undefined : validatedAcceptanceLock(input.acceptanceLock);
     const replay = this.replay(input);
-    if (replay) return replay;
+    if (replay) {
+      if (input.submissionUnknownConvergence === 'awaiting_options'
+        && canConvergeAwaitingOptionsSubmissionUnknown(replay.attempt)) {
+        return this.mutate(state => {
+          this.rehydrateInto(state, replay.job.jobId);
+          const job = this.job(state, input.originSessionId, replay.job.jobId);
+          const attempt = this.attempt(state, replay.attempt.attemptId);
+          this.convergeAwaitingOptionsUnknown(state, input.originSessionId, job, attempt);
+          return { job: clone(job), attempt: clone(attempt), idempotent: true };
+        });
+      }
+      return replay;
+    }
     const { operation, digest, requestKey } = this.requestIdentity(input);
     return this.mutate(state => {
+      if (input.jobId) {
+        const converged = this.tryAwaitingOptionsConvergence(state, input);
+        if (converged) return { ...converged, idempotent: true };
+      }
       const timestamp = now();
       let job: LedgerJob;
       let seededSteps: StepRecord[] | undefined;
@@ -2753,7 +3100,18 @@ export class JobLedger {
         } else if (acceptanceLock) job.acceptanceLock = clone(acceptanceLock);
         if (mountedSkills) job.mountedSkills = clone(mountedSkills);
         if (this.attemptsOf(state, job.jobId).some(attempt => attempt.submissionStatus === 'submission_unknown')) {
-          throw new Error('Job has submission_unknown; reconcile before dispatching another attempt');
+          const converging = input.submissionUnknownConvergence === 'awaiting_options' && input.clientRequestId;
+          if (converging) {
+            const pendingUnknown = this.attemptsOf(state, job.jobId)
+              .filter(attempt => canConvergeAwaitingOptionsSubmissionUnknown(attempt));
+            const match = pendingUnknown.find(attempt => attempt.clientRequestId === input.clientRequestId)
+              ?? (pendingUnknown.length === 1 && pendingUnknown[0]!.attemptId === job.currentAttemptId
+                ? pendingUnknown[0] : undefined);
+            if (!match) throw new Error('Job has submission_unknown; reconcile before dispatching another attempt');
+            this.convergeAwaitingOptionsUnknown(state, input.originSessionId, job, match);
+          } else {
+            throw new Error('Job has submission_unknown; reconcile before dispatching another attempt');
+          }
         }
         if (input.parentJobRef && canonical(input.parentJobRef) !== canonical(job.parentJobRef ?? null)
           || input.parentAttemptId && input.parentAttemptId !== job.parentAttemptId) throw new Error('A job cannot change its parent');
@@ -2973,10 +3331,21 @@ export class JobLedger {
   }
   private applyObservation(attempt: LedgerAttempt, input: LedgerObservation): boolean {
     const timestamp = input.checkedAt ?? now(), completedBefore = attempt.executionStatus === 'completed'; let conflict = false;
+    if (isResultBriefOnlyObservation(input)) {
+      if (attempt.result?.resultBrief || input.resultBrief === undefined) return false;
+      const previous = attempt.result;
+      attempt.result = {
+        ...(previous ?? { attemptId: attempt.attemptId, artifactLinks: [], resultAvailable: true, observedAt: timestamp }),
+        resultBrief: input.resultBrief,
+        ...(input.resultBriefMeta !== undefined ? { resultBriefMeta: clone(input.resultBriefMeta) } : {}),
+      };
+      return false;
+    }
+    let manualRecovery = false;
     if (input.executionStatus !== undefined) {
       if (!statuses.has(input.executionStatus)) throw new Error('Unknown execution status');
       const previous = attempt.executionStatus, next = input.executionStatus;
-      const manualRecovery = Boolean(input.allowManualRecovery && previous === 'failed' && next === 'completed');
+      manualRecovery = Boolean(input.allowManualRecovery && previous === 'failed' && next === 'completed');
       if ((!manualRecovery && terminal.has(previous) && next !== previous) || previous === 'working' && ['not_started', 'submitted'].includes(next)
         || previous !== 'not_started' && next === 'not_started') {
         attempt.diagnostic = `Conflicting execution observation: ${previous} -> ${next}`; conflict = true;
@@ -3001,6 +3370,11 @@ export class JobLedger {
     if (input.metrics !== undefined) mergeAttemptMetrics(attempt, input.metrics);
     // A non-conflicting transition into a non-failed status carries no failure facts.
     if (!conflict && input.executionStatus !== undefined && !failedExecutionStatuses.has(input.executionStatus)) delete attempt.error;
+    // Manual recovery (failed -> completed) invalidates any previously frozen failure brief so a fresh completion brief can be frozen.
+    if (!conflict && manualRecovery && attempt.result && input.resultBrief === undefined) {
+      delete attempt.result.resultBrief;
+      delete attempt.result.resultBriefMeta;
+    }
     attempt.stale = input.stale ?? false; attempt.checkedAt = timestamp; attempt.updatedAt = timestamp;
     // PR-T1: fill the write-once timing anchors the new status implies. A conflicting observation is
     // ignored (it does not move the round forward), and `??=` keeps a repeated poll from rewriting them.
@@ -3009,7 +3383,8 @@ export class JobLedger {
       if (terminal.has(attempt.executionStatus)) stampAttemptTiming(attempt, { terminalAt: timestamp });
     }
     if (!conflict && (input.resultSummary !== undefined || input.structuredResultRef !== undefined || input.resultDigest !== undefined
-      || input.artifactLinks !== undefined || input.resultArtifacts !== undefined || input.resultAvailable !== undefined || input.resultRevision !== undefined)) {
+      || input.artifactLinks !== undefined || input.resultArtifacts !== undefined || input.resultAvailable !== undefined || input.resultRevision !== undefined
+      || input.resultBrief !== undefined)) {
       const previous = attempt.result;
       const result: LedgerResult = { ...previous, attemptId: attempt.attemptId, artifactLinks: clone(input.artifactLinks ?? previous?.artifactLinks ?? []),
         resultAvailable: input.resultAvailable ?? previous?.resultAvailable ?? true, observedAt: timestamp,
@@ -3018,6 +3393,20 @@ export class JobLedger {
         ...(input.resultArtifacts !== undefined ? { resultArtifacts: clone(input.resultArtifacts) } : {}),
         ...(input.resultDigest !== undefined ? { resultDigest: input.resultDigest } : {}),
         ...(input.resultRevision !== undefined ? { resultRevision: input.resultRevision } : {}) };
+      if (manualRecovery) {
+        delete result.resultBrief;
+        delete result.resultBriefMeta;
+        if (input.resultBrief !== undefined) {
+          result.resultBrief = input.resultBrief;
+          result.resultBriefMeta = input.resultBriefMeta;
+        }
+      } else if (previous?.resultBrief) {
+        result.resultBrief = previous.resultBrief;
+        result.resultBriefMeta = previous.resultBriefMeta;
+      } else if (input.resultBrief !== undefined) {
+        result.resultBrief = input.resultBrief;
+        result.resultBriefMeta = input.resultBriefMeta;
+      }
       if (attempt.executionStatus === 'completed' && result.resultAvailable) {
         if (input.resultRevision !== undefined) nonempty(input.resultRevision, 'resultRevision');
         const content = resultContent(result), unchanged = previous && resultContent(previous) === content;
@@ -3059,17 +3448,24 @@ export class JobLedger {
       throw new Error('Attempt not found');
     }
     if (existing.submissionStatus !== 'accepted') throw new Error('Observe requires confirmed backend acceptance');
+    const briefOnly = isResultBriefOnlyObservation(input);
+    if (briefOnly && (existing.result?.resultBrief || input.resultBrief === undefined)) {
+      return { attempt: clone(existing), persisted: false };
+    }
     // Dry-run the observation on a single-attempt clone: only a real fact change is worth cloning the whole
     // ledger and rewriting the (multi-megabyte) state file. Repeated idle polling just refreshes checkedAt.
     const candidate = clone(existing), conflict = this.applyObservation(candidate, input);
     if (canonical(this.observationFacts(existing)) === canonical(this.observationFacts(candidate))) {
-      existing.checkedAt = candidate.checkedAt;
+      if (!briefOnly) existing.checkedAt = candidate.checkedAt;
       return { attempt: clone(existing), persisted: false };
     }
     const attempt = this.mutate(state => {
       const live = this.attempt(state, attemptId);
       const previous = clone(live);
       this.applyObservation(live, input);
+      // Freezing a derived resultBrief is metadata-only: persist it without emitting an event,
+      // advancing resultRevision/resultDigest, or resetting the Async Todo watchdog quiet clock.
+      if (briefOnly) return live;
       const statusChanged = previous.executionStatus !== live.executionStatus;
       const resultChanged = previous.result?.resultRevision !== live.result?.resultRevision
         || previous.result?.resultDigest !== live.result?.resultDigest;
@@ -3137,11 +3533,48 @@ export class JobLedger {
     const history = Object.hasOwn(this.state.acceptances, jobId) ? this.state.acceptances[jobId]! : [];
     const acceptance = current?.executionStatus === 'completed' && current.result?.resultAvailable && [...history].reverse().find(item => item.attemptId === current.attemptId
       && item.resultRevision === current.result?.resultRevision && item.resultDigest === current.result?.resultDigest);
-    return clone({ ...job, attempts,
+    const projected = projectExecutionFields(job, current);
+    return clone({ ...job, ...projected, attempts,
       children: Object.values(this.state.jobs).filter(item => item.parentJobRef?.sourceId === this.sourceId && item.parentJobRef.jobId === jobId),
       ...(current?.result ? { result: current.result } : {}), resultHistory: current?.resultHistory ?? [],
       ...(current?.error ? { error: current.error } : {}),
       ...(acceptance ? { businessAcceptance: acceptance } : {}), acceptanceHistory: history });
+  }
+
+  /**
+   * Read-only reverse lookup for a prior prepare/continue idempotency key (hot or archived/SQLite requests).
+   */
+  findJobAttemptByClientRequestId(
+    originSessionId: string,
+    clientRequestId: string,
+    operation = 'continue',
+    hints?: ExecutionProjectionHints,
+  ): JobAttemptByClientRequestId | undefined {
+    nonempty(originSessionId, 'originSessionId');
+    nonempty(clientRequestId, 'clientRequestId');
+    nonempty(operation, 'operation');
+    const requestKey = ledgerRequestKey(this.sourceId, originSessionId, operation, clientRequestId);
+    const record = this.state.requests[requestKey] ?? this.externalRequest(requestKey);
+    if (!record) return undefined;
+    const job = this.hotJob(record.jobId) ?? this.externalJob(record.jobId);
+    if (!job || job.originSessionId !== originSessionId) return undefined;
+    const attempt = this.hotAttempt(record.attemptId) ?? this.externalAttempt(record.attemptId);
+    if (!attempt) return undefined;
+    const projected = projectExecutionFields(job, attempt, hints);
+    return {
+      jobId: job.jobId,
+      attemptId: attempt.attemptId,
+      executionStatus: job.executionStatus,
+      submissionStatus: attempt.submissionStatus,
+      ...(projected.awaitingOptions ? { awaitingOptions: true as const } : {}),
+    };
+  }
+
+  /** `execution_get`-style read-only view with optional gateway-owned options hints. */
+  getExecutionView(originSessionId: string, jobId: string, hints?: ExecutionProjectionHints): LedgerJobView {
+    const view = this.get(originSessionId, jobId);
+    const current = view.attempts.find(item => item.attemptId === view.currentAttemptId);
+    return { ...view, ...projectExecutionFields(view, current, hints) };
   }
   list(originSessionId: string): LedgerJobView[] {
     return Object.values(this.state.jobs).filter(job => job.originSessionId === originSessionId).map(job => this.get(originSessionId, job.jobId));
@@ -3406,6 +3839,66 @@ export class JobLedger {
    * One ticket operation: it gets the job's ticket (undefined before one is opened) to change in place and reports
    * its changes, each appended as a `ticket.*` event stamped with `caller` (attempt, session, QA job).
    */
+
+  /**
+   * P1-6 executor ticket_submit: submissions, digest/idempotency, companion-turn guard, and stale human gate invalidation.
+   */
+  executorTicketSubmit(
+    originSessionId: string,
+    jobId: string,
+    caller: { attemptId?: string; [key: string]: unknown },
+    input: Omit<ExecutorTicketSubmitPayload, 'actor'> & { clientRequestId?: string },
+  ): Ticket {
+    return this.mutate(state => {
+      const job = this.job(state, originSessionId, jobId);
+      const jobView = this.get(originSessionId, jobId);
+      if (hasInflightExecutorCompanionTurn(jobView, input.stepId)) {
+        throw new TicketError('执行者会话仍在运行，请等本轮结束后再提交任务单', 'conflict');
+      }
+      const tickets = state.tickets ??= {};
+      const existingTicket = tickets[jobId];
+      if (!existingTicket) throw new TicketError('这个任务还没有任务单');
+      if (input.clientRequestId) {
+        const replay = findTicketSubmitReplay(
+          state.ticketSubmitRequests, jobId, input.stepId, input.round, input.clientRequestId,
+        );
+        if (replay && replay.round === input.round) return clone(existingTicket);
+      }
+      const ticket = clone(existingTicket);
+      const { changes, created } = applyExecutorTicketSubmit(ticket, { ...input, actor: 'executor' });
+      if (input.clientRequestId) {
+        const submission = ticket.submissions?.at(-1);
+        if (submission) {
+          const key = ticketSubmitIdempotencyKey(jobId, input.stepId, input.round, input.clientRequestId);
+          const requests = state.ticketSubmitRequests ??= {};
+          requests[key] ??= {
+            jobId,
+            stepKey: input.stepId ?? '_',
+            round: input.round,
+            submissionId: submission.submissionId,
+            revision: submission.revision,
+            digest: submission.digest,
+          };
+        }
+      }
+      tickets[jobId] = ticket;
+      for (const change of changes) this.event(state, job, caller.attemptId, change.type, { ...change.data, ...caller });
+      if (input.stepId && created && job.steps?.length) {
+        const step = job.steps.find(item => item.stepId === input.stepId);
+        if (stepNeedsStaleCandidateInvalidation(step)) {
+          const timestamp = now();
+          const transitionOptions = this.stepTransitionOptions(state, job, input.stepId);
+          const result = transitionStep(job.steps, input.stepId, { type: 'stale_candidate', note: 'ticket_submit revision' }, timestamp, transitionOptions);
+          job.steps = result.steps;
+          this.event(state, job, caller.attemptId, result.eventType, result.eventData);
+          const currentAttempt = Object.hasOwn(state.attempts, job.currentAttemptId) ? state.attempts[job.currentAttemptId] : undefined;
+          const pending = currentAttempt?.executionStatus === 'input_required' || currentAttempt?.executionStatus === 'auth_required';
+          job.executionStatus = foldStepsToExecutionStatus(result.steps, { hasPendingProcessRequest: pending });
+        }
+      }
+      return ticket;
+    });
+  }
   changeTicket(originSessionId: string, jobId: string, operation: (ticket: Ticket | undefined) => { ticket: Ticket; changes: TicketChange[] },
     caller: { attemptId?: string; [key: string]: unknown } = {}): Ticket {
     return this.mutate(state => {

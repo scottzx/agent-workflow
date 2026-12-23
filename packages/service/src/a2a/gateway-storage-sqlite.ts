@@ -19,6 +19,7 @@
  * Fail-closed discipline mirrors PR #76: any outermost transaction failure flips `healthy` to false so
  * `/health` returns 503 `storage-unavailable`.
  */
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import type { StatementSync } from 'node:sqlite';
@@ -36,6 +37,7 @@ import type { ArtifactSpace } from '../execution/spaces.js';
 import type { CaseRecord } from '../execution/cases.js';
 import type { CaseFact, CaseReceipt } from '../execution/externals.js';
 import type { Ticket } from '../execution/ticket.js';
+import type { TicketSubmitIdempotencyRecord } from '../execution/ticket-submission.js';
 import type { AsyncTodoBoard } from '../execution/async-todo.js';
 import { sanitizeTopologyEdge, type TelemetryEdgeFilter, type TopologyEdge } from '../execution/topology-telemetry.js';
 import type {
@@ -59,6 +61,8 @@ interface StorageHooks {
 
 const encodeKey = (key: string): string => JSON.stringify(String(key));
 const asString = (value: unknown): string | undefined => (value === undefined || value === null ? undefined : String(value));
+const digestValue = (value: unknown): string => createHash('sha256').update(JSON.stringify(value)).digest('base64');
+const HOT_ARRAY_TABLE_SET = new Set<string>(WRAPPER_ARRAY_HOTCOLD);
 
 // -------------------------------------------------------------------------------------------------
 // Storage-failure classification (M1).
@@ -124,6 +128,19 @@ export class SqliteLedgerBackend implements LedgerBackend {
       for (const [key, record] of Object.entries(delta.upsertRequests)) statement.run(...buildRowValues(spec, record as unknown as Record<string, unknown>, { externalKey: key, ord: 0 }));
     }
     for (const key of delta.deleteRequestKeys) db.run('DELETE FROM ledger_requests WHERE request_key = ?', encodeKey(key));
+
+    const upsertTicketSubmit = delta.upsertTicketSubmitRequests ?? {};
+    const deleteTicketSubmitKeys = delta.deleteTicketSubmitRequestKeys ?? [];
+    if (Object.keys(upsertTicketSubmit).length) {
+      const spec = gatewayTable('ledger_ticket_submit_requests');
+      const statement = this.stmt(insertSql(spec));
+      for (const [key, record] of Object.entries(upsertTicketSubmit)) {
+        statement.run(...buildRowValues(spec, record as unknown as Record<string, unknown>, { externalKey: key, ord: 0 }));
+      }
+    }
+    for (const key of deleteTicketSubmitKeys) {
+      db.run('DELETE FROM ledger_ticket_submit_requests WHERE request_key = ?', encodeKey(key));
+    }
 
     // 3) Events: append-only in the common case (assigning fresh hot `ord`s after the current max),
     //    or a full hot-partition replace when the operation removed events.
@@ -210,6 +227,28 @@ export class SqliteLedgerBackend implements LedgerBackend {
     const record = rowToRecord(spec, row) as Record<string, unknown>;
     return { digest: String(record.digest ?? ''), jobId: String(record.jobId ?? ''), attemptId: String(record.attemptId ?? '') };
     });
+  }
+
+  findTicketSubmitRequest(requestKey: string): TicketSubmitIdempotencyRecord | undefined {
+    return runStorage(() => {
+      if (!this.tableExists('ledger_ticket_submit_requests')) return undefined;
+      const spec = gatewayTable('ledger_ticket_submit_requests');
+      const row = this.db.get('SELECT * FROM ledger_ticket_submit_requests WHERE request_key = ?', encodeKey(requestKey));
+      if (!row) return undefined;
+      const record = rowToRecord(spec, row) as Record<string, unknown>;
+      return {
+        jobId: String(record.jobId ?? ''),
+        stepKey: String(record.stepKey ?? ''),
+        round: Number(record.round ?? 0),
+        submissionId: String(record.submissionId ?? ''),
+        revision: Number(record.revision ?? 0),
+        digest: String(record.digest ?? ''),
+      };
+    });
+  }
+
+  private tableExists(name: string): boolean {
+    return Boolean(this.db.get("SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = ?", name));
   }
 
   findJob(jobId: string): LedgerJob | undefined {
@@ -343,8 +382,15 @@ export class SqliteGatewayStorage implements GatewayStorage {
   private txDepth = 0;
   /** Local prepared-statement cache keyed by SQL text (the db layer caches too; this avoids the lookup). */
   private readonly statements = new Map<string, StatementSync>();
-  /** Last persisted hot-record fingerprint per wrapper table, so an unchanged table is not DELETE+reinserted. */
+  /** Last persisted SHA-256 digest per small wrapper table, so an unchanged table is not rewritten. */
   private readonly wrapperFingerprints = new Map<string, string>();
+  /**
+   * Last persisted per-row SHA-256 digests for contiguous (`ord = 0..n-1`) hot/cold array tables.
+   * Avoids serializing the entire `a2a_jobs` array into one multi-MB string and turns a 1-row update
+   * into a 1-row `INSERT OR REPLACE` on `(partition = 'hot', ord)` instead of wiping and reinserting
+   * every hot row.
+   */
+  private readonly hotArrayRowDigests = new Map<string, string[]>();
 
   private stmt(sql: string): StatementSync {
     let statement = this.statements.get(sql);
@@ -459,7 +505,23 @@ export class SqliteGatewayStorage implements GatewayStorage {
 
   private readHotArray(table: string): unknown[] {
     const spec = gatewayTable(table);
-    return this.db.all(`SELECT * FROM ${table} WHERE archived_at IS NULL ORDER BY ord`).map(row => rowToRecord(spec, row));
+    const rows = this.db.all(`SELECT * FROM ${table} WHERE archived_at IS NULL ORDER BY ord`);
+    const trackRows = HOT_ARRAY_TABLE_SET.has(table);
+    let contiguous = trackRows;
+    const digests: string[] = [];
+    const records = rows.map((row, index) => {
+      const record = rowToRecord(spec, row);
+      if (contiguous) {
+        if (Number(row.ord) !== index) contiguous = false;
+        else digests.push(digestValue(record));
+      }
+      return record;
+    });
+    if (trackRows) {
+      if (contiguous) this.hotArrayRowDigests.set(table, digests);
+      else this.hotArrayRowDigests.delete(table);
+    }
+    return records;
   }
 
   private readHotMap(table: string): Record<string, unknown> {
@@ -483,6 +545,34 @@ export class SqliteGatewayStorage implements GatewayStorage {
 
   private loadGatewayState(): GatewayWrapperState {
     const version = Number(getMeta(this.db, 'gateway_version') ?? 2);
+    const sessionOptionPreferencesRaw = getMeta(this.db, 'session_option_preferences');
+    let sessionOptionPreferences: Record<string, unknown> | undefined;
+    if (sessionOptionPreferencesRaw) {
+      try {
+        const parsed = JSON.parse(sessionOptionPreferencesRaw);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) sessionOptionPreferences = parsed as Record<string, unknown>;
+      } catch { /* ignore malformed metadata */ }
+    }
+    const gatewayExtraRaw = getMeta(this.db, 'gateway_extra');
+    let gatewayExtra: Record<string, unknown> | undefined;
+    if (gatewayExtraRaw) {
+      try {
+        const parsed = JSON.parse(gatewayExtraRaw);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) gatewayExtra = parsed as Record<string, unknown>;
+      } catch { /* ignore malformed metadata */ }
+    }
+    const parseRecordMeta = (key: string): Record<string, unknown> | undefined => {
+      const raw = getMeta(this.db, key) ?? (gatewayExtra && typeof gatewayExtra[key] === 'string'
+        ? gatewayExtra[key] as string : undefined);
+      if (!raw) return undefined;
+      if (typeof raw === 'object') return raw as Record<string, unknown>;
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
+      } catch { /* ignore malformed metadata */ }
+      return undefined;
+    };
+    const reviewerSessionBindings = parseRecordMeta('reviewer_session_bindings');
     return {
       version: version === 1 ? 1 : 2,
       jobs: this.readHotArray('a2a_jobs'),
@@ -498,6 +588,8 @@ export class SqliteGatewayStorage implements GatewayStorage {
       workspaceActivity: this.readAllMap('workspace_activity').state,
       taskHealth: this.readAllMap('task_health').state,
       sessionAliases: this.readAllMap('session_aliases'),
+      ...(sessionOptionPreferences ? { sessionOptionPreferences } : {}),
+      ...(reviewerSessionBindings ? { reviewerSessionBindings } : {}),
     };
   }
 
@@ -517,6 +609,7 @@ export class SqliteGatewayStorage implements GatewayStorage {
     const events = this.readHotArray('ledger_events') as LedgerEvent[];
     const acceptances = this.readMapOfArrays('ledger_acceptances', hotJobIds) as Record<string, BusinessAcceptance[]>;
     const tickets = this.filterByHotJob(this.readAllMap('ledger_tickets'), hotJobIds);
+    const ticketSubmitRequests = this.readTicketSubmitRequestsForHotJobs();
     if (!sourceId) {
       // Fresh database with no ledger yet: let `JobLedger` mint a fresh sourceId and persist on first write.
       if (!Object.keys(jobs).length && !Object.keys(attempts).length && !events.length) return undefined;
@@ -528,6 +621,7 @@ export class SqliteGatewayStorage implements GatewayStorage {
       nextSequence: Number(getMeta(this.db, 'ledger_next_sequence') ?? 1),
       acceptances,
       tickets: tickets as Record<string, Ticket>,
+      ticketSubmitRequests,
       handoffs: this.readAllArray('ledger_handoffs') as Handoff[],
       conventions: this.readAllArray('ledger_conventions') as HandoffConvention[],
       artifactSpaces: this.readAllArray('ledger_artifact_spaces') as ArtifactSpace[],
@@ -560,6 +654,27 @@ export class SqliteGatewayStorage implements GatewayStorage {
     return Boolean(this.db.get("SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = ?", name));
   }
 
+  /** P1-6 ticket_submit idempotency rows for hot jobs only (cold replay uses `findTicketSubmitRequest`). */
+  private readTicketSubmitRequestsForHotJobs(): Record<string, TicketSubmitIdempotencyRecord> {
+    if (!this.tableExists('ledger_ticket_submit_requests')) return {};
+    const spec = gatewayTable('ledger_ticket_submit_requests');
+    const output: Record<string, TicketSubmitIdempotencyRecord> = {};
+    for (const row of this.db.all(
+      "SELECT r.* FROM ledger_ticket_submit_requests r INNER JOIN ledger_jobs j ON r.job_id = j.job_id WHERE j.partition = 'hot' ORDER BY r.rowid",
+    )) {
+      const record = rowToRecord(spec, row) as Record<string, unknown>;
+      output[rowMapKey(spec, row)] = {
+        jobId: String(record.jobId ?? ''),
+        stepKey: String(record.stepKey ?? ''),
+        round: Number(record.round ?? 0),
+        submissionId: String(record.submissionId ?? ''),
+        revision: Number(record.revision ?? 0),
+        digest: String(record.digest ?? ''),
+      };
+    }
+    return output;
+  }
+
   private readMapOfArrays(table: string, hotJobIds: Set<string>): Record<string, unknown[]> {
     const spec = gatewayTable(table);
     const output: Record<string, unknown[]> = {};
@@ -578,14 +693,35 @@ export class SqliteGatewayStorage implements GatewayStorage {
   }
 
   persistGatewayState(state: GatewayWrapperState): void {
-    // Compute a lightweight per-table fingerprint and only DELETE+reinsert the tables whose hot records
-    // actually changed. A flush that only updated `a2a_jobs` (or the ledger, which is persisted separately)
-    // no longer wipes and rewrites the other eight unchanged wrapper tables.
-    const pending: Array<{ table: string; fingerprint: string; apply: () => void }> = [];
+    // Hot/cold array tables (especially `a2a_jobs`) are diffed per row so a 1-row mutation only runs
+    // 1 `INSERT OR REPLACE` on `(partition = 'hot', ord)` instead of wiping and reinserting every hot
+    // row or retaining a multi-MB full-table JSON fingerprint in memory. Smaller tables still compare
+    // a 44-byte SHA-256 digest and skip unchanged tables completely.
+    const pendingFingerprints: Array<{ table: string; fingerprint: string; apply: () => void }> = [];
+    const pendingHotArrays: Array<{ table: string; digests: string[]; apply: () => void }> = [];
     const consider = (table: string, records: unknown, apply: () => void): void => {
-      const fingerprint = JSON.stringify(records);
+      const fingerprint = digestValue(records);
       if (this.wrapperFingerprints.get(table) === fingerprint) return;
-      pending.push({ table, fingerprint, apply });
+      pendingFingerprints.push({ table, fingerprint, apply });
+    };
+    const considerHotArray = (table: string, records: Array<Record<string, unknown>>): void => {
+      const nextDigests = records.map(record => digestValue(record));
+      const previous = this.hotArrayRowDigests.get(table);
+      if (!previous) {
+        pendingHotArrays.push({ table, digests: nextDigests, apply: () => this.replaceHotArray(table, records) });
+        return;
+      }
+      const changedIndices: number[] = [];
+      for (let index = 0; index < records.length; index++) {
+        if (index >= previous.length || previous[index] !== nextDigests[index]) changedIndices.push(index);
+      }
+      const truncated = records.length < previous.length;
+      if (!changedIndices.length && !truncated) return;
+      pendingHotArrays.push({
+        table,
+        digests: nextDigests,
+        apply: () => this.applyHotArrayDelta(table, records, changedIndices, truncated),
+      });
     };
     const jobs = state.jobs as Array<Record<string, unknown>>;
     const notices = state.notices as Array<Record<string, unknown>>;
@@ -600,10 +736,10 @@ export class SqliteGatewayStorage implements GatewayStorage {
     const activity = state.workspaceActivity ? { state: state.workspaceActivity as Record<string, unknown> } : {};
     const taskHealth = state.taskHealth ? { state: state.taskHealth as Record<string, unknown> } : {};
     const sessionAliases = state.sessionAliases ?? {};
-    consider('a2a_jobs', jobs, () => this.replaceHotArray('a2a_jobs', jobs));
-    consider('a2a_notices', notices, () => this.replaceHotArray('a2a_notices', notices));
-    consider('execution_notices', executionNotices, () => this.replaceHotArray('execution_notices', executionNotices));
-    consider('process_requests', processRequests, () => this.replaceHotArray('process_requests', processRequests));
+    considerHotArray('a2a_jobs', jobs);
+    considerHotArray('a2a_notices', notices);
+    considerHotArray('execution_notices', executionNotices);
+    considerHotArray('process_requests', processRequests);
     consider('execution_cancellations', cancellations, () => this.replaceHotMap('execution_cancellations', cancellations));
     consider('ppt_delivery_runs', pptRuns, () => this.replaceHotMap('ppt_delivery_runs', pptRuns));
     consider('report_review_runs', reportRuns, () => this.replaceHotMap('report_review_runs', reportRuns));
@@ -614,14 +750,32 @@ export class SqliteGatewayStorage implements GatewayStorage {
     consider('task_health', taskHealth, () => this.replaceAllMap('task_health', taskHealth));
     consider('session_aliases', sessionAliases, () => this.replaceAllMap('session_aliases', sessionAliases));
     this.transaction(() => runStorage(() => {
-      for (const item of pending) item.apply();
+      for (const item of pendingHotArrays) item.apply();
+      for (const item of pendingFingerprints) item.apply();
       if (state.pptDeliveries?.version !== undefined) setMeta(this.db, 'ppt_deliveries_version', String(state.pptDeliveries.version));
+      if (state.sessionOptionPreferences !== undefined) setMeta(this.db, 'session_option_preferences', JSON.stringify(state.sessionOptionPreferences));
+      if (state.reviewerSessionBindings !== undefined) setMeta(this.db, 'reviewer_session_bindings', JSON.stringify(state.reviewerSessionBindings));
       setMeta(this.db, 'gateway_version', String(state.version));
       this.markLiveWrites();
     }));
-    // Remember fingerprints only after the write committed, so a failed transaction leaves them stale and
+    // Remember digests only after the write committed, so a failed transaction leaves them stale and
     // the next flush retries every table instead of skipping a table that was never actually written.
-    for (const item of pending) this.wrapperFingerprints.set(item.table, item.fingerprint);
+    for (const item of pendingHotArrays) this.hotArrayRowDigests.set(item.table, item.digests);
+    for (const item of pendingFingerprints) this.wrapperFingerprints.set(item.table, item.fingerprint);
+  }
+
+  private applyHotArrayDelta(table: string, records: Array<Record<string, unknown>>, changedIndices: readonly number[], truncated: boolean): void {
+    const spec = gatewayTable(table);
+    if (changedIndices.length) {
+      const columns = canonicalInsertColumns(spec);
+      const statement = this.stmt(`INSERT OR REPLACE INTO ${spec.name} (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`);
+      for (const index of changedIndices) {
+        statement.run(...buildRowValues(spec, records[index]!, { ord: index, archivedAt: null }));
+      }
+    }
+    if (truncated) {
+      this.db.run(`DELETE FROM ${table} WHERE partition = 'hot' AND ord >= ?`, records.length);
+    }
   }
 
   private replaceHotArray(table: string, records: Array<Record<string, unknown>>): void {
@@ -689,6 +843,8 @@ export class SqliteGatewayStorage implements GatewayStorage {
       setMeta(this.db, 'archive_archived_at', batch.nowIso);
       this.markLiveWrites();
     }));
+    for (const table of WRAPPER_ARRAY_HOTCOLD) this.hotArrayRowDigests.delete(table);
+    for (const table of WRAPPER_MAP_HOTCOLD) this.wrapperFingerprints.delete(table);
   }
 
   // -----------------------------------------------------------------------------------------------
@@ -742,6 +898,7 @@ export class SqliteGatewayStorage implements GatewayStorage {
       // The wrapper table was mutated behind `persistGatewayState`'s back, so force the next flush to
       // rewrite its hot rows instead of trusting a now-stale fingerprint.
       this.wrapperFingerprints.delete('a2a_jobs');
+      this.hotArrayRowDigests.delete('a2a_jobs');
       if (hiddenLedger || hiddenWrapper) this.markLiveWrites();
       return { hiddenLedgerJobs: hiddenLedger, hiddenWrapperJobs: hiddenWrapper };
     }));
@@ -762,6 +919,7 @@ export class SqliteGatewayStorage implements GatewayStorage {
       }
       const wrapperJobs = this.restoreWrapperJobRows(restoredIds);
       this.wrapperFingerprints.delete('a2a_jobs');
+      this.hotArrayRowDigests.delete('a2a_jobs');
       if (ledger.length || wrapperJobs.length) this.markLiveWrites();
       return { ledger, wrapperJobs };
     }));

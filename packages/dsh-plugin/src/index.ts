@@ -39,6 +39,7 @@ import {
   ReviewHandBack,
   ROOM_MCP_PATH,
   SESSION_BIND_PATH,
+  TIMELINE_MCP_PATH,
   SESSION_BIND_TOOL,
   SUBMIT_DESCRIPTION,
   SUBMIT_TOOL,
@@ -57,6 +58,7 @@ import { COORDINATOR_TOOLS, coordinatorDshParameters } from './coordinator-spec.
 import { runCoordinatorToolText } from './coordinator-tools.js';
 import { readSessionRoleRules } from './role-rules-session.js';
 import { createTicketGateway, runTicketTool, ticketTools } from './ticket-tools.js';
+import { createTimelineBridge } from './timeline-bridge.js';
 import { writePiMcpBridgeDescriptor } from './pi-mcp-bridge.js';
 import { HANDOFF_PATH, type HandoffTool } from './handoff-spec.js';
 import { syncGlobalAcpService } from './sync-global.js';
@@ -654,6 +656,8 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
         track(webServer.register({ kind: 'exact', path: CONVERSATION_INBOX_PATH, auth: 'anonymous', handler: reviewServer.conversationInboxHandler(runConversationInbox) }));
         track(webServer.register({ kind: 'exact', path: SESSION_BIND_PATH, auth: 'anonymous', handler: reviewServer.sessionBindHandler(runSessionBind) }));
       }
+      const timelineBridge = createTimelineBridge(ctx);
+      track(webServer.register({ kind: 'exact', path: TIMELINE_MCP_PATH, auth: 'anonymous', handler: reviewServer.timelineHandler(timelineBridge) }));
       // HTTP-capable ACP agents (agy/claude/codex and their profiles) connect here without spawning review-mcp.js.
       track(webServer.register({ kind: 'exact', path: REVIEW_MCP_HTTP_PATH, auth: 'anonymous',
         handler: reviewServer.mcpHttpHandler({
@@ -664,6 +668,8 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
           allowedCoordinatorTools,
           allowSubmit: a2aEnabled,
           hasA2AExecution: id => a2aEnabled && Boolean(currentA2AExecution(id)),
+          listTimelineTools: id => timelineBridge.listTools(id),
+          runTimelineTool: (id, tool, args) => timelineBridge.callTool(id, tool, args),
         }) }));
       const mountedReview = reviewServer;
       track(mcpRegistry.registerInternal({
@@ -675,7 +681,8 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
           const coordinator = runCoordinator && !(a2aEnabled && Boolean(currentA2AExecution(sessionId)))
             ? { url: new URL(COORDINATOR_MCP_PATH, origin).href } : undefined;
           const room = runRoom ? { url: new URL(ROOM_MCP_PATH, origin).href } : undefined;
-          return [mountedReview.mcpServer(sessionId, origin, { agent, mcpCapabilities, defaultHost, ...(coordinator ? { coordinator } : {}), ...(room ? { room } : {}) })];
+          const timeline = { url: new URL(TIMELINE_MCP_PATH, origin).href };
+          return [mountedReview.mcpServer(sessionId, origin, { agent, mcpCapabilities, defaultHost, ...(coordinator ? { coordinator } : {}), ...(room ? { room } : {}), timeline })];
         },
       }));
     }
@@ -688,6 +695,8 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
         release: sessionId => adapter.releaseSession(sessionId),
         delete: sessionId => adapter.deleteSession(sessionId),
         status: sessionId => adapter.sessionStatus(sessionId),
+        probeOptions: probe => adapter.probeOptions(probe),
+        setTaskOptions: (sessionId, opts) => adapter.setTaskOptions(sessionId, opts),
       }, host => { mountedReview.host = host; mountedHost.current = host; }, false);
       track(installA2AManualRecoveryObserver(ctx, {
         getHost: () => mountedHost.current,

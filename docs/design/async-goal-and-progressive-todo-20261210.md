@@ -226,10 +226,10 @@ export const todoWakePolicySchema = z.object({
   notifyOnTerminal: z.boolean().default(true),
   /** coordinator 模式下额外静默轻推的开关；只影响 Watchdog，不影响门禁。 */
   nudgeWhenIdle: z.boolean().default(true),
-  /** 单次静默宽限；不得小于宿主一个正常执行回合的建议时长。 */
-  quietGraceMs: z.number().int().min(30_000).max(24 * 60 * 60 * 1000).default(120_000),
-  /** 同一 quiet epoch 最多轻推次数。 */
-  maxNudges: z.number().int().min(0).max(10).default(3),
+  /** 单次静默宽限；不得小于宿主一个正常执行回合的建议时长。默认 15 分钟。 */
+  quietGraceMs: z.number().int().min(30_000).max(24 * 60 * 60 * 1000).default(900_000),
+  /** 同一 quiet epoch 最多轻推次数。默认 1（0 关闭）；另有每任务持久去重键。 */
+  maxNudges: z.number().int().min(0).max(10).default(1),
 }).strict();
 
 export const todoAcceptanceSpecSchema = z.object({
@@ -375,10 +375,13 @@ export interface AsyncTodoBoard {
     epoch: number;
     quietSince?: string;
     lastNudgeAt?: string;
+    lastOwnerWakeAt?: string;
     nudgesInEpoch: number;
     lastSignature?: string;
-    /** 复合键 `${epoch}:${nudgeIndex}` → 首次入队固定的版本、生成时间与字节摘要。 */
-    nudgeSlots: Record<string, { boardRevision: number; generatedAt: string; textSha256: string }>;
+    /** 复合键 `${epoch}:${nudgeIndex}` → 首次入队固定的版本、生成时间、字节摘要与 messageId。 */
+    nudgeSlots: Record<string, { boardRevision: number; generatedAt: string; textSha256: string; messageId?: string }>;
+    /** 每任务持久去重键 (todoId, jobId, resultRevision, resultDigest, readiness) → 提醒时间；不被 epoch 清空。 */
+    nudgeDedupe?: Record<string, string>;
   };
   createdAt: string;
   updatedAt: string;
@@ -581,8 +584,8 @@ Ledger 事务：冻结 contractDigest + 创建 Job/Steps + 双向绑定
 | `scope='on_failure_only'` | 仅 failed/canceled/unknown 终态触发 Snapshot 唤醒 | 正常 completed 仍保留原生终态通知，不附 Snapshot |
 | `notifyOnTerminal` | 单 Job 原生终态通知是否附带 Todo Snapshot | 关闭后仍保留终态通知；不抑制 `on_wave_all` 的 wave 结算提醒与失败/取消/unknown 唤醒 |
 | `nudgeWhenIdle` | 是否允许 Watchdog 在长期静默时轻推 | 不等于周期轮询或自动派单授权 |
-| `quietGraceMs` | 从最近有效活动开始的静默宽限 | 不在 Job 在跑时提前轻推 |
-| `maxNudges` | 同一 quiet epoch 的轻推上限 | 重启不重置；换 epoch 必须有新事实 |
+| `quietGraceMs` | 从最近有效活动/完成通知开始的静默宽限（默认 15 分钟） | 不在 Job 在跑时提前轻推；完成通知后的整段宽限内也不推 |
+| `maxNudges` | 同一 quiet epoch 的轻推上限（默认 1 次） | 重启不重置；换 epoch 必须有新事实；同一任务状态另有跨 epoch 去重 |
 
 `on_wave_all` 的 wave 成员在派单时冻结为 `{waveId, jobId, todoId}` 集合；未显式 `waveId` 时，以规范化 `dependsOn` 数组的字典序序列作为层键。成员全部进入 `completed/failed/canceled/unknown` 才结算，`unknown` 必须触发唤醒以防永久静默。去重键为 `waveId + sha256(排序后的 jobId:终态 集合)`；同一集合重放不重复唤醒，任一成员终态变化产生新集合摘要。
 
@@ -634,11 +637,11 @@ await this.runReconcilePhase('asyncTodoWatchdog',
 ```text
 idle
   → scan：找到有可执行/待验收 Todo 且静默超宽限的 origin
-  → suppress：任一在跑、待人工、FIFO 队头不可投递、已达上限
+  → suppress：任一在跑、待人工、FIFO 队头不可投递、已达上限、任务状态已去重
   → arm：持久化 quietSince + epoch + candidate signature
-  → enqueue：queue notice + Snapshot + 确定性 messageId
+  → enqueue：queue notice + Snapshot + 确定性 messageId + 持久化 nudgeDedupe 键
   → delivered：仅记录宿主 accepted，不声称已读
-  → cooldown：等待下一次 quietGraceMs
+  → cooldown：等待 max(board.updatedAt, quietSince, lastOwnerWakeAt) + quietGraceMs
   → circuit_open：nudgesInEpoch >= maxNudges，停止本 epoch
 ```
 
@@ -649,18 +652,25 @@ idle
 3. 本 origin 没有 `executionStatus ∈ {submitted, working, input_required, auth_required}` 的 Job，也没有 in-flight/unresolved attempt；已 completed 但未验收的 Job 不算在跑。
 4. 没有 pending process request、awaiting_approval 或 blocked Step。
 5. 至少一个 Todo 为 `dispatchable` 或 `awaiting_acceptance`。
-6. 静默时间同时满足：`now - board.updatedAt >= quietGraceMs` 且 `now - lastNudgeAt >= quietGraceMs`（若有）。Watchdog 轻推只更新 `watchdog.lastNudgeAt/nudgeSlots/nudgesInEpoch`，**不得更新 `board.updatedAt`**，否则轻推会自己刷新 quiet 时钟造成永久静默自锁。
+6. 静默时间满足：`now - quietAnchor >= quietGraceMs` 且 `now - lastNudgeAt >= quietGraceMs`（若有），其中 **`quietAnchor = max(board.updatedAt, watchdog.quietSince, watchdog.lastOwnerWakeAt)`**（空值忽略）。`quietSince` 由真实业务活动（Job 状态/结果变化、Todo 写入、验收）推进；`lastOwnerWakeAt` 由完成通知/owner 唤醒记录；两者都不移动 `board.updatedAt`。Watchdog 轻推只更新 `watchdog.lastNudgeAt/nudgeSlots/nudgesInEpoch/nudgeDedupe`，**不得更新 `board.updatedAt` / `quietSince` / `lastOwnerWakeAt`**，否则轻推会自己刷新 quiet 时钟造成永久静默自锁。
 7. 只依据本进程可观测事实判断空闲：上述 Job/attempt 集合无活动项、无未决人工项、FIFO 队头可投递。`session-hosts.ts` 没有查询宿主 idle 的 RPC，v1 不虚构该 API，也不把“未观测到远端活动”表述为宿主全局空闲。
-8. 尚未达到 `maxNudges`。
+8. 尚未达到 `maxNudges`。`maxNudges` 与 `quietGraceMs` 都在**未命中 `nudgeDedupe` 的 fresh 候选**上聚合（分别取最小值/最大值）；`maxNudges` 取 min，所以任一 fresh 候选为 0 会让本轮整板不推（`if (maxNudges <= 0) return`），已被去重的任务状态不参与本轮预算。
+9. 候选 todo 的持久去重键 `(todoId, jobId, resultRevision, resultDigest, readiness)` 尚未记入 `watchdog.nudgeDedupe`（同一任务状态跨 epoch、重启只提醒一次）。
 
 防误触发：
 
 - `quiet epoch` 由真实账本活动推进：Job 状态/结果变化、验收、Todo 编辑、person 决定。心跳、reconcile 与 Watchdog 自身写回不推进 epoch。
+- **P0 静默锚点**：Job 完成/结果变化走 `noteAsyncTodoJobFactsChanged → touchAsyncTodoQuietEpoch`，只推进 `watchdog.quietSince` 并清零本 epoch 计数/槽位，不移动 `board.updatedAt`。静默门禁取 `max(board.updatedAt, watchdog.quietSince, watchdog.lastOwnerWakeAt)`（空值忽略），所以完成瞬间距锚点为 0，必须等满 `quietGraceMs` 才允许轻推；result-only 变更同样推进 `quietSince`，重新计满宽限。
+- **P1 owner 冷却**：单步终态通知、多步/队列整单终态通知，以及 `on_wave_all` 波次结算唤醒（`settleAsyncTodoWaves` 真正入队时）三条 owner 唤醒路径都写入 `watchdog.lastOwnerWakeAt`；门禁把它计入 `quietAnchor`，同一 job 刚发终态通知后 `quietGraceMs` 内不轻推。该写入不推进 epoch、不清 `nudgeDedupe`，也不移动 `board.updatedAt`。
+- **摘要提示不是门禁**：工作台 `WorkbenchTodoWatchdogSummary.circuitOpenOrigins` 仍是按全部 todo 的 `max(maxNudges)` 粗判的 UI 启发式（fallback=1），**不参与抑制**；真实门禁是 fresh 候选的 `min(maxNudges)` 加 quiet/lastNudge 条件，两者允许不一致，页面文案不得作为放行依据。
+- **唤醒写入成本**：`recordAsyncTodoOwnerWake` 单独走一次 `mutate()`；SQLite 模式是 overlay delta 的低成本写，JSON 模式下每条终态通知多一次整状态 clone/save。终态通知频率低，评估接受；若日后成为热点再并入已有落盘点。
+- **P1 每任务去重**：轻推 claim 与 `watchdog.nudgeDedupe[key]` 在同一事务写入；key = sha256(`todoId, jobId, resultRevision, resultDigest, readiness`)（队列聚合交付优先取 `queueDelivery` 的版本/摘要，否则当前 attempt 的 `result`）。`touchAsyncTodoQuietEpoch` 只清 epoch 计数与 `nudgeSlots`，**不清 `nudgeDedupe`**；同一任务状态跨 epoch/重启只提醒一次。新 Job、新 resultRevision/resultDigest 或 readiness 变化产生新 key，可再次提醒（仍需 `lastNudgeAt` 与宽限满足）。`nudgeDedupe` 按 `MAX_NUDGE_DEDUPE_KEYS=500` 有界 FIFO（只淘汰最早的提醒，非 epoch 清空）。
+- **默认值**：`quietGraceMs` 默认 900_000（15 分钟），`maxNudges` 默认 1（只提醒一次）；schema 范围 `quietGraceMs ∈ [30_000, 86_400_000]`、`maxNudges ∈ [0,10]` 保持不变。已落盘的旧默认值不自动迁移：`wakePolicy` 在写入时已物化成完整字段，无法区分“旧默认”与“显式选择的 120_000/3”；新默认只对新创建（或显式补写）的 todo 生效，存量如需采用新值由调用方显式 `async_todo_update` 设置。
 - `candidateSignature` 只哈希业务事实（todoId/lifecycle/readiness/job 终态），显式排除 `boardRevision` 与 `watchdog`，避免 Watchdog 自身写回改变签名。
-- `nudgeIndex = nudgesInEpoch + 1`；`messageId = 'async-todo:' + sha256(sourceId, origin, epoch, candidateSignature, nudgeIndex)`。每个槽位首次入队时以复合键 `` `${epoch}:${nudgeIndex}` `` 固定 `boardRevision`、`generatedAt` 与 `textSha256` 到 `watchdog.nudgeSlots`，第 2/3 次因此拥有不同 messageId；同槽重放按固定版本与时间重建同一 Snapshot 字节，不能每次使用最新 boardRevision 重新生成。真实业务活动推进新 epoch 时，必须在同一 `mutate()` 中清空旧 epoch 的全部槽位。
+- `nudgeIndex = nudgesInEpoch + 1`；`messageId = 'async-todo:' + sha256(sourceId, origin, epoch, candidateSignature, nudgeIndex)`。每个槽位首次入队时以复合键 `` `${epoch}:${nudgeIndex}` `` 固定 `boardRevision`、`generatedAt` 与 `textSha256` 到 `watchdog.nudgeSlots`，不同 nudgeIndex 因此拥有不同 messageId；同槽重放按固定版本与时间重建同一 Snapshot 字节，不能每次使用最新 boardRevision 重新生成。真实业务活动推进新 epoch 时，必须在同一 `mutate()` 中清空旧 epoch 的全部槽位（`nudgeDedupe` 除外）。
 - 入队若因 messageId 内容冲突失败，立即熔断本 epoch，不逐 tick 重试；真实活动开启新 epoch 后才恢复。
 - 一次轻推聚合该 origin 的最多 20 项，不为每个 Todo 单独推一条。
-- `maxNudges=3` 后进入 `circuit_open`，只有新业务事实开启新 epoch 才重置；进程重启不得重置计数。
+- 达到 `maxNudges`（默认 1）后本 epoch 不再轻推；新业务事实开启新 epoch 才重置计数，但同一任务状态仍被 `nudgeDedupe` 去重；进程重启不得重置计数或去重。
 - Watchdog 异常只记录 phase 指标，不修改 Todo 生命周期，不触发自动派单。
 
 ---
@@ -1115,7 +1125,7 @@ SSE：
 - 修改 `packages/service/workbench-ui/src/` 的只读 Todo 视图（具体组件以实施时目录为准）
 - 新增 watchdog/SSE/REST/真机联调测试与当日 changelog
 
-**核心不变量**：在跑/待人工/FIFO 队头不可投递均不推；maxNudges 重启不重置；SSE 不越白名单；页面 person 边界不退化；主会话空闲时可接通知。
+**核心不变量**：在跑/待人工/FIFO 队头不可投递均不推；默认 `quietGraceMs=900_000`（15 分钟）且 `maxNudges=1`；完成/owner 唤醒后必须满宽限才轻推，同一任务状态（todoId/jobId/resultRevision/resultDigest/readiness）跨 epoch 只提醒一次；maxNudges 与去重键重启不重置；SSE 不越白名单；页面 person 边界不退化；主会话空闲时可接通知。
 
 **验收**：真实 `:3082` 主会话派多波次任务，空闲接收终态并逐项验收；真实工作台完成 person 放行；重启后队列与熔断状态恢复。
 
@@ -1125,7 +1135,7 @@ SSE：
 | --- | --- | --- |
 | Todo 四态被误当执行状态 | 双状态源漂移、重复调度 | 所有页面显示原生 Job/Step；编译器不读取 Todo lifecycle 决定门禁 |
 | 默认 humanGate 冲突 | 每步都等人工或无人终验 | 3.5 真值表：默认单步 false、整单 coordinator；显式 true 不可绕过 |
-| Watchdog 盲推 | 打扰用户、重复唤醒、FIFO 雪崩 | 基于本进程可观测活动、待人工项与真实 FIFO 队头判定 + 持久 epoch/maxNudges |
+| Watchdog 盲推 | 打扰用户、重复唤醒、FIFO 雪崩 | 基于本进程可观测活动、待人工项与真实 FIFO 队头判定 + 持久 epoch/maxNudges + 完成/owner 唤醒静默锚点与每任务持久去重 |
 | 全局 person-only 误伤传统 Job | 破坏既有 descriptor 与兼容性 | 仅 Async Todo Job 启用；传统 Job 全局收紧留待独立破坏性 PR |
 | 动态追加破坏冻结合同 | 已验收内容被偷换 | 仅 locked 队尾；初始 workflowRef 不变；CAS + 追加事件 |
 | 原子任务信任降级 | worker 自造脚本通过 | 只接受 id；整批预冻结；runnable 校验；网关实测回执 |
@@ -1163,7 +1173,7 @@ SSE：
 | A23 | Watchdog 在 Job working 时扫描 | 不入队、不递增 nudge |
 | A24 | Watchdog 遇 FIFO dispatching、未到期 retrying、unknown、rejected 队头 | 四种均 suppress；同槽内容冲突熔断本 epoch |
 | A25 | 无活动 Job/attempt、无人工项且 FIFO 可投递，但无法查询宿主 idle | 按本进程可观测事实允许轻推；不调用不存在的宿主 idle API |
-| A26 | 连续重启后继续静默；业务活动推进 epoch；on_wave_all 含 failed/canceled/unknown | 同 epoch 的 `${epoch}:${nudgeIndex}` 槽位不重置；新 epoch 同 mutate 清空旧槽位；失败/取消/unknown 均结算 wave 并按终态集合摘要去重唤醒 |
+| A26 | 连续重启后继续静默；业务活动推进 epoch；on_wave_all 含 failed/canceled/unknown | 同 epoch 的 `${epoch}:${nudgeIndex}` 槽位不重置；新 epoch 同 mutate 清空旧槽位；失败/取消/unknown 均结算 wave 并按终态集合摘要去重唤醒；波次结算真正入队时写 `lastOwnerWakeAt`（同终态集合重放不重写） |
 | A27 | Todo 含 token、绝对路径、api_key=/password= 键值 | Snapshot/SSE 全部脱敏；subscriber 不收到 owner Snapshot |
 | A28 | 1000 项 Todo 尝试写入/通知 | 第 201 项起拒绝，board≤200；合法 200 项通知 Snapshot≤12KiB、最多 20 项、truncated/omittedCount 正确 |
 | A29 | SessionDelivery 合并多条含 Snapshot 通知 | 最终 UTF-8 ≤200KiB，不截断 JSON |
@@ -1181,6 +1191,9 @@ SSE：
 | A41 | 最后一步 blocked→person recover_takeover_pass（allowHumanOverride=true、非空 frozenArtifacts、版本绑定齐全）；随后 completed→person rollback_to_step→重跑全部 passed；对已验收版本重放工作台 `/acceptance` 与 `execution_review` | 首次生成 d1 专用聚合 attempt；回滚重跑生成 d2 新 attempt，deliverySeq 递增，旧 d1/验收完整保留且不污染 d2；transitionKey 变化，重放同转换不重复生成；对已验收版本重放 `/acceptance` 或直调 `execution_review` 均拒绝 |
 | A42 | `advancePolicy:'person'` 纵向队列最后一步经 `approve`（`step-orchestration.ts:540`）通过 | 同事务先无刷新追加 `step.passed`、再生成 `d1` 专用 `queue_delivery` attempt、再 `event('queue.delivery_finalized')` 统一折叠 completed，`job.currentAttemptId` 指向该 attempt；trace 轮次统计排除 `queue_delivery` |
 | A43 | 含 `advancePolicy:'person'` Todo 的纵向队列，coach 经 `async_todo_review` 逐项标记全部 `accepted` 后（人未终验窗口），再由工作台 `person` `/acceptance` 终验及重复触发 | N 条 coach `async_todo_review(accepted)` 后**不写**整单 `BusinessAcceptance`、不置 `businessAcceptanceRecorded`，队列停在 `blocked_human` 等待人工，**且绑定 Case 节点（`gateway.ts:2524/:2540`）在等人终验期间保持 `running` 不得标 `passed`**；工作台 `person` `/acceptance` 校验全部 Todo 均为 `accepted` 且未落账后写入唯一 `BusinessAcceptance(accepted)`（`decidedBy.kind='person'`）、按需触发 convention，此后 Case 节点才允许收敛为 `passed`；重复 coach 或页面触发均拒绝 |
+| A44 | P0：`board.updatedAt` 已过期而绑定 Job 刚完成（`quietSince`=完成时刻）立即 reconcile；完成+`quietGraceMs`；随后 result-only 变更 | 完成瞬间 0 轻推且不占 nudge 槽；恰好满 `quietGraceMs` 后 1 条；result-only 推进 `quietSince`/epoch 并重新静默满宽限后 1 条 |
+| A45 | P1：单步或整单终态 owner 通知刚发出后 `quietGraceMs` 内 reconcile | 通知写入 `watchdog.lastOwnerWakeAt`；`quietAnchor = max(board.updatedAt, quietSince, lastOwnerWakeAt)` 使期间 0 轻推；满宽限后 1 条 |
+| A46 | P1：同一 `(todoId, jobId, resultRevision, resultDigest, readiness)` 在 epoch 重置后再次满足静默条件；新 todo/新 result 版本；重启 | 同一任务状态跨 epoch/重启只轻推一次；新 key 可再次提醒；`nudgeDedupe` 持久化且 `touchAsyncTodoQuietEpoch` 不清空；新默认 `quietGraceMs=900_000` / `maxNudges=1` 在保留的 schema 范围内 |
 
 ### 7.8 建议三路异模型审核员重点攻防
 

@@ -6,7 +6,7 @@ export { A2AResubmitError } from './resubmit.js';
 export { WorkbenchUi, WORKBENCH_UI_PATH, isAgentRequest, sameOriginBrowser, serveWorkbenchPage } from './workbench-ui.js';
 export type { A2AResubmission, A2AResubmitCode, A2ASessionTask } from './resubmit.js';
 export { FileA2AStore } from './store.js';
-export type { A2ABackend, A2ACloseResult, A2APrepareInput, A2ARunResult, A2ASessionStatus, A2ATarget, A2APreflightInput, A2APreflightRequirements, A2APreflightReport, A2ARoleSkills } from './types.js';
+export type { A2AAcpConfigOption, A2AAcpConfigOptionChoice, A2AAcpModeOption, A2AAcpOptionItem, A2AAcpOptions, A2ABackend, A2ACloseResult, A2AOptionCatalog, A2AOptionMode, A2APrepareInput, A2ARunResult, A2ASelectedOptions, A2ASessionStatus, A2ATarget, A2APreflightInput, A2APreflightRequirements, A2APreflightReport, A2ARoleSkills } from './types.js';
 export { bindA2AExecution, currentA2AExecution, unbindA2AExecution } from './execution-binding.js';
 export type { A2AExecutionRef } from './execution-binding.js';
 export { A2ADispatchRejectedError, a2aRoleSkillsSchema } from './types.js';
@@ -16,7 +16,7 @@ export { a2aModelCatalogSchema } from './model-catalog.js';
 export type { A2AModelCatalog } from './model-catalog.js';
 export { a2aResultContractSchema, A2AResultValidationError, clearHostUsage, createA2AResultMetadata, hostCostUsd, MAX_HOST_COST_USD, recordHostUsage, sanitizeHostUsage, saveA2AResultMetadata, takeHostUsage } from './result-metadata.js';
 export type { A2AHostUsage, A2AResultContract, A2AVerifiedArtifact, A2AResultMetadata, A2AGitDelivery } from './result-metadata.js';
-export { RemoteAgentGateway, serveA2AGateway, REMOTE_AGENT_METHODS, buildGatewayServiceManifest, methodContractViolations } from './gateway.js';
+export { RemoteAgentGateway, serveA2AGateway, REMOTE_AGENT_METHODS, buildGatewayServiceManifest, methodContractViolations, EXECUTION_QUERY_POLLING_BYPASS_HEADER } from './gateway.js';
 export type { A2AGatewayConfig, GatewayServiceManifest, RemoteAgentNotice } from './gateway.js';
 export { METHOD_RETURNS, CORE_RETURNS_METHODS, TICKET_RETURNS, attachMethodReturns } from './method-returns.js';
 export type { JsonSchema } from './method-returns.js';
@@ -41,6 +41,18 @@ export { sessionHostSchema, deliverSessionMessage, messageCorrelationSchema, Ses
 export type { MessageCorrelation, SessionDeliveryMode, SessionHost, SessionNoticeMeta } from './session-hosts.js';
 export { formatNoticeSummary, formatProcessRequestNotice, formatProcessRequestSummary, formatSubscriberNotice, formatSubscriberNoticeSummary } from './notices.js';
 export type { ProcessRequestNotice } from './notices.js';
+// S1 read-only derived Todo relations. The gateway PM maps these into A2A/workbench responses;
+// no gateway schema or contract accepts these non-authoritative values.
+export {
+  deriveTodoRelations, TODO_RELATION_SOURCE, TODO_RELATION_READ_ONLY, TODO_RELATION_AUTHORITATIVE,
+  TODO_RELATION_CONTRACT_ELIGIBLE, TODO_RELATION_GATE_ELIGIBLE,
+} from '../execution/todo-relations.js';
+export type {
+  DeriveTodoRelationsQuery, DerivedTodoBlockedBy, DerivedTodoBlockedReason, DerivedTodoDiagnostic,
+  DerivedTodoDiagnosticCode, DerivedTodoHints, DerivedTodoRelationAggregate, DerivedTodoRelationEdge,
+  DerivedTodoRelationField, DerivedTodoRelationKind, DerivedTodoRelationRow, DerivedTodoRelationView,
+  TodoRelationSource,
+} from '../execution/todo-relations.js';
 export {
   A2A_APPROVAL_MCP_SERVER_NAME,
   A2A_APPROVAL_MCP_SERVICE_ID,

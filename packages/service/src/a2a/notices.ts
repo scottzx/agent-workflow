@@ -1,9 +1,11 @@
 /** Human-readable task results, with machine-readable acknowledgement locators at the end. */
 import type { Task } from '@a2a-js/sdk';
-import { noticeErrorSummary, safeErrorText, type SafeErrorSummary } from '../safe-error-summary.js';
+import { noticeErrorSummary, readableErrorDigest, safeErrorText, type SafeErrorSummary } from '../safe-error-summary.js';
 import { isBypassOrEscalationRequest } from '../execution/process-request.js';
 import type { AtomicTaskReceipt, PublishedNextStep } from '../execution/atomic-task.js';
 import type { TodoSnapshot } from '../execution/async-todo.js';
+import type { StepRecord } from '../execution/step-orchestration.js';
+import { boundedSentenceSummary, RESULT_BRIEF_MAX_CHARS } from '../execution/result-brief.js';
 
 export type { SafeErrorSummary } from '../safe-error-summary.js';
 /**
@@ -25,6 +27,11 @@ export interface RemoteAgentNotice {
   title?: string;
   state: string;
   result: string;
+  /** Frozen bounded summary for completion notifications (optional). */
+  resultBrief?: string;
+  jobId?: string;
+  attemptId?: string;
+  sessionId?: string;
   artifactLinks?: ArtifactLink[];
   /** The whitelisted failure facts of a failed task. Absent for a task that did not fail. */
   error?: SafeErrorSummary;
@@ -54,6 +61,20 @@ export interface RemoteAgentNotice {
    * subscribers never receive this field (`fanoutSubscribers()` builds its own payload).
    */
   asyncTodoSnapshot?: TodoSnapshot;
+  /**
+   * Present only for an owner attempt-failed wakeup while the ledger job remains non-terminal
+   * (for example `input_required` with a blocked step). Orthogonal to whole-job terminal notices.
+   */
+  attemptFailure?: {
+    jobId: string; attemptId: string; attemptStatus?: string; jobExecutionStatus?: string;
+    stepId?: string; stepStatus?: string; blockedReason?: string;
+    historicalBackfill?: boolean;
+  };
+  /** Idempotent owner wakeup when a task enters `awaiting_options` (confirm selectedOptions). */
+  awaitingOptions?: {
+    jobId: string; attemptId: string; clientRequestId?: string;
+    nextStep: { action: 'continue'; jobId: string; required: 'selectedOptions'; hint: string };
+  };
   createdAt: string;
 }
 
@@ -104,13 +125,72 @@ function retryAdvice(error: SafeErrorSummary): string {
 function failureSummary(error: SafeErrorSummary): string {
   const message = safeErrorText(error.message) || '远端未提供失败说明';
   const provider = error.providerCode ? `/${error.providerCode}` : '';
-  const line = `失败原因：${message}（category=${error.category}${provider}，${retryAdvice(error)}）`;
+  const extra = [
+    error.code ? `code=${error.code}` : '', error.detailCode ? `detailCode=${error.detailCode}` : '',
+  ].filter(Boolean).join(' ');
+  const line = `失败原因：${message}（${extra ? `${extra} ` : ''}category=${error.category}${provider}，${retryAdvice(error)}）`;
   return Buffer.byteLength(line) > 1024 ? `${line.slice(0, 1000)}…` : line;
+}
+
+/** Attempt-failed bodies embed `readableErrorDigest`; terminal bodies may also lead with it. */
+export function noticeFailureSummaryRedundant(notice: RemoteAgentNotice, body: string): boolean {
+  if (notice.attemptFailure) return true;
+  return body.trimStart().startsWith('失败摘要：');
+}
+
+/** Stable step/job facts for attempt-failed notices (same on update and reconcile paths). */
+export function buildAttemptFailureContext(
+  view: { executionStatus: string; steps?: readonly StepRecord[]; currentStepId?: string },
+  attempt?: { stepId?: string },
+) {
+  let step: StepRecord | undefined;
+  if (attempt?.stepId) step = view.steps?.find(item => item.stepId === attempt.stepId);
+  if (!step && view.currentStepId) step = view.steps?.find(item => item.stepId === view.currentStepId);
+  if (!step) step = view.steps?.find(item => item.status === 'blocked');
+  if (!step) step = view.steps?.find(item => item.status === 'running');
+  return {
+    jobExecutionStatus: view.executionStatus,
+    ...(step?.stepId ? { stepId: step.stepId } : {}),
+    ...(step?.status ? { stepStatus: step.status } : {}),
+    ...(step?.blockedReason ? { blockedReason: step.blockedReason } : {}),
+  };
+}
+
+/** Body text for an attempt-failed owner notice (job/attempt ids plus whitelisted digest). */
+export function attemptFailureNoticeResult(input: {
+  jobId: string;
+  attemptId: string;
+  attemptStatus?: string;
+  jobExecutionStatus?: string;
+  stepId?: string;
+  stepStatus?: string;
+  blockedReason?: string;
+  historicalBackfill?: boolean;
+  failure?: SafeErrorSummary;
+}): string {
+  const digest = readableErrorDigest(input.failure ?? { category: 'unknown', message: '执行轮次失败', retryable: false });
+  const lines = [
+    ...(input.historicalBackfill ? ['[历史未提醒轮次补发] 该执行轮次失败发生于本次网关升级/重启前。'] : []),
+    digest,
+    `jobId=${input.jobId}`,
+    `attemptId=${input.attemptId}`,
+    ...(input.attemptStatus ? [`attemptStatus=${input.attemptStatus}`] : []),
+    `jobExecutionStatus=${input.jobExecutionStatus ?? 'unknown'}`,
+  ];
+  if (input.stepId) lines.push(`stepId=${input.stepId}`);
+  if (input.stepStatus) lines.push(`stepStatus=${input.stepStatus}`);
+  if (input.blockedReason) lines.push(`blockedReason=${input.blockedReason}`);
+  lines.push('说明：本提醒表示该执行轮次失败；整单任务可能仍处于需处理状态（非整单终态失败）。');
+  return lines.join('\n');
 }
 
 /** One-line collapsed notice summary for DSH's ContextFormed `form: 'notice'` row (<= 120 chars). */
 export function formatNoticeSummary(notice: RemoteAgentNotice): string {
-  const label = labels[notice.state] ?? notice.state;
+  const label = notice.awaitingOptions
+    ? '待确认选参'
+    : notice.attemptFailure
+      ? (notice.attemptFailure.historicalBackfill ? '历史执行轮次失败（补发）' : '执行轮次失败')
+      : (labels[notice.state] ?? notice.state);
   const suffix = notice.title ? `（${notice.title}）` : '';
   const failure = failureOf(notice);
   const line = `A2A任务通知 · ${label}${suffix}${failure ? ` · ${failure.category}` : ''}`.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
@@ -179,12 +259,36 @@ function oneLineText(value: string): string {
   return line.length <= 200 ? line : `${line.slice(0, 199)}…`;
 }
 
-export function formatNotice(notice: RemoteAgentNotice): string {
+function executionGetPointer(notice: RemoteAgentNotice): string | undefined {
+  if (!notice.jobId) return undefined;
+  return `全文：请调用 execution_get ${JSON.stringify({ originSessionId: notice.originSessionId, jobId: notice.jobId })} 读取完整回执。`;
+}
+
+function completionBody(notice: RemoteAgentNotice): string {
+  if (notice.attemptFailure) {
+    const text = notice.result.trim();
+    if (Buffer.byteLength(text) <= 48 * 1024) return text;
+    const pointer = !notice.taskId.trim()
+      ? `（正文较长，以上为节选；完整状态可通过 execution_get（jobId=${notice.attemptFailure.jobId}）查询。）`
+      : '（正文较长，以上为节选；完整答复可通过 remote_agent_get 或 remote_agent_inbox 查询。）';
+    return `${excerpt(text, 48 * 1024)}\n\n${pointer}`;
+  }
+  const brief = notice.state === 'TASK_STATE_COMPLETED' ? notice.resultBrief?.trim() : undefined;
+  if (brief) return brief;
   const text = notice.result.trim();
+  if (!text) return '远端尚未提供答复正文，可查询任务详情。';
+  if (text.length <= RESULT_BRIEF_MAX_CHARS && Buffer.byteLength(text) <= 48 * 1024) return text;
+  if (Buffer.byteLength(text) > 48 * 1024) {
+    return `${boundedSentenceSummary(text, RESULT_BRIEF_MAX_CHARS)}\n\n（正文较长；完整答复请通过 execution_get 或 remote_agent_get 查询。）`;
+  }
+  return boundedSentenceSummary(text, RESULT_BRIEF_MAX_CHARS) || text;
+}
+
+export function formatNotice(notice: RemoteAgentNotice): string {
   const failure = failureOf(notice);
-  const body = Buffer.byteLength(text) > 48 * 1024
-    ? `${excerpt(text, 48 * 1024)}\n\n（正文较长，以上为节选；完整答复可通过 remote_agent_get 或 remote_agent_inbox 查询。）`
-    : text || '远端尚未提供答复正文，可查询任务详情。';
+  const text = notice.result.trim();
+  const noWrapperAttemptFailure = Boolean(notice.attemptFailure && !notice.taskId.trim());
+  const body = completionBody(notice);
   const steps = notice.suggestedNextSteps?.length ? atomicNextStepLines(notice.suggestedNextSteps) : [];
   const links: string[] = [];
   let remaining = 8 * 1024;
@@ -197,11 +301,19 @@ export function formatNotice(notice: RemoteAgentNotice): string {
     if (bytes > remaining) { links.push('（更多产物链接请通过 remote_agent_get 或 remote_agent_inbox 查询。）'); break; }
     links.push(line); remaining -= bytes;
   }
+  const heading = notice.awaitingOptions
+    ? '[A2A待确认选参] 任务等待选参确认'
+    : notice.attemptFailure
+      ? `${notice.attemptFailure.historicalBackfill ? '[A2A历史执行轮次失败补发]' : '[A2A执行轮次失败]'} ${labels[notice.state] ?? notice.state}`
+      : `[A2A任务通知] ${labels[notice.state] ?? notice.state}`;
+  const footer = noWrapperAttemptFailure
+    ? `以上为执行轮次失败提醒（本次轮次未创建远端 taskId）。可通过 a2a-gateway 的 execution_get（jobId=${notice.attemptFailure!.jobId}）核验最新任务与步骤状态，并在原任务授权范围内处理；确认后调用 remote_agent_ack。`
+    : '以上正文和链接为远端任务结果。可通过 a2a-gateway 的 remote_agent_get 或 remote_agent_inbox 核验状态与完整结果。请在原任务授权范围内处理，保存处理结论后调用 remote_agent_ack。';
   return [
-    `[A2A任务通知] ${labels[notice.state] ?? notice.state}`,
+    heading,
     ...(notice.title ? [notice.title] : []), '',
     // The failure cause leads the body: a half-written answer must not hide it.
-    ...(failure ? [failureSummary(failure), ''] : []),
+    ...(failure && !noticeFailureSummaryRedundant(notice, text) ? [failureSummary(failure), ''] : []),
     body,
     ...(links.length ? ['', '产物链接：', ...links] : []),
     // An atomic task leads with the gate verdict; the next steps appear ONLY when the gate passed.
@@ -210,10 +322,20 @@ export function formatNotice(notice: RemoteAgentNotice): string {
     // The Async Todo wakeup frame sits after the result/next steps and BEFORE the locator block, so a
     // coordinator reads what changed and then the pointer it must ack. Absent ⇒ this join is byte-identical.
     ...(notice.asyncTodoSnapshot ? ['', ...formatTodoSnapshotBlock(notice.asyncTodoSnapshot)] : []), '',
-    '以上正文和链接为远端任务结果。可通过 a2a-gateway 的 remote_agent_get 或 remote_agent_inbox 核验状态与完整结果。请在原任务授权范围内处理，保存处理结论后调用 remote_agent_ack。',
+    ...(notice.jobId ? [`jobId=${notice.jobId}`] : []),
+    ...(notice.attemptId ? [`attemptId=${notice.attemptId}`] : []),
+    ...(notice.sessionId ? [`sessionId=${oneLineText(notice.sessionId)}`] : []),
+    ...(executionGetPointer(notice) ? [executionGetPointer(notice)!] : []),
+    footer,
     '', '---', '任务定位信息：',
     JSON.stringify({ noticeId: notice.noticeId, originSessionId: notice.originSessionId, remote: notice.remote,
-      taskId: notice.taskId, contextId: notice.contextId, state: notice.state, ...(failure ? { error: failure } : {}) }),
+      taskId: notice.taskId, contextId: notice.contextId, state: notice.state,
+      ...(notice.jobId ? { jobId: notice.jobId } : {}),
+      ...(notice.attemptId ? { attemptId: notice.attemptId } : {}),
+      ...(notice.sessionId ? { sessionId: notice.sessionId } : {}),
+      ...(notice.state === 'TASK_STATE_COMPLETED' && notice.resultBrief ? { resultBrief: notice.resultBrief } : {}),
+      ...(notice.attemptFailure ? { attemptFailure: notice.attemptFailure } : {}),
+      ...(failure ? { error: failure } : {}) }),
   ].join('\n');
 }
 
@@ -357,12 +479,26 @@ export interface SubscriberNotice {
   summary?: string;
   handoff?: { handoffId: string; status: string; purpose?: string; toTargetId?: string; childJobId?: string };
   artifacts?: { name: string; url?: string }[];
-  /** `outcome` / `decidedByKind` are present only on `process_request_resolved`. */
-  processRequest?: { requestId: string; kind: string; outcome?: string; decidedByKind?: 'person' | 'coach' };
+  /** `outcome` / `decidedByKind` / `answerPreview` are present only on `process_request_resolved`. */
+  processRequest?: { requestId: string; kind: string; outcome?: string; decidedByKind?: 'person' | 'coach' | 'policy' | 'system'; answerPreview?: string };
   /** P0.5: the task that opened the request (equal to `jobId` unless this copy bubbled up an ancestor). */
   sourceJobId?: string;
   /** The whitelisted failure facts of a failed task. Absent for a task that did not fail. */
   error?: SafeErrorSummary;
+  /**
+   * P1-6: business semantic label on a `progress` subscriber event. `submission_update` is NOT a separate
+   * event literal: the gateway publishes each ticket submission revision with this tag and a per-revision
+   * eventKey, so subscriberMessageId/noticeId dedupe per revision (ticket nudges stay off this channel).
+   */
+  submissionUpdate?: {
+    revision: number; submissionId: string;
+    event: 'ticket.submitted' | 'ticket.resubmitted'; ticketRound: number;
+    createdNewVersion: boolean;
+    forced?: boolean;
+    digest?: string;
+    summary?: string;
+    contentPointer?: string;
+  };
 }
 
 const roleLabels: Record<SubscriberRole, string> = {
@@ -386,7 +522,8 @@ function oneLine(text: string): string {
 export function formatSubscriberNoticeSummary(notice: SubscriberNotice): string {
   const where = notice.caseId ? `case ${notice.caseId}` : notice.jobId ? `job ${notice.jobId}` : notice.originSessionId;
   const failure = subscriberFailure(notice);
-  const line = oneLine(`A2A订阅 · ${roleLabels[notice.role]} · ${eventLabels[notice.event]} · ${notice.status} · ${where}${failure ? ` · ${failure.category}` : ''}`);
+  const semantic = notice.submissionUpdate ? ` · 任务单提交 r${notice.submissionUpdate.revision}` : '';
+  const line = oneLine(`A2A订阅 · ${roleLabels[notice.role]} · ${eventLabels[notice.event]}${semantic} · ${notice.status} · ${where}${failure ? ` · ${failure.category}` : ''}`);
   return line.length <= 120 ? line : `${line.slice(0, 119)}…`;
 }
 
@@ -417,12 +554,15 @@ export function formatSubscriberNotice(notice: SubscriberNotice): string {
     '这是只读订阅通知，不替代主归属会话的审批或主 ack。',
     ...(notice.title ? [`任务：${oneLine(notice.title).slice(0, 200)}`] : []),
     `状态：${oneLine(notice.status).slice(0, 80) || 'unknown'}`,
+    ...(notice.submissionUpdate
+      ? [`任务单提交（submission_update）：revision ${notice.submissionUpdate.revision} · ${notice.submissionUpdate.event} · submission ${notice.submissionUpdate.submissionId} · round ${notice.submissionUpdate.ticketRound} · createdNewVersion=${notice.submissionUpdate.createdNewVersion}${notice.submissionUpdate.forced ? ' · forced=true' : ''}${notice.submissionUpdate.digest ? ` · digest=${notice.submissionUpdate.digest.slice(0, 16)}` : ''}${notice.submissionUpdate.summary ? ` · summary=${oneLine(notice.submissionUpdate.summary).slice(0, 160)}` : ''}${notice.submissionUpdate.contentPointer ? ` · contentPointer=${oneLine(notice.submissionUpdate.contentPointer).slice(0, 120)}` : ''}`]
+      : []),
     ...(failure ? [failureSummary(failure)] : []),
     ...(notice.caseId ? [`caseId：${notice.caseId}`] : []),
     ...(notice.jobId ? [`jobId：${notice.jobId}`] : []),
     `主归属：${notice.originSessionId}`,
     ...(notice.processRequest
-      ? [`过程请求：${notice.processRequest.kind} ${notice.processRequest.requestId}${notice.processRequest.outcome ? ` → ${notice.processRequest.outcome}` : ''}${notice.processRequest.decidedByKind ? `（decidedBy=${notice.processRequest.decidedByKind}）` : ''}（仅通知，请主归属处理）`]
+      ? [`过程请求：${notice.processRequest.kind} ${notice.processRequest.requestId}${notice.processRequest.outcome ? ` → ${notice.processRequest.outcome}` : ''}${notice.processRequest.decidedByKind ? `（decidedBy=${notice.processRequest.decidedByKind}）` : ''}${notice.processRequest.answerPreview ? ` · 回答：${oneLine(notice.processRequest.answerPreview).slice(0, 240)}` : ''}（仅通知，请主归属处理）`]
       : []),
     // P0.5: every process-request copy names the task that opened the request (equal to `jobId` on the
     // owner copy), so an external consumer can route the answer without guessing.

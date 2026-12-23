@@ -47,6 +47,59 @@ async function bounded(req) {
 }
 
 /**
+ * Resolve when the response drains, or immediately when it closes (the reader is already gone).
+ *
+ * A slow browser must pause the gateway stream instead of buffering it in this process, so the
+ * relay waits for `drain` before it asks the upstream for the next chunk.
+ */
+function waitForDrain(res) {
+  return new Promise(resolve => {
+    const done = () => {
+      res.off('drain', done);
+      res.off('close', done);
+      resolve();
+    };
+    res.on('drain', done);
+    res.on('close', done);
+  });
+}
+
+/**
+ * Stream one SSE response body to the browser, chunk by chunk.
+ *
+ * The relay never buffers the whole body: a frame must reach the page as soon as the gateway
+ * writes it, and the stream must stay open for as long as the browser wants it (a buffered body
+ * would only complete when the stream ends, which is exactly the latency this path removes).
+ * Backpressure is honoured, and the upstream request is cancelled when the browser goes away.
+ *
+ * @param {import('node:http').ServerResponse} res
+ * @param {ReadableStream<Uint8Array> | null} body
+ * @param {AbortController} controller
+ */
+async function pipeEventStream(res, body, controller) {
+  if (!body) {
+    res.end();
+    return;
+  }
+  const reader = body.getReader();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      if (!res.write(Buffer.from(value))) await waitForDrain(res);
+      if (res.writableEnded) break;
+    }
+  } catch {
+    /* The browser went away or the gateway closed the stream: there is nothing left to deliver. */
+  } finally {
+    try { await reader.cancel(); } catch { /* the stream is already gone */ }
+    if (!res.writableEnded) res.end();
+    controller.abort();
+  }
+}
+
+/**
  * A Host header carrying whitespace, credentials, or an authority delimiter is malformed and never
  * trusted. `?` and `#` matter in particular: `new URL()` silently truncates them into the query/hash,
  * which would otherwise launder `Host: 127.0.0.1:57020?evil` into a valid `127.0.0.1:57020` host.
@@ -464,21 +517,119 @@ export function createHostWorkbench(options = {}) {
       return json(res, 413, { error: 'Request body too large' });
     }
 
+    // The event stream is long-lived. It must be relayed frame by frame: buffering it would only
+    // deliver the frames when the stream ends, and the 60s request budget below would turn a
+    // perfectly healthy stream into a 502 after one minute.
+    const eventStream = route === '/events' && req.method === 'GET';
+
     // The page relay secret identifies the person on this page to the gateway.
     const headers = {
       ...(workbench.token?.trim() ? { Authorization: `Bearer ${workbench.token}` } : {}),
       ...(workbench.pageRelaySecret ? { 'X-Workbench-Page-Relay': workbench.pageRelaySecret } : {}),
       ...(body ? { 'Content-Type': String(req.headers['content-type'] ?? 'application/json') } : {}),
+      // The browser replays its position with `Last-Event-ID`; the gateway needs it to resume the
+      // stream at that cursor instead of replaying (or skipping) the whole buffer.
+      ...(eventStream
+        ? {
+          Accept: 'text/event-stream',
+          ...(typeof req.headers['last-event-id'] === 'string' && req.headers['last-event-id'] !== ''
+            ? { 'Last-Event-ID': req.headers['last-event-id'] }
+            : {}),
+        }
+        : {}),
+    };
+
+    // The event stream is cancelled when the browser goes away, not when a timer expires. The
+    // listener is armed BEFORE the request leaves: a browser that leaves before the gateway
+    // answered must still cancel the upstream request, or it would hang on forever.
+    const streamController = new AbortController();
+    const onBrowserGone = () => { streamController.abort(); };
+    if (eventStream) {
+      res.on('close', onBrowserGone);
+      req.on('close', onBrowserGone);
+      if (res.destroyed || res.writableEnded) {
+        res.off('close', onBrowserGone);
+        req.off('close', onBrowserGone);
+        return;
+      }
+    }
+
+    /**
+     * Fetch the gateway, following a redirect ONLY inside the configured gateway origin.
+     *
+     * `redirect: 'follow'` would send the page relay secret to whatever origin the gateway
+     * points at, so every hop is validated BEFORE the next request carries the credentials. A
+     * redirect that leaves the gateway origin is refused instead of being followed.
+     */
+    const fetchGateway = async (target, signal) => {
+      let current = target;
+      for (let hop = 0; hop <= 3; hop += 1) {
+        const response = await fetch(current, {
+          method: req.method,
+          headers,
+          redirect: 'manual',
+          signal,
+          ...(body ? { body: new Uint8Array(body) } : {}),
+        });
+        if (response.status < 300 || response.status >= 400) return response;
+        const location = response.headers.get('location');
+        let next;
+        try { next = location ? new URL(location, current) : undefined; } catch { next = undefined; }
+        try { await response.body?.cancel(); } catch { /* the redirect body is irrelevant */ }
+        if (!next || next.origin !== gateway) return undefined;
+        current = next;
+      }
+      return undefined;
     };
 
     let upstream;
     try {
-      upstream = await fetch(new URL(`/workbench${route}${url.search}`, gateway), {
-        method: req.method, headers, redirect: 'error', signal: AbortSignal.timeout(60_000),
-        ...(body ? { body: new Uint8Array(body) } : {}),
-      });
+      upstream = eventStream
+        ? await fetchGateway(new URL(`/workbench${route}${url.search}`, gateway), streamController.signal)
+        : await fetch(new URL(`/workbench${route}${url.search}`, gateway), {
+          method: req.method, headers, redirect: 'error', signal: AbortSignal.timeout(60_000),
+          ...(body ? { body: new Uint8Array(body) } : {}),
+        });
     } catch {
+      if (eventStream) {
+        res.off('close', onBrowserGone);
+        req.off('close', onBrowserGone);
+      }
       return json(res, 502, { error: 'gateway_unreachable', message: '任务网关不可达。' });
+    }
+
+    if (eventStream) {
+      if (!upstream) {
+        res.off('close', onBrowserGone);
+        req.off('close', onBrowserGone);
+        return json(res, 502, { error: 'gateway_unreachable', message: '任务网关不可达。' });
+      }
+      if (!upstream.ok) {
+        // The gateway refused the stream (budget exhausted, shutting down, …). Answer with the
+        // upstream status and body instead of opening a stream that would carry nothing.
+        const refused = Buffer.from(await upstream.arrayBuffer());
+        const refusedHeaders = {};
+        for (const name of PASSED_HEADERS) {
+          const value = upstream.headers.get(name);
+          if (value) refusedHeaders[name] = value;
+        }
+        res.writeHead(upstream.status, refusedHeaders);
+        res.end(refused);
+        res.off('close', onBrowserGone);
+        req.off('close', onBrowserGone);
+        return;
+      }
+      res.writeHead(upstream.status, {
+        'Content-Type': upstream.headers.get('content-type') ?? 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      });
+      res.flushHeaders?.();
+      await pipeEventStream(res, upstream.body, streamController);
+      res.off('close', onBrowserGone);
+      req.off('close', onBrowserGone);
+      return;
     }
 
     const passed = {};

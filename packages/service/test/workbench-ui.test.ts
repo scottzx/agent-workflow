@@ -662,3 +662,24 @@ test('api sends a write without a CSRF header when the gateway issues no token (
     resetCsrfToken();
   }
 });
+
+test('todo trace badges keep DSH 0.3 CSS compliance and drop the embed agent-note conflict', async () => {
+  const cssText = await readFile(join(uiDir, 'app.css'), 'utf8');
+  // The old embed-only rule hid every agent note; the todo trace work must not bring it back.
+  assert.doesNotMatch(cssText, /\.acp-workbench\.is-embed-trajectory\s+\.acp-agent-note\s*\{[^}]*display:\s*none/);
+  for (const selector of [
+    '.acp-bt-readonly-note', '.acp-readonly-disclosure-body', '.acp-session-top-backbar',
+    '.acp-session-top-backbar-back', '.acp-session-top-backbar-title',
+    '.acp-todo-trace-projection', '.acp-todo-trace-proj', '.acp-todo-trace-stats', '.acp-todo-trace-stat',
+    '.acp-todo-trace-jump', '.acp-telemetry-module.is-session-detail',
+  ]) {
+    assert.ok(cssText.includes(selector), `${selector} must be styled`);
+  }
+  // H5 / embed touch target for the new trace link stays >= 36px.
+  assert.match(cssText, /\.acp-todo-trace-jump\s*\{[^}]*min-height:\s*36px/);
+  // 0.5px hairline borders (never 1px) on the new trace pills.
+  assert.match(cssText, /\.acp-todo-trace-proj\s*\{[^}]*border:\s*0\.5px solid/);
+  assert.match(cssText, /\.acp-todo-trace-stat\s*\{[^}]*border:\s*0\.5px solid/);
+  // The bottom bar still keeps its 56px border-box geometry.
+  assert.match(cssText, /\.acp-module-switch\s*\{[^}]*height:\s*calc\(56px \+ env\(safe-area-inset-bottom\)\)[^}]*box-sizing:\s*border-box/);
+});

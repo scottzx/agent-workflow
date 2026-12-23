@@ -154,13 +154,15 @@ export function AgentModule({
 
     return (
         <div class="acp-agent-module">
-            <InfoHint
-                summary={text('发布边界说明', 'Publishing scope')}
-                detail={text(
-                    '此处发布仅冻结工作台中的智能体名称与版本记录，审核通过不会自动上线或覆盖宿主本地缓存设置。',
-                    'Publishing here freezes a workbench name and version record; approving a review does not auto-deploy or overwrite the execution host cache.',
-                )}
-            />
+            <details className="acp-readonly-disclosure">
+                <summary>{text('只读视图说明', 'Read-only view notes')}</summary>
+                <p class="acp-readonly-disclosure-body">
+                    {text(
+                        '发布冻结的是工作台里的一行名字。执行宿主仍按该工作区和 ACP Agent 最近一次已接受的 ACP 设置回放，发布结果写进宿主缓存还没接上。审核通过不会上线。',
+                        'Publishing freezes a workbench name. The execution host still replays the last accepted ACP settings for that workspace and ACP agent. Syncing a release into the host cache is not connected. Approving a review does not publish.'
+                    )}
+                </p>
+            </details>
             <nav class="acp-workbench-views" aria-label={text('智能体阶段', 'Agent phase')}>
                 <button type="button" aria-pressed={phase === 'developing'} onClick={() => setPhase('developing')}>
                     {text('开发中', 'In development')}

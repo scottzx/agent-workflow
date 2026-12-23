@@ -4032,8 +4032,11 @@ async function runPromptTurn(session, sessionId, promptItem) {
       const targetWs = currentSession ? currentSession.ws : null;
       // An explicit terminal answer is authoritative, including an empty one.
       // Otherwise select only final-answer phases, while retaining every message
-      // in the execution log. Unphased agents keep their legacy stream fallback.
+      // in the execution log. Unphased agents keep their legacy stream fallback
+      // and omit finalAnswer when they legitimately end a turn with no output text.
+      const hasAuthoritativeFinalAnswer = result.finalAnswer !== undefined || hasMessagePhase;
       const finalResultText = result.finalAnswer ?? (hasMessagePhase ? finalAnswer : accumulatedAnswer);
+      const terminalFinalAnswer = hasAuthoritativeFinalAnswer || finalResultText.length > 0 ? finalResultText : undefined;
       const error = result.status === "failed"
         ? toSafeError(result.error, { origin: "service", operationId: requestId, trustedProjection: true })
         : undefined;
@@ -4045,7 +4048,7 @@ async function runPromptTurn(session, sessionId, promptItem) {
             status: result.status,
             promptText: promptItem.text,
             agentType: currentSession?.agentType || session.agentType,
-            finalAnswer: finalResultText,
+            finalAnswer: terminalFinalAnswer,
             errorCode: error?.providerCode || error?.code,
             errorText: error?.message,
             runtimeRecordId:
@@ -4079,7 +4082,7 @@ async function runPromptTurn(session, sessionId, promptItem) {
             journalSequence: journalTerminal.turn.lastEventSeq,
             stopReason:
               result.stopReason || (result.status === "failed" ? "runtime_error" : undefined),
-            finalAnswer: finalResultText,
+            ...(terminalFinalAnswer !== undefined ? { finalAnswer: terminalFinalAnswer } : {}),
             runtimeRequestId: result.runtimeRequestId || requestId,
             promptMessageId: result.promptMessageId || requestId,
             completedAt: new Date().toISOString(),
@@ -4118,7 +4121,7 @@ async function runPromptTurn(session, sessionId, promptItem) {
               event: "done",
               sessionId,
               stopReason: result.stopReason,
-              finalAnswer: finalResultText,
+              ...(terminalFinalAnswer !== undefined ? { finalAnswer: terminalFinalAnswer } : {}),
               summary,
               ...(stopped ? { stopped: true } : {}),
             }),
@@ -4449,20 +4452,24 @@ async function handlePermissionRequestCallback(req, ctx) {
   }
   */
 
-  // Project-level "总是允许" allowlist: a prior allow_always for this
-  // tool+prefix auto-approves without prompting again. Read fresh from the
-  // project file so it survives reap/resume/restart and is shared across
-  // sessions in the same project.
+  // A2A jobs never use the project-wide `.1agents/allow-rules.json` cache. It is a coarse
+  // "always allow this tool prefix" grant with no awareness of the declared read-only roots,
+  // the running job, or who declared the grant. A2A permission decisions come only from the
+  // structured, bounded facts evaluated by the gateway policy layer (fail-closed).
+  // Interactive sessions keep the existing allow_always behaviour unchanged.
+  // The rule key and the workspace are captured for EVERY request (the pending record and the
+  // later allow_always answer both need them); only the MATCHING against the project allowlist
+  // is skipped for A2A job sessions.
   const workspacePath = session.handle?.cwd;
   const ruleKey = permissionRuleKey(
     resolveToolDisplayName(req.raw.toolCall),
     req.raw.toolCall.rawInput,
   );
-  if (isAllowRuleMatched(workspacePath, ruleKey)) {
-    console.log(
-      `[acpx-server] permission allowlisted (${ruleKey}) → auto allow_once for ${req.raw.toolCall.title}`,
-    );
-    return { outcome: "allow_once" };
+  if (session.origin !== "job" && isAllowRuleMatched(workspacePath, ruleKey)) {
+      console.log(
+        `[acpx-server] permission allowlisted (${ruleKey}) → auto allow_once for ${req.raw.toolCall.title}`,
+      );
+      return { outcome: "allow_once" };
   }
 
   const requestId = `perm_${nextRequestId++}`;

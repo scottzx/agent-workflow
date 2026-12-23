@@ -468,6 +468,29 @@ test('load advertises current native commands even when the runtime emits no new
   assert.equal(f.starts(), 0);
 });
 
+test('available_commands_update forwards inputHint and defaults a missing hint to Arguments', async t => {
+  const f = await fixture(t);
+  f.backend.status = async () => ({
+    configOptions: [],
+    availableCommands: [
+      { name: 'plan', description: 'Plan mode', hasInput: true, inputHint: 'message' },
+      { name: 'review', description: 'Review', hasInput: true },
+      { name: 'compact', description: 'Compact context', hasInput: false },
+    ],
+  });
+  const a = await f.connect();
+  await a.connection.agent.request('session/new', { cwd: '/tmp', mcpServers: [] });
+  const update = a.updates.find(u => u.update?.sessionUpdate === 'available_commands_update');
+  assert.deepEqual(update?.update, {
+    sessionUpdate: 'available_commands_update',
+    availableCommands: [
+      { name: 'plan', description: 'Plan mode', input: { hint: 'message' } },
+      { name: 'review', description: 'Review', input: { hint: 'Arguments' } },
+      { name: 'compact', description: 'Compact context' },
+    ],
+  });
+});
+
 test('native model config retains ACP select tags and grouped choices through load and updates', async t => {
   const f = await fixture(t);
   const native = [{ id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: 'a', options: [{ group: 'family', name: 'Family', options: [{ value: 'a', name: 'A' }] }] }];

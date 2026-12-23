@@ -7,7 +7,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { promisify } from 'node:util';
 import { z } from 'zod';
 import { deliveryModeSchema, isDefaultJobDirectory, isManagedJobDirectory } from './job-directory.js';
-import type { A2APreflightReport, A2ATarget } from './types.js';
+import type { A2AAcpOptions, A2AOptionCatalog, A2APreflightReport, A2ATarget } from './types.js';
 const executeGit = promisify(execFile);
 
 const identifier = z.string().trim().min(1).max(512);
@@ -91,6 +91,10 @@ export interface A2AResultMetadata {
   model?: string;
   /** Reasoning effort id selected for that model, when the model declares efforts. */
   reasoning?: string;
+  /** Task-scoped ACP options applied for an `oneagents-acp-*` preset. */
+  acpOptions?: A2AAcpOptions;
+  /** Live option catalog returned when `awaitOptions: true` pauses a task in `input-required`. */
+  optionCatalog?: A2AOptionCatalog;
   roleId?: string;
   /** Resolved by the execution host, independently from caller-declared lineage. */
   roleSkills?: A2ATarget['roleSkills'];
@@ -432,6 +436,8 @@ export async function createA2AResultMetadata(input: {
       ...(target.agentPreset ? { agentPreset: target.agentPreset } : {}),
       ...(target.provider ? { provider: target.provider, model: target.model } : {}),
       ...(target.reasoning ? { reasoning: target.reasoning } : {}),
+      ...(target.acpOptions ? { acpOptions: structuredClone(target.acpOptions) } : {}),
+      ...(target.optionCatalog ? { optionCatalog: structuredClone(target.optionCatalog) } : {}),
       ...(target.roleSkills ? { roleId: target.roleId, roleSkills: structuredClone(target.roleSkills) } : {}) } : {}),
     startedAt: input.startedAt, finishedAt: new Date().toISOString(), outcome: input.outcome,
     ...(contract ? { lineage: { ...contract, source: 'caller-declared' } } : {}),

@@ -80,10 +80,10 @@ export function LazyMicroDag(props: { nodes: AcpWorkflowNode[] }) {
  * PR-D: the `#acp/todos` pane. It loads on first open like every other module chunk, and its typed
  * props are declared here so the shell cannot pass a write callback it does not have.
  */
-export function LazyTodosModule(props: { refreshKey?: number }) {
+export function LazyTodosModule(props: { refreshKey?: number; focusSessionId?: string; isEmbedTrajectory?: boolean }) {
     return (
         <LazyView cacheKey="module:todos" load={loadTodos} lines={8}>
-            {mod => <mod.TodosModule refreshKey={props.refreshKey} />}
+            {mod => <mod.TodosModule refreshKey={props.refreshKey} focusSessionId={props.focusSessionId} isEmbedTrajectory={props.isEmbedTrajectory} />}
         </LazyView>
     );
 }

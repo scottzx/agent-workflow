@@ -22,9 +22,10 @@ import {
 } from './review.js';
 import { HANDOFF_TOOLS } from './handoff-spec.js';
 import { ROLE_RULES_TOOL, roleRulesArguments } from './role-rules-spec.js';
-import { TICKET_TOOLS } from './ticket-spec.js';
+import { TICKET_TOOL_SPECS, ticketMcpTools, validateTicketArguments } from './ticket-spec.js';
 import { COORDINATOR_TOOL_NAMES, coordinatorMcpTools } from './coordinator-spec.js';
 import { ROOM_TOOL_NAMES } from './room-tools.js';
+import { isDshTimelineToolName, type McpBridgedToolDef } from './timeline-bridge.js';
 
 const url = process.env.ONEAGENTS_REVIEW_URL, ticketUrl = process.env.ONEAGENTS_TICKET_URL, handoffUrl = process.env.ONEAGENTS_HANDOFF_URL, roleRulesUrl = process.env.ONEAGENTS_ROLE_RULES_URL;
 const conversationSendUrl = process.env.ONEAGENTS_CONVERSATION_SEND_URL;
@@ -33,6 +34,7 @@ const conversationInboxUrl = process.env.ONEAGENTS_CONVERSATION_INBOX_URL;
 const sessionBindUrl = process.env.ONEAGENTS_SESSION_BIND_URL;
 const coordinatorUrl = process.env.ONEAGENTS_COORDINATOR_URL;
 const roomUrl = process.env.ONEAGENTS_ROOM_URL;
+const timelineUrl = process.env.ONEAGENTS_TIMELINE_URL;
 const session = process.env.ONEAGENTS_REVIEW_SESSION, token = process.env.ONEAGENTS_REVIEW_TOKEN;
 const defaultHost = process.env.ONEAGENTS_SESSION_HOST?.trim() || 'dsh-local';
 const origin = process.env.ONEAGENTS_DSH_ORIGIN ?? '';
@@ -50,8 +52,7 @@ const coreTools = CORE_MCP_TOOLS.filter(tool => {
 });
 const tools = [
   ...coreTools,
-  ...(ticketUrl ? TICKET_TOOLS.map(spec => ({ name: spec.name, description: spec.description,
-    inputSchema: { type: 'object', properties: spec.parameters, required: Object.keys(spec.parameters), additionalProperties: false } })) : []),
+  ...(ticketUrl ? ticketMcpTools() : []),
   ...(handoffUrl ? HANDOFF_TOOLS.map(spec => ({ name: spec.name, description: spec.description,
     inputSchema: { type: 'object', properties: spec.parameters, required: Object.keys(spec.parameters), additionalProperties: false } })) : []),
   // Layer B coordinator tools appear only when the host injected their loopback endpoint, i.e. the
@@ -61,18 +62,33 @@ const tools = [
 ];
 
 async function visibleTools() {
-  if (!coordinatorUrl) return tools;
-  try {
-    const reply = await postJson(coordinatorUrl, { tool: '__coordinator_visibility__', arguments: {} });
-    if (reply.isError) return tools.filter(tool => !COORDINATOR_TOOL_NAMES.includes(tool.name as never));
-    const view = JSON.parse(reply.content[0]?.text ?? '{}') as { pm?: boolean; tools?: unknown };
-    if (Array.isArray(view.tools)) {
-      const allowed = new Set(view.tools.filter((item): item is string => typeof item === 'string'));
-      return tools.filter(tool => !COORDINATOR_TOOL_NAMES.includes(tool.name as never) || allowed.has(tool.name));
+  let base = tools;
+  if (coordinatorUrl) {
+    try {
+      const reply = await postJson(coordinatorUrl, { tool: '__coordinator_visibility__', arguments: {} });
+      if (reply.isError) base = tools.filter(tool => !COORDINATOR_TOOL_NAMES.includes(tool.name as never));
+      else {
+        const view = JSON.parse(reply.content[0]?.text ?? '{}') as { pm?: boolean; tools?: unknown };
+        if (Array.isArray(view.tools)) {
+          const allowed = new Set(view.tools.filter((item): item is string => typeof item === 'string'));
+          base = tools.filter(tool => !COORDINATOR_TOOL_NAMES.includes(tool.name as never) || allowed.has(tool.name));
+        } else if (view.pm !== true) {
+          base = tools.filter(tool => !COORDINATOR_TOOL_NAMES.includes(tool.name as never));
+        }
+      }
+    } catch {
+      base = tools.filter(tool => !COORDINATOR_TOOL_NAMES.includes(tool.name as never));
     }
-    return view.pm === true ? tools : tools.filter(tool => !COORDINATOR_TOOL_NAMES.includes(tool.name as never));
+  }
+  if (!timelineUrl) return base;
+  try {
+    const reply = await postJson(timelineUrl, { tool: '__timeline_list__', arguments: {} });
+    if (reply.isError) return base;
+    const view = JSON.parse(reply.content[0]?.text ?? '{}') as { tools?: McpBridgedToolDef[] };
+    const bridged = Array.isArray(view.tools) ? view.tools.filter(item => item && isDshTimelineToolName(item.name)) : [];
+    return bridged.length ? [...base, ...bridged] : base;
   } catch {
-    return tools.filter(tool => !COORDINATOR_TOOL_NAMES.includes(tool.name as never));
+    return base;
   }
 }
 
@@ -102,6 +118,13 @@ async function call(name: string, args: unknown): Promise<{ content: { type: 'te
   if (ROOM_TOOL_NAMES.includes(name as never)) {
     if (!roomUrl) return { content: [{ type: 'text', text: 'This MCP server was started without its DSH session binding' }], isError: true };
     return postJson(roomUrl, { tool: name, arguments: args ?? {} });
+  }
+  if (isDshTimelineToolName(name)) {
+    if (!timelineUrl) return { content: [{ type: 'text', text: 'DSH Timeline is not enabled on this host' }], isError: true };
+    if (args !== undefined && (typeof args !== 'object' || args === null || Array.isArray(args))) {
+      return { content: [{ type: 'text', text: 'arguments must be an object' }], isError: true };
+    }
+    return postJson(timelineUrl, { tool: name, arguments: args ?? {} });
   }
   if (name === CONVERSATION_SEND_TOOL) {
     const parsed = conversationSendArguments(args);
@@ -143,6 +166,12 @@ async function call(name: string, args: unknown): Promise<{ content: { type: 'te
     return postJson(roleRulesUrl, { tool: name, arguments: parsed.value });
   }
   const handoff = HANDOFF_TOOLS.some(spec => spec.name === name);
+  if (TICKET_TOOL_SPECS.some(spec => spec.name === name)) {
+    const parsed = validateTicketArguments(name, args);
+    if (!parsed.ok) return { content: [{ type: 'text', text: 'error' in parsed ? parsed.error : 'invalid arguments' }], isError: true };
+    if (!ticketUrl) return { content: [{ type: 'text', text: 'This MCP server was started without its DSH session binding' }], isError: true };
+    return postJson(ticketUrl, { tool: name, arguments: parsed.value });
+  }
   const target = name === SUBMIT_TOOL ? url : handoff ? handoffUrl : ticketUrl;
   if (!target) return { content: [{ type: 'text', text: 'This MCP server was started without its DSH session binding' }], isError: true };
   return postJson(target, name === SUBMIT_TOOL ? { summary } : { tool: name, arguments: args ?? {} });
@@ -158,7 +187,9 @@ createInterface({ input: process.stdin }).on('line', line => {
   if (method === 'ping') return result({});
   if (method === 'tools/list') return void visibleTools().then(list => result({ tools: list }));
   if (method === 'tools/call') {
-    if (!tools.some(tool => tool.name === params?.name)) return write({ jsonrpc: '2.0', id, error: { code: -32602, message: `Unknown tool: ${params?.name}` } });
+    if (!tools.some(tool => tool.name === params?.name) && !isDshTimelineToolName(params?.name)) {
+      return write({ jsonrpc: '2.0', id, error: { code: -32602, message: `Unknown tool: ${params?.name}` } });
+    }
     return void call(params!.name!, params!.arguments).then(result);
   }
   write({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } });

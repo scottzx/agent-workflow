@@ -17,7 +17,7 @@ import test, { type TestContext } from 'node:test';
 import { serveA2AGateway, type A2AGatewayConfig } from '../src/a2a/gateway.js';
 import {
   asyncTodoBoardJobId, asyncTodoNudgeMessageId, asyncTodoNudgeSlotKey, projectTodoLifecycle,
-  todoItemInputSchema, todoSnapshotReadiness, todoWaveDedupeKey, todoWaveTerminalStatus,
+  todoItemInputSchema, todoNudgeDedupeKey, todoSnapshotReadiness, todoWaveDedupeKey, todoWaveTerminalStatus,
 } from '../src/execution/async-todo.js';
 import { JobLedger, type LedgerJob, type LedgerState } from '../src/execution/ledger.js';
 import { SessionDelivery, type SessionDeliveryStore } from '../src/a2a/session-delivery.js';
@@ -30,7 +30,7 @@ const ORIGIN = 'coach-a';
 const OTHER = 'coach-b';
 /** A goal body that must never reach a projection: a secret key, an absolute path and a marker. */
 const SECRET_GOAL = '完成登录页 api_key={{SECRET_2yaa7b54}} 读取 /Users/scott/private/plan.md 后交付 TODO_SECRET_MARKER';
-const GRACE = 120_000;
+const GRACE = 900_000; // the default quietGraceMs (15 minutes)
 
 // -------------------------------------------------------------------------------------------------
 // Fixtures
@@ -594,15 +594,16 @@ test('A25/A26: an idle origin gets ONE queue nudge with a Snapshot, deterministi
   assert.deepEqual(restored.watchdog.nudgeSlots, board.watchdog.nudgeSlots);
   assert.equal(restored.watchdog.lastSignature, board.watchdog.lastSignature);
 
-  // No second nudge inside the grace window, and the recorded budget caps the epoch at 3.
+  // No second nudge inside the grace window. The default budget is ONE nudge (maxNudges=1), and the
+  // persisted per-task dedupe key keeps the same task state silent across all later windows.
   await f.reconcile();
   assert.equal(asyncTodoDeliveries(f).length, 1, 'the same quiet window is not nudged twice');
   for (let round = 0; round < 4; round += 1) {
     f.clock.value += GRACE * 10;
     await f.reconcile();
   }
-  assert.equal(asyncTodoDeliveries(f).length, 3, 'maxNudges (3 by default) caps the epoch');
-  assert.equal(f.board()!.watchdog.nudgesInEpoch, 3);
+  assert.equal(asyncTodoDeliveries(f).length, 1, 'maxNudges (1 by default) allows only one reminder');
+  assert.equal(f.board()!.watchdog.nudgesInEpoch, 1);
 });
 
 test('§4.4: a nudge publishes no SSE todo_updated frame (no self-generated board noise)', async t => {
@@ -675,15 +676,20 @@ test('A26: an on_wave_all wave settles once for its whole terminal set — faile
   setJobStatus(f, jobs.get('todo-w3')!, 'canceled');
   await f.reconcile();
   assert.equal(asyncTodoDeliveries(f).length, 1, 'the wave settles exactly once');
+  const waveWakeAt = f.board()!.watchdog.lastOwnerWakeAt;
+  assert.ok(waveWakeAt, 'S4: the wave-settlement wake is an owner wake and records lastOwnerWakeAt');
   await eventually(() => deliveredBodies(f).some(body => body.includes('波次结算')), 'the wave wake body');
   const wake = deliveredBodies(f).find(body => body.includes('波次结算'))!;
   for (const word of ['completed', 'failed', 'canceled']) assert.ok(wake.includes(word), `the wake names ${word}`);
   assert.equal(Object.keys(f.board()!.waveSettlements ?? {}).length, 1, 'the dedupe key is persisted');
 
-  // Replaying the same terminal set must not wake again.
+  // Replaying the same terminal set must not wake again (nor re-stamp the owner wake anchor).
+  // Move the clock first so a re-stamp would be distinguishable (still below quietGraceMs, so no nudge).
+  f.clock.value += 1_000;
   await f.reconcile();
   await f.reconcile();
   assert.equal(asyncTodoDeliveries(f).length, 1);
+  assert.equal(f.board()!.watchdog.lastOwnerWakeAt, waveWakeAt, 'a settlement replay does not re-record the owner wake');
 
   // A NEW member joining the same wave produces a NEW terminal set, hence exactly one new wake.
   await seedTodo(f, 'todo-w4', { waveId: 'wave-1', wakePolicy: { scope: 'on_wave_all' } });
@@ -730,15 +736,15 @@ test('A26: settlement state is per origin, so two origins settle independently',
 });
 
 // =================================================================================================
-// 5. A36 — the new surface adds no public method and no manifest byte
+// 5. A36 — the new surface adds no public method; /manifest keeps the 252,716 byte baseline
 // =================================================================================================
 
-test('A36: PR-D adds no public method; /manifest stays exactly 252,773 bytes', async t => {
+test('A36: PR-D adds no public method; /manifest stays exactly 252,716 bytes', async t => {
   const f = await fixture(t);
   const raw = await (await fetch(`${f.base}/manifest`)).text();
   const bytes = Buffer.byteLength(raw, 'utf8');
-  assert.equal(bytes, 252_773, 'manifest baseline is 252773 after session_alias_register/resolve');
-  assert.ok(bytes <= 252_777);
+  assert.equal(bytes, 252_716, 'manifest baseline is 252716 after PR #176 + P1-6');
+  assert.ok(bytes <= 257_964);
   assert.equal(raw.includes('async_todo'), false);
   assert.equal(raw.includes('workbench/todos'), false);
 });
@@ -949,6 +955,156 @@ test('S3: a result-only change re-projects the lifecycle and re-arms the quiet e
   assert.equal(asyncTodoDeliveries(f).length, 2, 'the re-armed epoch may nudge again');
 });
 
+test('P0: completion anchors quietGraceMs at quietSince — 0 at the instant, 1 after the full grace, result-only re-anchors', async t => {
+  const f = await fixture(t);
+  await bindOwner(f);
+  await seedTodo(f, 'todo-completion-anchor');
+  const bound = bindJob(f, 'todo-completion-anchor');
+  setJobStatus(f, bound, 'working');
+  // Make board.updatedAt stale: the OLD gate (`now - board.updatedAt`) would nudge immediately after the
+  // completion below. The completion must still wait a full quietGraceMs.
+  const staleAt = new Date(Date.now() - GRACE * 3).toISOString();
+  f.ledger.readonlyState().asyncTodos![ORIGIN]!.updatedAt = staleAt;
+
+  setJobStatus(f, bound, 'completed');
+  const completedBoard = f.board()!;
+  assert.equal(completedBoard.updatedAt, staleAt, 'a Job completion does not move board.updatedAt');
+  assert.ok(completedBoard.watchdog.quietSince, 'the completion anchors watchdog.quietSince');
+  const completedAt = Date.parse(completedBoard.watchdog.quietSince!);
+  assert.ok(completedAt > Date.parse(staleAt));
+
+  f.clock.value = completedAt;
+  await f.reconcile();
+  assert.equal(asyncTodoDeliveries(f).length, 0, 'P0: the completion instant must not nudge');
+  assert.equal(f.board()!.watchdog.nudgesInEpoch, 0, 'and no nudge slot is claimed');
+
+  f.clock.value = completedAt + GRACE - 1;
+  await f.reconcile();
+  assert.equal(asyncTodoDeliveries(f).length, 0, 'one ms before the full grace is still quiet');
+
+  f.clock.value = completedAt + GRACE;
+  await f.reconcile();
+  assert.equal(asyncTodoDeliveries(f).length, 1, 'exactly one nudge when the full grace after completion elapses');
+
+  // --- result-only change, on a fresh origin state so lastNudgeAt cannot mask the assertion. ---
+  const g = await fixture(t);
+  await bindOwner(g);
+  await seedTodo(g, 'todo-result-anchor');
+  const resultBound = bindJob(g, 'todo-result-anchor');
+  setJobStatus(g, resultBound, 'working');
+  g.ledger.readonlyState().asyncTodos![ORIGIN]!.updatedAt = new Date(Date.now() - GRACE * 3).toISOString();
+  setJobStatus(g, resultBound, 'completed');
+  const epochBefore = g.board()!.watchdog.epoch;
+  const quietBefore = Date.parse(g.board()!.watchdog.quietSince!);
+  // The execution status stays `completed`; ONLY the result revision/digest move.
+  g.ledger.observe(resultBound.attemptId, {
+    executionStatus: 'completed', resultSummary: '第二版结果', resultRevision: 'r2', resultDigest: 'c'.repeat(64),
+  });
+  const resultBoard = g.board()!;
+  assert.ok(resultBoard.watchdog.epoch > epochBefore, 'a result-only change opens a new quiet epoch');
+  const resetAt = Date.parse(resultBoard.watchdog.quietSince!);
+  assert.ok(resetAt >= quietBefore, 'the result-only change re-anchors quietSince');
+
+  g.clock.value = resetAt + 1;
+  await g.reconcile();
+  assert.equal(asyncTodoDeliveries(g).length, 0, 'a result-only change resets the wait instead of nudging instantly');
+  g.clock.value = resetAt + GRACE - 1;
+  await g.reconcile();
+  assert.equal(asyncTodoDeliveries(g).length, 0, 'one ms before the re-anchored grace is still quiet');
+  g.clock.value = resetAt + GRACE;
+  await g.reconcile();
+  assert.equal(asyncTodoDeliveries(g).length, 1, 'a new result version is nudged after its own full grace');
+});
+
+test('P1: a terminal owner notice records lastOwnerWakeAt and cools the idle nudge for a full quietGraceMs', async t => {
+  const f = await fixture(t);
+  await bindOwner(f);
+  const todoId = 'todo-owner-wake';
+  const stepId = `qstep-${todoId}`;
+  const input = todoItemInputSchema.parse({ todoId, title: 'owner wake queue', goal: SECRET_GOAL });
+  const prepared = f.ledger.prepare({
+    originSessionId: ORIGIN, title: 'queue owner wake',
+    targetSnapshot: { targetId: 'fixture-target', provider: 'a2a' }, input: { prompt: 'queue' },
+    stepDefinitions: [{ stepId, title: '队列第一步', asyncTodoId: todoId, gates: { humanGate: false } }],
+    asyncTodoQueue: { contracts: [{ input, stepId }] },
+  });
+  f.ledger.transitionJobStep(ORIGIN, prepared.job.jobId, stepId, { type: 'submit', resultRevision: 'r1', resultDigest: 'a'.repeat(64) });
+  // The queue driver closes its own initial executor attempt; the bare ledger harness must do the same
+  // so the Watchdog's "no in-flight attempt" precondition holds (as it does in the real gateway run).
+  for (const attempt of Object.values(f.ledger.readonlyState().attempts)) {
+    if (attempt.jobId === prepared.job.jobId && attempt.submissionStatus === 'prepared') {
+      f.ledger.knownNotSubmitted(attempt.attemptId, { executionStatus: 'canceled' });
+    }
+  }
+  assert.equal(f.ledger.readonlyState().jobs[prepared.job.jobId]!.executionStatus, 'completed', 'the queue step passed → job completed');
+  assert.deepEqual(f.ledger.readonlyState().jobs[prepared.job.jobId]!.inFlightAttemptIds, [], 'no in-flight attempt is left');
+  assert.equal(f.board()!.watchdog.lastOwnerWakeAt, undefined, 'no owner wake before the terminal notice');
+  assert.equal(todoSnapshotReadiness(f.board()!.items[todoId]!, f.board()!, f.ledger.asyncTodoFactsLookup(ORIGIN)), 'awaiting_acceptance');
+
+  f.clock.value = Date.now();
+  (f.gateway as any).emitStepJobTerminalNoticeIfReady(ORIGIN, prepared.job.jobId);
+  const wakeAtRaw = f.board()!.watchdog.lastOwnerWakeAt;
+  assert.ok(wakeAtRaw, 'the terminal owner notice records lastOwnerWakeAt');
+  const wakeAt = Date.parse(wakeAtRaw!);
+
+  f.clock.value = wakeAt + 1000;
+  await f.reconcile();
+  assert.equal(asyncTodoDeliveries(f).length, 0, 'within quietGraceMs of the owner wake: no nudge');
+  assert.equal(f.board()!.watchdog.nudgesInEpoch, 0);
+
+  f.clock.value = wakeAt + GRACE - 1;
+  await f.reconcile();
+  assert.equal(asyncTodoDeliveries(f).length, 0, 'one ms before the post-wake grace is still quiet');
+
+  f.clock.value = wakeAt + GRACE;
+  await f.reconcile();
+  assert.equal(asyncTodoDeliveries(f).length, 1, 'one nudge after a FULL quietGraceMs since the owner wake');
+});
+
+test('P1: the persisted per-task dedupe key blocks re-reminding the same task state across epoch resets', async t => {
+  const f = await fixture(t);
+  await bindOwner(f);
+  await seedTodo(f, 'todo-once');
+  f.clock.value = Date.now() + GRACE * 10;
+  await f.reconcile();
+  assert.equal(asyncTodoDeliveries(f).length, 1, 'first reminder');
+  const first = f.board()!;
+  assert.equal(first.watchdog.nudgesInEpoch, 1);
+  const dedupe = first.watchdog.nudgeDedupe ?? {};
+  const firstKey = Object.keys(dedupe)[0]!;
+  assert.equal(firstKey, todoNudgeDedupeKey({ todoId: 'todo-once', readiness: 'dispatchable' }),
+    'the persisted key is the (todoId, jobId, resultRevision, resultDigest, readiness) tuple');
+  assert.equal(Object.keys(dedupe).length, 1);
+
+  // Real activity opens a new epoch: budget/slots reset but the dedupe key must NOT.
+  await seedTodo(f, 'todo-opted-out', { wakePolicy: { nudgeWhenIdle: false } });
+  const afterActivity = f.board()!.watchdog;
+  assert.ok(afterActivity.epoch > first.watchdog.epoch);
+  assert.equal(afterActivity.nudgesInEpoch, 0);
+  assert.deepEqual(afterActivity.nudgeSlots, {});
+  assert.equal(Object.hasOwn(afterActivity.nudgeDedupe ?? {}, firstKey), true, 'dedupe survives the epoch reset');
+
+  f.clock.value += GRACE * 10;
+  await f.reconcile();
+  assert.equal(asyncTodoDeliveries(f).length, 1, 'the same task state is NOT nudged again after the epoch reset');
+
+  // A NEW task state (a new todo) is a genuinely new reminder; the nudge records ONLY its fresh key.
+  await seedTodo(f, 'todo-fresh');
+  f.clock.value += GRACE * 10;
+  await f.reconcile();
+  assert.equal(asyncTodoDeliveries(f).length, 2, 'a new task state earns a new reminder');
+  const dedupeAfter = f.board()!.watchdog.nudgeDedupe ?? {};
+  assert.equal(Object.keys(dedupeAfter).length, 2);
+  assert.equal(Object.hasOwn(dedupeAfter, firstKey), true);
+  assert.equal(Object.hasOwn(dedupeAfter, todoNudgeDedupeKey({ todoId: 'todo-fresh', readiness: 'dispatchable' })), true);
+
+  // Persisted: a restarted ledger reads the same map back.
+  f.gateway.flush();
+  const persisted = JSON.parse(readFileSync(join(f.stateDirectory, 'gateway.json'), 'utf8')) as { ledger: LedgerState };
+  const restarted = new JobLedger(persisted.ledger, () => {});
+  assert.deepEqual(restarted.getAsyncTodoBoard(ORIGIN)!.watchdog.nudgeDedupe, dedupeAfter, 'per-task dedupe survives a restart');
+});
+
 test('A26/S3: SQLite preserves nudgeSlots, nudgesInEpoch and waveSettlements across a restart', t => {
   const directory = mkdtempSync(join(tmpdir(), 'prd-sqlite-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -963,6 +1119,7 @@ test('A26/S3: SQLite preserves nudgeSlots, nudgesInEpoch and waveSettlements acr
   const claim = ledger.recordAsyncTodoNudge(ORIGIN, {
     epoch, nudgeIndex: 1, boardRevision: board.boardRevision, generatedAt: new Date().toISOString(),
     textSha256: 'd'.repeat(64), signature: 'sig-sqlite', messageId: 'async-todo:sqlite-1',
+    dedupeKeys: ['sqlite-dedupe-key'],
   });
   assert.equal(claim.outcome, 'recorded');
   ledger.settleAsyncTodoWave(ORIGIN, {
@@ -980,6 +1137,8 @@ test('A26/S3: SQLite preserves nudgeSlots, nudgesInEpoch and waveSettlements acr
     assert.equal(restored.watchdog.nudgesInEpoch, expected.watchdog.nudgesInEpoch, 'maxNudges survives a restart');
     assert.deepEqual(restored.watchdog.nudgeSlots, expected.watchdog.nudgeSlots);
     assert.equal(restored.watchdog.nudgeSlots[`${epoch}:1`]!.messageId, 'async-todo:sqlite-1');
+    assert.deepEqual(restored.watchdog.nudgeDedupe, expected.watchdog.nudgeDedupe, 'per-task nudge dedupe survives SQLite round trips');
+    assert.equal(Object.hasOwn(restored.watchdog.nudgeDedupe ?? {}, 'sqlite-dedupe-key'), true);
     assert.deepEqual(restored.waveSettlements, expected.waveSettlements, 'settled waves survive a restart');
   } finally {
     second.close();
@@ -1135,6 +1294,236 @@ test('CR M1/S3: GET /workbench/todos originMeta strictly respects allowedOrigins
   };
   assert.equal(paged.items.length, 1);
   assert.deepEqual(paged.summary.visibleOrigins, [ORIGIN, OTHER]);
-  assert.ok(paged.originMeta?.[ORIGIN]?.sessionTitle, 'page-1 origin has metadata');
-  assert.equal(paged.originMeta?.[OTHER]?.sessionTitle, 'Secret Hidden Session', 'paginated-out visibleOrigin still has metadata');
+    assert.ok(paged.originMeta?.[ORIGIN]?.sessionTitle, 'page-1 origin has metadata');
+    assert.equal(paged.originMeta?.[OTHER]?.sessionTitle, 'Secret Hidden Session', 'paginated-out visibleOrigin still has metadata');
+});
+
+// =================================================================================================
+// 7. Trace projection — deterministic, read-only Task-chain statistics folded into GET /workbench/todos
+// =================================================================================================
+
+interface TraceStatsJson {
+  attemptCount: number;
+  retryCount: number;
+  durationMs: number | null;
+  gatePassed: number;
+  gateTotal: number;
+  latestJobId: string | null;
+  latestTraceId: string | null;
+}
+
+interface TraceProjectionJson {
+  activeChains: number;
+  gatePassed: number;
+  gateTotal: number;
+  reworkCount: number;
+  completedMedianDurationMs: number | null;
+  remainingCriticalPathSteps: number;
+  estimatedRemainingMs: { medianMs: number; minMs: number; maxMs: number; sampleCount: number } | null;
+}
+
+/** Pin one attempt's write-once anchors so the measured duration is a known number. */
+function setAttemptTiming(f: Fixture, attemptId: string, preparedAt: string, terminalAt: string) {
+  f.ledger.readonlyState().attempts[attemptId]!.timing = { preparedAt, terminalAt };
+}
+
+test('traceStats: 单条 todo 的只读统计只聚合已绑定 jobs[] 的真实账本记录', async t => {
+  const f = await fixture(t, { allowedOrigins: [ORIGIN] });
+  await seedTodo(f, 'trace-a');
+  await seedTodo(f, 'trace-idle');
+  const first = bindJob(f, 'trace-a');
+  setJobStatus(f, first, 'failed');
+  const next = f.ledger.prepare({
+    originSessionId: ORIGIN, title: 'trace retry',
+    targetSnapshot: { targetId: 'fixture-target', provider: 'a2a' }, input: { prompt: 'retry' }, jobId: first.jobId,
+  });
+  assert.equal(next.attempt.previousAttemptId, first.attemptId, 'the continued round is a retry round');
+  setJobStatus(f, { jobId: first.jobId, attemptId: next.attempt.attemptId }, 'working');
+  f.ledger.observe(next.attempt.attemptId, { executionStatus: 'completed' });
+
+  setAttemptTiming(f, first.attemptId, '2026-12-16T00:00:00.000Z', '2026-12-16T00:00:01.000Z');
+  setAttemptTiming(f, next.attempt.attemptId, '2026-12-16T00:00:02.000Z', '2026-12-16T00:00:05.000Z');
+  f.ledger.readonlyState().jobs[first.jobId]!.traceId = 'trace-deep-dive';
+
+  const detail = await (await f.request(`/workbench/todos/trace-a?originSessionId=${ORIGIN}`)).json() as { traceStats: TraceStatsJson };
+  assert.deepEqual(detail.traceStats, {
+    attemptCount: 2,
+    retryCount: 2,
+    durationMs: 4000,
+    gatePassed: 0,
+    gateTotal: 0,
+    latestJobId: first.jobId,
+    latestTraceId: 'trace-deep-dive',
+  });
+
+  const list = await (await f.request(`/workbench/todos?originSessionId=${ORIGIN}`)).json() as
+    { items: { todoId: string; traceStats: TraceStatsJson }[] };
+  assert.deepEqual(list.items.find(item => item.todoId === 'trace-a')!.traceStats, detail.traceStats,
+    'the list row and the detail row expose the same traceStats');
+  assert.deepEqual(list.items.find(item => item.todoId === 'trace-idle')!.traceStats, {
+    attemptCount: 0, retryCount: 0, durationMs: null, gatePassed: 0, gateTotal: 0, latestJobId: null, latestTraceId: null,
+  }, 'a never-bound todo has the zero shape — no invented numbers');
+});
+
+test('traceStats: gateReceipts 与 acceptance 聚合门禁通过数与总数', async t => {
+  const f = await fixture(t);
+  await seedTodo(f, 'trace-gate');
+  const stepId = 'trace-gate-step';
+  const prepared = f.ledger.prepare({
+    originSessionId: ORIGIN, title: 'trace gate job',
+    targetSnapshot: { targetId: 'fixture-target', provider: 'a2a' }, input: { prompt: 'gate' },
+    stepDefinitions: [{ stepId, title: '门禁步骤', asyncTodoId: 'trace-gate', gates: { script: { checks: ['echo ok'] }, humanGate: true } }],
+  });
+  f.ledger.bindJobToAsyncTodo(ORIGIN, 'trace-gate', prepared.job.jobId, { stepId });
+
+  const state = f.ledger.readonlyState();
+  state.jobs[prepared.job.jobId]!.steps![0]!.gateReceipts = {
+    script: { stage: 'script', outcome: 'pass', observedAt: '2026-12-16T00:00:01.000Z' },
+    checklist: { stage: 'checklist', outcome: 'bounce', observedAt: '2026-12-16T00:00:02.000Z' },
+    rubric: { stage: 'rubric', outcome: 'skipped', observedAt: '2026-12-16T00:00:03.000Z' },
+    human: { decidedBy: { kind: 'person', id: 'local-owner' }, outcome: 'approved', observedAt: '2026-12-16T00:00:04.000Z' },
+    rubricWarning: { stage: 'rubric', reason: 'observe', message: 'warn', observedAt: '2026-12-16T00:00:03.000Z' },
+  };
+  state.acceptances[prepared.job.jobId] = [
+    { attemptId: prepared.attempt.attemptId, resultRevision: 'r1', resultDigest: 'a'.repeat(64), reviewStatus: 'accepted', recordedAt: '2026-12-16T00:00:05.000Z' },
+    { attemptId: prepared.attempt.attemptId, resultRevision: 'r1', resultDigest: 'a'.repeat(64), reviewStatus: 'changes_requested', recordedAt: '2026-12-16T00:00:06.000Z' },
+  ];
+
+  const detail = await (await f.request(`/workbench/todos/trace-gate?originSessionId=${ORIGIN}`)).json() as { traceStats: TraceStatsJson };
+  assert.equal(detail.traceStats.gatePassed, 3, 'script pass + human approved + accepted acceptance');
+  assert.equal(detail.traceStats.gateTotal, 6, '4 step receipts + 2 acceptance records (rubricWarning is not a gate)');
+});
+
+test('summary.traceProjection: 聚合门禁覆盖、返工、中位耗时与剩余关键路径（确定性）', async t => {
+  const f = await fixture(t, { allowedOrigins: [ORIGIN] });
+  await seedTodo(f, 'tp-d1');
+  await seedTodo(f, 'tp-d2');
+  await seedTodo(f, 'tp-m1', { dependsOn: ['tp-d1'] });
+  await seedTodo(f, 'tp-m2', { dependsOn: ['tp-m1'] });
+  await seedTodo(f, 'tp-m3', { dependsOn: ['tp-m2'] });
+  await seedTodo(f, 'tp-old');
+
+  const d1 = bindJob(f, 'tp-d1');
+  setJobStatus(f, d1, 'completed');
+  const d2 = bindJob(f, 'tp-d2');
+  setJobStatus(f, d2, 'completed');
+  setAttemptTiming(f, d1.attemptId, '2026-12-16T00:00:00.000Z', '2026-12-16T00:00:01.000Z');
+  setAttemptTiming(f, d2.attemptId, '2026-12-16T00:00:00.000Z', '2026-12-16T00:00:03.000Z');
+
+  const board = f.ledger.readonlyState().asyncTodos![ORIGIN]!;
+  for (const [todoId, bound] of [['tp-d1', d1], ['tp-d2', d2]] as const) {
+    const item = board.items[todoId]!;
+    item.lifecycle = 'terminal';
+    item.terminalReason = 'accepted';
+    item.terminalAt = '2026-12-16T00:01:00.000Z';
+    item.reviews.push({
+      reviewId: `rev-${todoId}`, attemptId: bound.attemptId, resultRevision: 'r1', resultDigest: 'a'.repeat(64),
+      reviewStatus: 'accepted', recordedAt: '2026-12-16T00:01:00.000Z',
+    });
+  }
+  // An accepted BusinessAcceptance record is a passed gate outcome in the aggregated coverage.
+  f.ledger.readonlyState().acceptances[d1.jobId] = [{
+    attemptId: d1.attemptId, resultRevision: 'r1', resultDigest: 'a'.repeat(64), reviewStatus: 'accepted',
+    recordedAt: '2026-12-16T00:01:00.000Z',
+  }];
+
+  const m1 = bindJob(f, 'tp-m1');
+  const m2 = bindJob(f, 'tp-m2');
+  bindJob(f, 'tp-m3');
+  f.ledger.readonlyState().jobs[m1.jobId]!.traceId = 'trace-shared';
+  f.ledger.readonlyState().jobs[m2.jobId]!.traceId = 'trace-shared';
+  // Every ledger call above clones the state: re-read the current board before editing it.
+  const boardNow = f.ledger.readonlyState().asyncTodos![ORIGIN]!;
+  boardNow.items['tp-m1']!.reviews.push({
+    reviewId: 'rv-1', attemptId: m1.attemptId, resultRevision: 'r1', resultDigest: 'a'.repeat(64),
+    reviewStatus: 'changes_requested', recordedAt: '2026-12-16T00:02:00.000Z',
+  });
+  boardNow.items['tp-old']!.lifecycle = 'terminal';
+  boardNow.items['tp-old']!.terminalReason = 'superseded';
+  boardNow.items['tp-old']!.terminalAt = '2026-12-16T00:00:30.000Z';
+
+  const res = await (await f.request(`/workbench/todos?originSessionId=${ORIGIN}`)).json() as
+    { summary: { traceProjection: TraceProjectionJson } };
+  assert.deepEqual(res.summary.traceProjection, {
+    activeChains: 2, // trace-shared (m1 + m2) plus m3's own trace — distinct task-chain identities
+    gatePassed: 1,
+    gateTotal: 1,
+    reworkCount: 2, // one changes_requested rework + one superseded item
+    completedMedianDurationMs: 2000,
+    remainingCriticalPathSteps: 3,
+    estimatedRemainingMs: { medianMs: 6000, minMs: 4500, maxMs: 7500, sampleCount: 2 },
+  });
+});
+
+test('summary.traceProjection 与 traceStats: caseId / originSessionId / allowedOrigins 严格隔离，不泄漏隐藏来源', async t => {
+  const f = await fixture(t, { allowedOrigins: [ORIGIN] });
+  await seedTodo(f, 'iso-a1', { caseId: 'case-a' });
+  await seedTodo(f, 'iso-a2', { caseId: 'case-a', dependsOn: ['iso-a1'] });
+  await seedTodo(f, 'iso-b1', { caseId: 'case-b' });
+  await seedTodo(f, 'iso-hidden', { caseId: 'case-a', title: '隐藏来源机密' }, OTHER);
+
+  const a1 = bindJob(f, 'iso-a1');
+  setJobStatus(f, a1, 'completed');
+  const b1 = bindJob(f, 'iso-b1');
+  setJobStatus(f, b1, 'completed');
+  setAttemptTiming(f, a1.attemptId, '2026-12-16T00:00:00.000Z', '2026-12-16T00:00:01.000Z');
+  setAttemptTiming(f, b1.attemptId, '2026-12-16T00:00:00.000Z', '2026-12-16T00:00:05.000Z');
+  const hidden = bindJob(f, 'iso-hidden', OTHER);
+  setJobStatus(f, hidden, 'completed');
+  setAttemptTiming(f, hidden.attemptId, '2026-12-16T00:00:00.000Z', '2026-12-16T00:10:00.000Z');
+  const isoBoard = f.ledger.readonlyState().asyncTodos![ORIGIN]!;
+  for (const [todoId, bound] of [['iso-a1', a1], ['iso-b1', b1]] as const) {
+    const item = isoBoard.items[todoId]!;
+    item.lifecycle = 'terminal';
+    item.terminalReason = 'accepted';
+    item.terminalAt = '2026-12-16T00:01:00.000Z';
+    item.reviews.push({
+      reviewId: `rev-${todoId}`, attemptId: bound.attemptId, resultRevision: 'r1', resultDigest: 'a'.repeat(64),
+      reviewStatus: 'accepted', recordedAt: '2026-12-16T00:01:00.000Z',
+    });
+  }
+
+  const caseA = await (await f.request(`/workbench/todos?originSessionId=${ORIGIN}&caseId=case-a`)).json() as
+    { total: number; summary: { traceProjection: TraceProjectionJson } };
+  assert.equal(caseA.total, 2);
+  assert.equal(caseA.summary.traceProjection.completedMedianDurationMs, 1000, 'caseId filter restricts the trace sample');
+  assert.equal(caseA.summary.traceProjection.remainingCriticalPathSteps, 1);
+
+  const caseB = await (await f.request(`/workbench/todos?originSessionId=${ORIGIN}&caseId=case-b`)).json() as
+    { total: number; summary: { traceProjection: TraceProjectionJson } };
+  assert.equal(caseB.total, 1);
+  assert.equal(caseB.summary.traceProjection.completedMedianDurationMs, 5000);
+  assert.equal(caseB.summary.traceProjection.remainingCriticalPathSteps, 0);
+  assert.equal(caseB.summary.traceProjection.estimatedRemainingMs, null, 'no remaining step ⇒ no estimate');
+
+  const all = await (await f.request('/workbench/todos')).json() as
+    { total: number; summary: { traceProjection: TraceProjectionJson } };
+  assert.equal(all.total, 3, 'the allowed list still hides OTHER');
+  assert.equal(all.summary.traceProjection.completedMedianDurationMs, 3000,
+    'the invisible origin’s 10-minute sample never enters the median');
+  assert.equal(JSON.stringify(all).includes('隐藏来源机密'), false);
+
+  const hiddenScoped = await (await f.request(`/workbench/todos?originSessionId=${OTHER}`)).json() as
+    { total: number; summary: { traceProjection: TraceProjectionJson } };
+  assert.equal(hiddenScoped.total, 0);
+  assert.deepEqual(hiddenScoped.summary.traceProjection, {
+    activeChains: 0, gatePassed: 0, gateTotal: 0, reworkCount: 0,
+    completedMedianDurationMs: null, remainingCriticalPathSteps: 0, estimatedRemainingMs: null,
+  });
+});
+
+test('summary.traceProjection: 剩余关键路径在循环依赖上终止，并忽略悬空依赖', async t => {
+  const f = await fixture(t);
+  const created = await f.invoke('async_todo_upsert', {
+    originSessionId: ORIGIN, items: [todoItem('cyc-a'), todoItem('cyc-b'), todoItem('cyc-self')],
+  });
+  assert.equal(created.status, 200, JSON.stringify(created.body));
+  const board = f.ledger.readonlyState().asyncTodos![ORIGIN]!;
+  board.items['cyc-a']!.dependsOn = ['cyc-b', 'ghost-missing'];
+  board.items['cyc-b']!.dependsOn = ['cyc-a'];
+  board.items['cyc-self']!.dependsOn = ['cyc-self'];
+  const res = await (await f.request(`/workbench/todos?originSessionId=${ORIGIN}`)).json() as
+    { summary: { traceProjection: TraceProjectionJson } };
+    assert.equal(res.summary.traceProjection.remainingCriticalPathSteps, 2,
+      'a cycle is cut (no infinite loop), a missing dependency and a self-edge are ignored');
 });

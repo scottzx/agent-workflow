@@ -152,6 +152,7 @@
 
 - `task(action="ack")` 的参数是 `{ action: "ack", noticeId, kind? }`：`noticeId` 必填；`kind` 只能是 `"remote"` 或 `"execution"`（省略时先按 `remote_agent_ack` 匹配，未命中再按 `execution_ack`）。`originSessionId` 由已鉴权会话自动注入，不接受调用方手传。
 - `task(action="query")` 传 `jobId` 查单条详情（支持 `includeAttempts`、`includePrompt`），省略 `jobId` 则分页列单（支持 `targetId`、`executionStatus`、`limit`、`offset`）。
+- 单条 `task(action="query")` 与网关对外 `/invoke` 的 `execution_get` 对**同一调用方、同一 job** 有 30 秒轮询节流：窗口内的重复查询直接短路，不触发远端刷新，仍返回当前账本状态（`jobId`、`executionStatus` 等原字段不变），并附加可选 `pollingReminder: { throttled: true, windowMs: 30000, retryAfterMs, message }`，友好提醒“A2A 任务可异步执行、不阻塞调用方；任务完成或需要你处理时系统会主动提醒，无需反复查询”。**新鲜度**：账本由后台 reconcile 按 `pollIntervalMs`（默认 3000ms）持续刷新；短路返回的是当前已保存的账本快照，不是 30 秒前的旧状态——窗口内只是省掉额外的按需远端刷新。首次查询和 30 秒窗口外的查询正常刷新；不同任务、不同调用方互不影响。分页列表的内部详情读、`task(action="review")` 的内部读和 `acp-service rsi` 的 `/invoke` 调用（CLI/outline 轮询）显式发送 `x-1agents-query-fresh: 1` 请求头绕过守卫，仍按需刷新。旧的 `remote_agent_get` 在同调用方、同任务下共享该窗口——仅当任务记录带 `ledgerJobId` 时与 `execution_get` 同键，否则按 `task:<taskId>` 独立计数。
 - 这些 schema 都是 **strict**：多传未定义键（包括 `originSessionId`）会直接报错，而不是被忽略。
 
 ### 教练审批边界

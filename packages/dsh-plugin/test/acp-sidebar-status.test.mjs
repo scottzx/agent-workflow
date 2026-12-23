@@ -972,12 +972,17 @@ test('ensureStyles refreshes a pre-existing <style> in place on HMR mount and di
   assert.doesNotMatch(oldStyle.textContent, /pre-upgrade/, 'stale pre-upgrade CSS is fully replaced');
 
   // `mountAcpSidebarStatus` registers its disposer via `ctx.effect(() => disposeSidebarStatus)` inside
-  // `ctx.inject(...)`; it is the last workspace-scoped effect, so we can drive it directly here.
-  const disposeSidebarStatus = workspaceCleanups[workspaceCleanups.length - 1];
-  assert.equal(typeof disposeSidebarStatus, 'function', 'sidebar status disposer was registered');
-
-  disposeSidebarStatus();
-  assert.equal(fakeDom.document.getElementById(STYLE_ID), null, 'style removed once the last mount is disposed');
+  // `ctx.inject(...)`. Other workspace features (e.g. the trajectory sidebar) may register their own
+  // effects in the same window, so locate the disposer that owns this style by identity: the sidebar
+  // status disposer is the one whose invocation removes the pre-existing <style> node.
+  const ownsStyle = dispose => {
+    if (typeof dispose !== 'function') return false;
+    try { dispose(); } catch { /* unrelated disposer teardown error */ }
+    return fakeDom.document.getElementById(STYLE_ID) === null;
+  };
+  const owner = workspaceCleanups.findIndex(ownsStyle);
+  assert.notEqual(owner, -1, 'sidebar status disposer was registered');
+  const disposeSidebarStatus = workspaceCleanups[owner];
   // Idempotent: a duplicate dispose() must be a safe no-op (no throw, no style resurrection).
   disposeSidebarStatus();
   assert.equal(fakeDom.document.getElementById(STYLE_ID), null, 'duplicate dispose stays a no-op');

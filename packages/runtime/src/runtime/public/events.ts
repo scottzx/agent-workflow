@@ -701,6 +701,13 @@ function normalizeBackgroundTasks(value: unknown): AcpRuntimeBackgroundTask[] | 
   return tasks.length > 0 ? tasks : undefined;
 }
 
+function availableCommandInputHint(input: unknown): string | undefined {
+  if (!isRecord(input)) {
+    return undefined;
+  }
+  return asTrimmedString(input.hint) || undefined;
+}
+
 function availableCommandsUpdateEvent(payload: Record<string, unknown>): AcpRuntimeEvent | null {
   const raw = Array.isArray(payload.availableCommands) ? payload.availableCommands : [];
   const availableCommands: AcpRuntimeAvailableCommand[] = [];
@@ -713,10 +720,12 @@ function availableCommandsUpdateEvent(payload: Record<string, unknown>): AcpRunt
       continue;
     }
     const description = asTrimmedString(entry.description);
+    const inputHint = availableCommandInputHint(entry.input);
     availableCommands.push({
       name,
       ...(description ? { description } : {}),
       hasInput: entry.input != null,
+      ...(inputHint ? { inputHint } : {}),
     });
   }
   const text =

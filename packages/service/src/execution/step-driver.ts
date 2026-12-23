@@ -294,7 +294,10 @@ export function buildStepDispatchPrompt(input: StepDispatchPromptInput): string 
     '',
     '【交卷方式】',
     (input.step.submitMode ?? 'turn_end') === 'ticket_submit'
-      ? 'ticket_submit：先 ticket_show，逐项 ticket_self_check，处理意见后 ticket_submit。'
+      ? 'ticket_submit：先 ticket_show 看清待处理自检与 open/reopened 意见；必填自检逐项 ticket_self_check（pass/na + 依据）；'
+        + '对意见用 ticket_mark（done/disputed + 说明）清理 pendingItems / unsettledMust；全部完成后 ticket_submit。'
+        + '可选：clientRequestId（幂等键，绑定当前 ticket.round）、guidanceMessageId（用户指导弱关联，不做强校验）、forceResubmit（同 digest 仍新建 revision）；'
+        + 'questions 等自由陈述仅在 RPC 层可选携带，不校验 id 集合。'
       : 'turn_end：完成本步后结束本轮，由网关启动门禁。',
     '',
     '【可用的前序冻结产物】',

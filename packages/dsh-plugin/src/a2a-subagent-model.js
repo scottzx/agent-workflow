@@ -6,6 +6,26 @@ const WAITING_STATUSES = new Set(['submitted', 'not_started']);
 const PENDING_STATUSES = new Set(['awaiting_human', 'changes_requested']);
 const FAILED_STATUSES = new Set(['failed', 'rejected', 'tool_blocked', 'unwatched', 'unknown', 'auth_required', 'input_required']);
 
+/** Continuation round number for a task row, or 0 when only the initial round exists. */
+export function attemptRoundOf(task) {
+  const count = Number(task?.attemptCount);
+  if (!Number.isFinite(count)) return 0;
+  const round = Math.floor(count);
+  return round > 1 ? round : 0;
+}
+
+/**
+ * Timestamp anchor for an active task row. A `continue` round restarts the timer at that attempt's
+ * own start; every other attempt keeps the historical createdAt → updatedAt fallback.
+ */
+export function activeTaskTimeAnchor(task) {
+  if (task?.currentAttemptOperation === 'continue'
+    && typeof task.currentAttemptStartedAt === 'string' && task.currentAttemptStartedAt) {
+    return task.currentAttemptStartedAt;
+  }
+  return task?.createdAt ?? task?.updatedAt;
+}
+
 /** Classify a workbench task summary into a compact visual status bucket. */
 export function classifyTaskStatus(task) {
   if (!task || typeof task !== 'object') return 'idle';
@@ -37,6 +57,12 @@ export function mapTaskToPanelStatus(task) {
     return 'running';
   }
   if (WAITING_STATUSES.has(task.displayStatus) || WAITING_STATUSES.has(task.executionStatus)) {
+    // A continued round is already dispatched work from the caller's perspective: both `not_started`
+    // (prepared before host admission) and `submitted` keep the original row spinning like running,
+    // instead of looking queued behind some future trigger. Non-continue waiting tasks keep `waiting`.
+    if (task.currentAttemptOperation === 'continue'
+      && (task.executionStatus === 'not_started' || task.executionStatus === 'submitted'
+        || task.displayStatus === 'not_started' || task.displayStatus === 'submitted')) return 'running';
     return 'waiting';
   }
   if (task.displayStatus === 'completed' || task.executionStatus === 'completed') {

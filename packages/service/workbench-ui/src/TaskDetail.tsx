@@ -129,11 +129,17 @@ export function AcpTaskDetailPanel({
     requestedReviewId,
     full,
     onChanged,
+    onBack,
+    backLabel,
+    hideTableToggle = false,
 }: {
     jobId: string;
     requestedReviewId?: string;
     full: boolean;
     onChanged: () => void;
+    onBack?: () => void;
+    backLabel?: string;
+    hideTableToggle?: boolean;
 }) {
     const [detail, setDetail] = useState<AcpTaskDetail | null>(null);
     const [error, setError] = useState('');
@@ -371,8 +377,8 @@ export function AcpTaskDetailPanel({
     return (
         <aside class="acp-detail" aria-label={text('任务详情', 'Task details')}>
             <div class="acp-backbar">
-                <button type="button" class="acp-button" onClick={() => navigateAcpTask({ full: false })}>
-                    {text('← 返回列表', '← Back to list')}
+                <button type="button" class="acp-button" onClick={() => (onBack ? onBack() : navigateAcpTask({ full: false }))}>
+                    {backLabel || text('← 返回列表', '← Back to list')}
                 </button>
             </div>
             <header class="acp-detail-header">
@@ -405,14 +411,16 @@ export function AcpTaskDetailPanel({
                         <button type="button" class="acp-button" onClick={copyLink}>
                             {text('复制链接', 'Copy link')}
                         </button>
-                        <button
-                            type="button"
-                            class="acp-button"
-                            onClick={() => navigateAcpTask({ jobId, reviewId: requestedReviewId, full: !full })}
-                        >
-                            {full ? text('返回表格', 'Back to table') : text('展开整页', 'Full page')}
-                        </button>
-                        <button type="button" class="acp-button" onClick={() => navigateAcpTask({ full: false })}>
+                        {!hideTableToggle && (
+                            <button
+                                type="button"
+                                class="acp-button"
+                                onClick={() => navigateAcpTask({ jobId, reviewId: requestedReviewId, full: !full })}
+                            >
+                                {full ? text('返回表格', 'Back to table') : text('展开整页', 'Full page')}
+                            </button>
+                        )}
+                        <button type="button" class="acp-button" onClick={() => (onBack ? onBack() : navigateAcpTask({ full: false }))}>
                             {text('关闭', 'Close')}
                         </button>
                     </div>

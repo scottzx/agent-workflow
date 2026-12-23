@@ -39,3 +39,10 @@ packages/*/.tmp/
 
 # Cross-process write lock for docs/solutions/backlog.jsonl; a stale one is never a source file.
 docs/solutions/.backlog.jsonl.lock
+
+# Auto-generated skill lock file at the repository root; a machine cache, never a source file.
+/skills-lock.json
+
+# Session-scoped role projections and secret-named runtime dirs; declarative roles stay tracked.
+.1agents/roles/session-*/
+.1agents/roles/{{SECRET_*/

@@ -9,7 +9,7 @@ import type { ContentBlock, MessageId, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent, SessionId, TurnEndReason } from '@deepseek-ai/dsh-session';
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller';
 import type {} from '@deepseek-ai/dsh-api-settings-controller';
-import { A2ADispatchRejectedError, A2APreflightError, bindA2AExecution, clearHostUsage, recordHostUsage, runA2APreflight, unbindA2AExecution, type A2ABackend, type A2AExecutionRef, type A2AHostUsage, type A2APreflightInput, type A2APreflightReport, type A2APrepareInput, type A2ARunResult, type A2ATarget } from '@1agents/acp-service/a2a';
+import { A2ADispatchRejectedError, A2APreflightError, bindA2AExecution, clearHostUsage, recordHostUsage, runA2APreflight, unbindA2AExecution, type A2AAcpOptions, type A2ABackend, type A2AExecutionRef, type A2AHostUsage, type A2AOptionCatalog, type A2APreflightInput, type A2APreflightReport, type A2APrepareInput, type A2ARunResult, type A2ATarget } from '@1agents/acp-service/a2a';
 import { revokeDreamMateJobToken } from './mcp-registry.js';
 import { toSafeError } from '@1agents/acp-service/runtime';
 import { nativeTurnSafeError } from './native-failure.js';
@@ -22,6 +22,8 @@ export interface SessionControl {
   release(sessionId: string): Promise<{ processReleased: true | 'pending'; acp?: boolean }>;
   delete?(sessionId: string): Promise<{ processReleased: true | 'pending'; acp?: boolean }>;
   status(sessionId: string): Promise<{ attached: boolean; activeTurn: boolean; lastUsedAt?: string }>;
+  probeOptions?(input: { agentPreset: string; cwd: string; signal?: AbortSignal }): Promise<A2AOptionCatalog>;
+  setTaskOptions?(sessionId: string, options: A2AAcpOptions | undefined): void;
 }
 
 function sessionError(code: 'SESSION_NOT_FOUND' | 'SESSION_DELETED' | 'SESSION_CONFLICT' | 'MODEL_UNAVAILABLE' | 'MODEL_SELECTION_UNSUPPORTED' | 'UNKNOWN_MODEL_OR_GROUP' | 'SANDBOX_UNAVAILABLE' | 'PATH_FENCE_UNAVAILABLE', message: string): Error {
@@ -136,6 +138,40 @@ export function projectModelCatalog(catalog: unknown): { default: ModelRoute; gr
       return [{ id: row.id, name: typeof row.name === 'string' && row.name ? row.name : row.id }];
     }),
   };
+}
+
+const MODEL_ALIAS_CANONICAL: Readonly<Record<string, string>> = {
+  gemini: 'gemini-helium',
+  helium: 'gemini-helium',
+};
+
+/**
+ * Resolve a requested model identifier against a provider's catalog models.
+ * Exact id always wins; known short aliases (e.g. `gemini` / `helium` -> `gemini-helium`) and
+ * unambiguous case-insensitive id / display-name matches fall back cleanly without bypassing catalog validation.
+ */
+export function resolveCatalogModelMatch(
+  models: readonly { id: string; name?: string }[],
+  requestedModel: string,
+): { id: string; name?: string } | undefined {
+  const trimmed = requestedModel.trim();
+  if (!trimmed) return undefined;
+  const exact = models.find(model => model.id === trimmed);
+  if (exact) return exact;
+  const lower = trimmed.toLowerCase();
+  const aliasTarget = MODEL_ALIAS_CANONICAL[lower];
+  if (aliasTarget) {
+    const aliasMatch = models.find(model =>
+      model.id.toLowerCase() === aliasTarget
+      || model.id.toLowerCase() === `group/${aliasTarget}`);
+    if (aliasMatch) return aliasMatch;
+  }
+  const byFoldedId = models.filter(model =>
+    model.id.toLowerCase() === lower || model.id.toLowerCase() === `group/${lower}`);
+  if (byFoldedId.length === 1) return byFoldedId[0];
+  const byName = models.filter(model => typeof model.name === 'string' && model.name.trim().toLowerCase() === lower);
+  if (byName.length === 1) return byName[0];
+  return undefined;
 }
 
 function unknownRoute(provider: string, model: string, candidates: readonly string[]): Error {
@@ -759,15 +795,28 @@ export class DshA2ABackend implements A2ABackend {
       signal?.throwIfAborted();
       await this.applyPathFence(input, agent, cwd, preflight);
       signal?.throwIfAborted();
-      const allowUnresolved = input.provider === undefined ? false : await this.requireModel(input, agentPreset, signal);
-      const selected = await this.selectModel(input, input.sessionId as SessionId, signal, allowUnresolved);
+      if (input.awaitOptions) {
+        const optionCatalog = await this.probeOptionCatalog(agentPreset, cwd, signal);
+        return { sessionId: input.sessionId, cwd, ...(agentPreset === undefined ? {} : { agentPreset }), preflight, optionCatalog };
+      }
+      if (agentPreset?.startsWith('oneagents-acp-') && input.acpOptions !== undefined) {
+        this.sessions?.setTaskOptions?.(input.sessionId, input.acpOptions);
+        return { sessionId: input.sessionId, cwd, agentPreset, preflight, acpOptions: input.acpOptions };
+      }
+      const modelCheck = input.provider === undefined ? undefined : await this.requireModel(input, agentPreset, signal);
+      const selected = await this.selectModel(
+        modelCheck ? { ...input, model: modelCheck.resolvedModel } : input,
+        input.sessionId as SessionId,
+        signal,
+        modelCheck?.allowUnresolved ?? false,
+      );
       return { sessionId: input.sessionId, cwd, ...(agentPreset === undefined ? {} : { agentPreset }), preflight, ...selected };
     }
     // A required fence must be provably mountable before any session is created,
     // so a missing service never leaves a half-initialised orphan Session behind.
     this.assertPathFenceMountedForCreate();
     // Reject an unknown model before a blank session is created for it.
-    const allowUnresolved = input.provider === undefined ? false : await this.requireModel(input, agentPreset, signal);
+    const modelCheck = input.awaitOptions || input.provider === undefined ? undefined : await this.requireModel(input, agentPreset, signal);
     const created = await this.ctx.sessionController.create({
       cwd,
       ...(agentPreset === undefined ? {} : { agentPreset }),
@@ -781,13 +830,55 @@ export class DshA2ABackend implements A2ABackend {
     signal?.throwIfAborted();
     await this.applyPathFence(input, agent, cwd, preflight);
     signal?.throwIfAborted();
-    const selected = await this.selectModel(input, created.sessionId, signal, allowUnresolved);
+    if (input.awaitOptions) {
+      const optionCatalog = await this.probeOptionCatalog(created.agentPreset ?? agentPreset, cwd, signal);
+      return {
+        sessionId: created.sessionId,
+        cwd: agent.session.header.cwd ?? cwd,
+        ...(created.agentPreset === undefined ? {} : { agentPreset: created.agentPreset }),
+        preflight,
+        optionCatalog,
+      };
+    }
+    if ((created.agentPreset ?? agentPreset)?.startsWith('oneagents-acp-') && input.acpOptions !== undefined) {
+      this.sessions?.setTaskOptions?.(created.sessionId, input.acpOptions);
+      return {
+        sessionId: created.sessionId,
+        cwd: agent.session.header.cwd ?? cwd,
+        ...(created.agentPreset === undefined ? {} : { agentPreset: created.agentPreset }),
+        preflight,
+        acpOptions: input.acpOptions,
+      };
+    }
+    const selected = await this.selectModel(
+      modelCheck ? { ...input, model: modelCheck.resolvedModel } : input,
+      created.sessionId,
+      signal,
+      modelCheck?.allowUnresolved ?? false,
+    );
     return {
       sessionId: created.sessionId,
       cwd: agent.session.header.cwd ?? cwd,
       ...(created.agentPreset === undefined ? {} : { agentPreset: created.agentPreset }),
       preflight,
       ...selected,
+    };
+  }
+
+  /** Probe the live option catalog (standard model catalog or ACP configOptions) without starting a prompt or minting a DreamMate token. */
+  private async probeOptionCatalog(agentPreset: string | undefined, cwd: string, signal?: AbortSignal): Promise<A2AOptionCatalog> {
+    if (agentPreset?.startsWith('oneagents-acp-')) {
+      if (!this.sessions?.probeOptions) {
+        throw Object.assign(new Error(`Host cannot probe ACP options for "${agentPreset}"`), { code: 'OPTION_UNAVAILABLE' });
+      }
+      return this.sessions.probeOptions({ agentPreset, cwd, signal });
+    }
+    const catalog = await this.modelCatalog();
+    return {
+      kind: 'standard',
+      preset: agentPreset ?? 'standard',
+      default: catalog.default,
+      groups: catalog.groups,
     };
   }
 
@@ -1141,7 +1232,7 @@ export class DshA2ABackend implements A2ABackend {
    * which is how a new session keeps magpie/group/daily-choice when the caller omits both fields.
    * @returns Whether exact resolveCallConfig may fail without rejecting the route.
    */
-  private async requireModel(input: A2APrepareInput, agentPreset: string | undefined, signal?: AbortSignal): Promise<boolean> {
+  private async requireModel(input: A2APrepareInput, agentPreset: string | undefined, signal?: AbortSignal): Promise<{ allowUnresolved: boolean; resolvedModel: string }> {
     if (agentPreset?.startsWith('oneagents-acp-')) throw sessionError('MODEL_SELECTION_UNSUPPORTED', 'provider and model apply only to standard presets');
     const requested: ModelRoute = { provider: input.provider!, model: input.model! };
     let catalog: unknown;
@@ -1149,23 +1240,26 @@ export class DshA2ABackend implements A2ABackend {
     catch { catalog = undefined; }
     signal?.throwIfAborted();
     const groups = modelGroups(catalog);
-    const match = groups.find(group => group.id === requested.provider)?.models.find(model => model.id === requested.model);
+    const providerGroup = groups.find(group => group.id === requested.provider);
+    const match = providerGroup ? resolveCatalogModelMatch(providerGroup.models, requested.model) : undefined;
     const fallback = hostDefault(this.ctx, catalog);
     if (!match && !sameRoute(fallback, requested)) {
       throw unknownRoute(requested.provider, requested.model, groups.flatMap(group => group.models.map(model => `${group.id}/${model.id}`)));
     }
+    const resolvedModel = match ? match.id : requested.model;
     const namedGroup = typeof match?.name === 'string' && /routing group/i.test(match.name);
     // A concrete catalog model that declares efforts must accept the caller's effort. A routing group or a
     // model without declared efforts must never block a request just because it names one.
     if (input.reasoning !== undefined && match && !namedGroup) {
-      const efforts = modelEfforts(catalog, requested.provider, requested.model);
+      const efforts = modelEfforts(catalog, requested.provider, resolvedModel);
       if (efforts && !efforts.includes(input.reasoning)) {
-        throw sessionError('MODEL_UNAVAILABLE', `Unknown reasoning effort "${input.reasoning}" for ${requested.provider}/${requested.model}. Available: ${efforts.join(', ')}`);
+        throw sessionError('MODEL_UNAVAILABLE', `Unknown reasoning effort "${input.reasoning}" for ${requested.provider}/${resolvedModel}. Available: ${efforts.join(', ')}`);
       }
     }
     // Slash ids are opaque routes. Exact adapter lookup treats some of them as missing models
     // even though the session default runs them unchanged.
-    return namedGroup || requested.model.startsWith('group/') || requested.model.includes('/') || (!match && sameRoute(fallback, requested));
+    const allowUnresolved = namedGroup || resolvedModel.startsWith('group/') || resolvedModel.includes('/') || (!match && sameRoute(fallback, requested));
+    return { allowUnresolved, resolvedModel };
   }
 
   /** Install the requested model before the first prompt and return what DSH resolved. Omitted fields leave the session unchanged. */

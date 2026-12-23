@@ -353,6 +353,8 @@ export interface AcpProcessQuestion {
     header?: string;
     options?: { label: string; description?: string }[];
     multiSelect?: boolean;
+    /** The option that asks for free text ("其他/请说明"); inferred by the gateway when absent. */
+    otherOptionLabel?: string;
 }
 export interface AcpProcessRequest {
     requestId: string;
@@ -363,11 +365,16 @@ export interface AcpProcessRequest {
     planContent?: string;
     toolTitle?: string;
     toolDetail?: string;
+    toolKind?: 'read' | 'write' | 'shell' | 'network' | 'unknown';
+    argv?: string[];
+    paths?: string[];
+    risk?: 'low' | 'medium' | 'high';
     status: 'pending' | 'answered' | 'cancelled' | 'expired';
     deadlineAt: string;
     canAnswer?: boolean;
-    answer?: { clientRequestId: string; outcome: string; answers?: Record<string, string | string[]>; note?: string; stopTask?: true;
-        decidedBy?: { kind: 'person' | 'coach'; agent?: string; sessionId?: string } };
+    answer?: { clientRequestId: string; outcome: string; answers?: Record<string, string | string[]>;
+        answerDetails?: Record<string, { value: string | string[]; otherText?: string }>; note?: string; stopTask?: true;
+        decidedBy?: { kind: 'person' | 'coach' | 'policy' | 'system'; agent?: string; sessionId?: string } };
 }
 export interface AcpAgentOption {
     id: string;
@@ -423,6 +430,7 @@ export interface AcpProcessAnswerInput {
     clientRequestId: string;
     outcome: 'accepted' | 'cancelled' | 'approved' | 'rejected' | 'abandoned';
     answers?: Record<string, string | string[]>;
+    answerDetails?: Record<string, { value: string | string[]; otherText?: string }>;
     note?: string;
     stopTask?: true;
     /** Fail-closed guard: the attempt the card belongs to, so an old-round tap is refused. */
@@ -1450,6 +1458,46 @@ export interface AcpTodoWatchdogSummary {
     lastNudgeAt?: string;
 }
 
+/** Deterministic, read-only trace statistics for ONE Todo (GET /workbench/todos → items[].traceStats). */
+export interface AcpTodoTraceStats {
+    /** Total execution rounds recorded for every bound Job of this Todo. */
+    attemptCount: number;
+    /** Rounds that failed / were canceled or rejected, plus continued rounds. */
+    retryCount: number;
+    /** Cumulative measured duration (ms) of the bound Jobs; null when none was measured. */
+    durationMs: number | null;
+    /** Gate receipts whose outcome is a pass. */
+    gatePassed: number;
+    /** Every gate receipt recorded on the bound Jobs' steps. */
+    gateTotal: number;
+    /** The most recently bound Job of this Todo; null when never bound. */
+    latestJobId: string | null;
+    /** That Job's trace identity (`traceId ?? jobId`); null when there is no readable bound Job. */
+    latestTraceId: string | null;
+}
+
+/** A deterministic remaining-time band derived only from measured completed-Todo durations. */
+export interface AcpTodoTraceEstimate {
+    medianMs: number;
+    minMs: number;
+    maxMs: number;
+    sampleCount: number;
+}
+
+/** The scoped, read-only trace projection of the Todo summary (GET /workbench/todos → summary.traceProjection). */
+export interface AcpTodoTraceProjection {
+    /** Distinct active (non-terminal) bound task chains inside the visible scope. */
+    activeChains: number;
+    gatePassed: number;
+    gateTotal: number;
+    /** Rework / retry / cancel rounds plus superseded items. */
+    reworkCount: number;
+    completedMedianDurationMs: number | null;
+    remainingCriticalPathSteps: number;
+    /** Deterministic estimate; null when no usable completed-duration sample exists. */
+    estimatedRemainingMs: AcpTodoTraceEstimate | null;
+}
+
 export interface AcpTodoSummary {
     total: number;
     effectiveTotal: number;
@@ -1462,6 +1510,8 @@ export interface AcpTodoSummary {
     milestones: AcpTodoMilestone[];
     watchdog: AcpTodoWatchdogSummary;
     visibleOrigins: string[];
+    /** Read-only trace projection; optional so a summary from an older gateway still renders. */
+    traceProjection?: AcpTodoTraceProjection;
 }
 
 export interface AcpTodoRow {
@@ -1488,6 +1538,8 @@ export interface AcpTodoRow {
     wake: { scope: string; notifyOnTerminal: boolean; nudgeWhenIdle: boolean };
     latestReviewStatus?: string;
     jobs: AcpTodoJob[];
+    /** Read-only trace statistics of this Todo; optional so an older gateway response still renders. */
+    traceStats?: AcpTodoTraceStats;
 }
 
 export interface AcpOriginMeta {

@@ -9,6 +9,7 @@
 import { createElement as h, useEffect, useRef, useState } from 'react';
 import { createA2ASidebarVisibility } from './a2a-sidebar-visibility.js';
 import { mountA2ASubagentHeader, openSessionSafe } from './a2a-subagent-ui.js';
+import { mountA2ATrajectorySidebar } from './a2a-trajectory-sidebar.js';
 
 export const WORKBENCH_PANEL = 'oneagents-a2a-workbench';
 
@@ -81,9 +82,31 @@ export function registerWorkbenchPanel(ctx, options = {}) {
   ctx.effect(() => ctx.locale.register('oneagentsA2A', dictionaries));
   const t = ctx.locale.bind('oneagentsA2A');
 
+  let activeFrameWindow = null;
+  let pendingWorkbenchHash = '';
+
+  const readService = name => {
+    if (typeof ctx.get === 'function') {
+      try { return ctx.get(name); } catch { /* ignore strict proxy */ }
+    }
+    try { return ctx[name]; } catch { return undefined; }
+  };
+
+  const openWorkbenchHash = hash => {
+    const safeHash = typeof hash === 'string' && hash.startsWith('#acp/') ? hash : '#acp/telemetry';
+    pendingWorkbenchHash = safeHash;
+    const layout = readService('layout');
+    try { layout?.selectPanel?.(WORKBENCH_PANEL); } catch { /* ignore */ }
+    if (activeFrameWindow && typeof activeFrameWindow.postMessage === 'function') {
+      try { activeFrameWindow.postMessage({ type: '1agents:navigate-hash', hash: safeHash }, location.origin); }
+      catch { /* frame not ready; onLoad will deliver */ }
+    }
+  };
+
   function WorkbenchPanel() {
     const frame = useRef(null);
     useEffect(() => {
+      activeFrameWindow = frame.current?.contentWindow ?? null;
       const onMessage = event => {
         if (event.origin !== location.origin || event.source !== frame.current?.contentWindow) return;
         const { type, sessionId } = event.data ?? {};
@@ -92,10 +115,22 @@ export function registerWorkbenchPanel(ctx, options = {}) {
         }
       };
       window.addEventListener('message', onMessage);
-      return () => window.removeEventListener('message', onMessage);
+      return () => {
+        if (activeFrameWindow === frame.current?.contentWindow) activeFrameWindow = null;
+        window.removeEventListener('message', onMessage);
+      };
     }, []);
     return h('iframe', {
-      ref: frame, src: '/workbench/ui/', title: t('workbench'),
+      ref: frame,
+      src: pendingWorkbenchHash ? `/workbench/ui/${pendingWorkbenchHash}` : '/workbench/ui/',
+      title: t('workbench'),
+      onLoad: () => {
+        activeFrameWindow = frame.current?.contentWindow ?? null;
+        if (pendingWorkbenchHash && activeFrameWindow && typeof activeFrameWindow.postMessage === 'function') {
+          try { activeFrameWindow.postMessage({ type: '1agents:navigate-hash', hash: pendingWorkbenchHash }, location.origin); }
+          catch { /* ignore */ }
+        }
+      },
       style: { display: 'block', width: '100%', height: '100%', border: 0 },
     });
   }
@@ -111,8 +146,90 @@ export function registerWorkbenchPanel(ctx, options = {}) {
   let pollController;
   let listening = false;
   let disposers = [];
+  /** The gateway's read-only event stream, while the panel is mounted. */
+  let eventSource;
+  /** The session the stream is currently scoped to. */
+  let eventOrigin = '';
+  /** Unsubscribe from the host's active-session changes. */
+  let activeSessionUnsub;
   const ownedVisibility = !options.visibility;
   const visibility = options.visibility ?? createA2ASidebarVisibility(ctx);
+
+  /** The session this DSH window is showing; the stream and the task list are scoped to it. */
+  const resolveCurrentSessionId = () => {
+    try {
+      const active = ctx?.sessions?.active?.getSnapshot?.() ?? ctx?.conversation?.activeSessionId;
+      if (typeof active === 'string' && active.trim()) return active.trim();
+      if (active && typeof active.id === 'string' && active.id.trim()) return active.id.trim();
+    } catch { /* the host does not expose an active session */ }
+    return '';
+  };
+
+  /** Parse one SSE frame payload; a malformed frame is ignored, never thrown at the panel. */
+  const parseEventData = event => {
+    try { return JSON.parse(String(event?.data ?? '{}')); } catch { return null; }
+  };
+
+  /**
+   * Subscribe to the gateway's read-only event stream.
+   *
+   * The panel used to learn about a new A2A task only from its NEXT poll, so a task that started
+   * right after a poll waited for the whole interval — minutes, once the read itself was slow.
+   * The stream turns every task update into an immediate read, and the browser replays its
+   * position with `Last-Event-ID` when it reconnects.
+   */
+  const startEventStream = () => {
+    if (disposed) return;
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    if (typeof EventSource === 'undefined') return;
+    stopEventStream();
+    const origin = resolveCurrentSessionId();
+    eventOrigin = origin;
+    const url = `/workbench/ui/api/events${origin ? `?originSessionId=${encodeURIComponent(origin)}` : ''}`;
+    let source;
+    try { source = new EventSource(url); } catch { return; }
+    eventSource = source;
+    const onTaskUpdated = () => { void visibility.refresh(); };
+    const onSnapshot = event => {
+      const data = parseEventData(event);
+      if (Array.isArray(data?.tasks) && typeof visibility.applyTasks === 'function') visibility.applyTasks(data.tasks);
+    };
+    const onResync = () => { void visibility.refresh(); };
+    source.addEventListener('task_updated', onTaskUpdated);
+    source.addEventListener('snapshot', onSnapshot);
+    source.addEventListener('resync_required', onResync);
+    // The browser reconnects on its own and resumes at `Last-Event-ID`; nothing to do here.
+    source.onerror = () => {};
+  };
+
+  const stopEventStream = () => {
+    if (!eventSource) return;
+    try { eventSource.close(); } catch { /* already closed */ }
+    eventSource = undefined;
+    eventOrigin = '';
+  };
+
+  /**
+   * Follow the host's active session.
+   *
+   * The stream is scoped to the session the window is showing, so switching sessions must rebuild
+   * it: otherwise the new session's `task_updated` frames never arrive and the panel waits for
+   * the next poll. A host that does not expose an active-session stream keeps the mount-time scope.
+   */
+  const watchActiveSession = () => {
+    if (activeSessionUnsub) return;
+    const active = ctx?.sessions?.active;
+    if (!active || typeof active.subscribe !== 'function') return;
+    try {
+      activeSessionUnsub = active.subscribe(() => {
+        if (disposed) return;
+        const origin = resolveCurrentSessionId();
+        if (origin === eventOrigin) return;
+        startEventStream();
+        void visibility.refresh();
+      });
+    } catch { activeSessionUnsub = undefined; }
+  };
 
   const onApprovalsMessage = event => {
     if (event.origin !== location.origin) return;
@@ -206,6 +323,11 @@ export function registerWorkbenchPanel(ctx, options = {}) {
   const unmount = () => {
     approvalsUnsupported = false;
     stopApprovals();
+    stopEventStream();
+    if (activeSessionUnsub) {
+      try { activeSessionUnsub(); } catch { /* already detached */ }
+      activeSessionUnsub = undefined;
+    }
     for (const dispose of disposers.splice(0).reverse()) dispose?.();
   };
 
@@ -221,7 +343,10 @@ export function registerWorkbenchPanel(ctx, options = {}) {
       WorkbenchIcon,
     ));
     const disposeSubagentHeader = mountA2ASubagentHeader(ctx, visibility, { workbenchPanelId: WORKBENCH_PANEL });
-    disposers = [() => visibility.stop(), disposeMain, disposeSidebar, disposeSubagentHeader];
+    const disposeTrajectorySidebar = mountA2ATrajectorySidebar(ctx, visibility, { workbenchPanelId: WORKBENCH_PANEL, openWorkbenchHash });
+    disposers = [() => visibility.stop(), disposeMain, disposeSidebar, disposeSubagentHeader, disposeTrajectorySidebar];
+    startEventStream();
+    watchActiveSession();
   };
 
   const clearRetry = () => {

@@ -80,7 +80,7 @@ function openEvents(base: string, query = '', headers: Record<string, string> = 
 
 interface Fixture {
   base: string; gateway: any;
-  seed: (originSessionId: string, options?: { parentJobId?: string; executionStatus?: 'working' | 'completed' }) => { jobId: string; attemptId: string };
+  seed: (originSessionId: string, options?: { parentJobId?: string; executionStatus?: 'working' | 'completed'; sessionId?: string }) => { jobId: string; attemptId: string };
   request: (path: string, init?: RequestInit) => Promise<Response>;
   close: () => Promise<void>;
 }
@@ -111,7 +111,7 @@ async function fixture(t: TestContext, options: { bufferSize?: number; maxStream
       ...(seedOptions.parentJobId ? { parentJobRef: { sourceId: gateway.ledger.sourceId, jobId: seedOptions.parentJobId },
         parentAttemptId: gateway.ledger.getJobSummary(seedOptions.parentJobId)?.currentAttemptId } : {}) });
     gateway.ledger.markDispatching(prepared.attempt.attemptId);
-    gateway.ledger.accept(prepared.attempt.attemptId, { taskId: `task-${prepared.job.jobId}`, sessionId: 'fixture-session' },
+    gateway.ledger.accept(prepared.attempt.attemptId, { taskId: `task-${prepared.job.jobId}`, sessionId: seedOptions.sessionId ?? 'fixture-session' },
       { executionStatus: seedOptions.executionStatus ?? 'working' });
     return { jobId: prepared.job.jobId, attemptId: prepared.attempt.attemptId };
   };
@@ -264,6 +264,85 @@ test('the SSE filter matches origin sessions and their delegation ancestors, nev
   coach.close(); stranger.close(); byJob.close();
 });
 
+test('the first SSE frame carries the scoped task rows, so the panel can render without a round-trip', async t => {
+  const app = await fixture(t);
+  const mine = app.seed('coach-a');
+  const other = app.seed('coach-b');
+
+  const stream = await openEvents(app.base, '?originSessionId=coach-a');
+  const snapshot = await stream.waitForEvent('snapshot');
+  const tasks = snapshot.data.tasks as { jobId: string; originSessionId: string }[];
+  assert.ok(Array.isArray(tasks), 'the snapshot carries the task rows');
+  assert.deepEqual(tasks.map(task => task.jobId), [mine.jobId]);
+  assert.equal(tasks.every(task => task.originSessionId === 'coach-a'), true, 'the rows are scoped to the subscription');
+  stream.close();
+
+  const otherStream = await openEvents(app.base, '?originSessionId=coach-b');
+  const otherSnapshot = await otherStream.waitForEvent('snapshot');
+  assert.deepEqual((otherSnapshot.data.tasks as { jobId: string }[]).map(task => task.jobId), [other.jobId]);
+  otherStream.close();
+
+  // An unscoped stream must never carry the whole gateway task list to every subscriber.
+  const unscoped = await openEvents(app.base);
+  const unscopedSnapshot = await unscoped.waitForEvent('snapshot');
+  assert.deepEqual(unscopedSnapshot.data.tasks, []);
+  unscoped.close();
+});
+
+test('the scoped task list, the descendant scope and the SSE snapshot all describe the SAME set', async t => {
+  const app = await fixture(t);
+  app.seed('coach-a');
+  app.seed('coach-a');
+  app.seed('coach-b');
+
+  const exact = await (await app.request('/workbench/tasks?originSessionId=coach-a&filter=all&limit=200')).json() as
+    { total: number; items: { jobId: string }[] };
+  const withDescendants = await (await app.request('/workbench/tasks?originSessionId=coach-a&includeDescendants=1&filter=all&limit=200')).json() as
+    { total: number; items: { jobId: string; originSessionId: string }[] };
+
+  // The descendant scope is a SUPERSET of the exact one: it also carries the tasks this origin's
+  // own children dispatched, which is what the A2A panel lists.
+  assert.ok(withDescendants.total >= exact.total);
+  for (const item of exact.items) {
+    assert.ok(withDescendants.items.some(row => row.jobId === item.jobId), 'the exact scope stays inside the descendant scope');
+  }
+  assert.equal(withDescendants.items.every(item => item.originSessionId === 'coach-a' || item.originSessionId === 'coach-b'), true,
+    'a stranger origin never leaks into another origin\'s scope');
+
+  // The snapshot must use the SAME scope, or the panel would show a different list than the REST
+  // projection it falls back to.
+  const stream = await openEvents(app.base, '?originSessionId=coach-a');
+  const snapshot = await stream.waitForEvent('snapshot');
+  const snapshotTasks = (snapshot.data.tasks as { jobId: string }[]).map(task => task.jobId).sort();
+  assert.deepEqual(snapshotTasks, withDescendants.items.map(item => item.jobId).sort(),
+    'the snapshot rows and the descendant-scoped REST rows are the same set');
+  stream.close();
+});
+
+test('the descendant scope reaches the tasks a CHILD session dispatched', async t => {
+  const app = await fixture(t);
+  // The parent ran AS the child session, so the child's own dispatch is a delegation hop below it.
+  const parent = app.seed('coach-a', { sessionId: 'child-session' });
+  const nested = app.seed('child-session');
+
+  const exact = await (await app.request('/workbench/tasks?originSessionId=coach-a&filter=all&limit=200')).json() as
+    { total: number; items: { jobId: string }[] };
+  assert.equal(exact.total, 1, 'the exact scope holds only the origin\'s own row');
+  assert.equal(exact.items[0]!.jobId, parent.jobId);
+
+  const withDescendants = await (await app.request('/workbench/tasks?originSessionId=coach-a&includeDescendants=1&filter=all&limit=200')).json() as
+    { total: number; items: { jobId: string; originSessionId: string }[] };
+  assert.equal(withDescendants.total, 2, 'the descendant scope also holds the child session\'s row');
+  assert.deepEqual(new Set(withDescendants.items.map(item => item.jobId)), new Set([parent.jobId, nested.jobId]));
+
+  // The SSE snapshot uses the SAME scope, so the panel and the REST projection agree.
+  const stream = await openEvents(app.base, '?originSessionId=coach-a');
+  const snapshot = await stream.waitForEvent('snapshot');
+  assert.deepEqual(new Set((snapshot.data.tasks as { jobId: string }[]).map(task => task.jobId)),
+    new Set([parent.jobId, nested.jobId]), 'the snapshot carries the delegated row too');
+  stream.close();
+});
+
 test('the hub itself matches an event through a descendant\'s ancestor origin sessions', () => {
   const hub = new WorkbenchEventHub({ bufferSize: 10, heartbeatMs: 60_000 });
   const writes: string[] = [];
@@ -367,7 +446,7 @@ test('the connection budget answers 503 and server.close() ends every stream', a
 // ---------------------------------------------------------------------------------------------
 import { existsSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createA2AApprovalMcpHandler, COORDINATOR_PROFILE_TOOLS } from '../src/a2a/approval-mcp.js';
+import { ASYNC_TASK_NEXT_STEP_HINT, createA2AApprovalMcpHandler, COORDINATOR_PROFILE_TOOLS } from '../src/a2a/approval-mcp.js';
 
 function fetchRecorder(responses: Record<string, unknown>) {
   const calls: { method: string; params: Record<string, unknown> }[] = [];
@@ -393,21 +472,29 @@ test('the unified coordinator MCP exposes exactly 8 Layer A + 5 Layer B tools (l
     'room_create', 'room_members', 'room_post', 'room_history', ...LAYER_B_NAMES]);
   assert.equal(names.includes('a2a_task_dispatch'), false);
   assert.equal(names.includes('task_dispatch'), false);
+});
 
-  // Full 1:1 schema + description isomorphism with the DSH plugin's 5-tool contract when its build is present.
-  const specPath = fileURLToPath(new URL('../../dsh-plugin/dist/coordinator-spec.js', import.meta.url));
-  if (existsSync(specPath)) {
-    const plugin = await import(pathToFileURL(specPath).href) as {
-      coordinatorMcpTools: () => Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>;
-    };
-    const ours = COORDINATOR_PROFILE_TOOLS.filter(tool => LAYER_B_NAMES.includes(tool.name));
-    const theirs = plugin.coordinatorMcpTools();
-    assert.deepEqual(ours.map(tool => tool.name), theirs.map(tool => tool.name));
-    for (let i = 0; i < ours.length; i += 1) {
-      assert.equal(ours[i]!.description, theirs[i]!.description, `description drift on ${ours[i]!.name}`);
-      assert.deepEqual(ours[i]!.inputSchema, theirs[i]!.inputSchema, `inputSchema drift on ${ours[i]!.name}`);
-    }
+// Full 1:1 schema + description isomorphism with the DSH plugin's 5-tool contract. A missing build is
+// an explicit TAP skip (never a silent pass); a missing coordinator-tools build fails the assertion.
+const coordinatorSpecDist = fileURLToPath(new URL('../../dsh-plugin/dist/coordinator-spec.js', import.meta.url));
+test('the unified coordinator MCP stays byte-identical to the built DSH plugin contract', {
+  skip: existsSync(coordinatorSpecDist) ? false : `missing ${coordinatorSpecDist}; build @1agents/dsh-acp before running this check`,
+}, async () => {
+  const plugin = await import(pathToFileURL(coordinatorSpecDist).href) as {
+    coordinatorMcpTools: () => Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>;
+  };
+  const ours = COORDINATOR_PROFILE_TOOLS.filter(tool => LAYER_B_NAMES.includes(tool.name));
+  const theirs = plugin.coordinatorMcpTools();
+  assert.deepEqual(ours.map(tool => tool.name), theirs.map(tool => tool.name));
+  for (let i = 0; i < ours.length; i += 1) {
+    assert.equal(ours[i]!.description, theirs[i]!.description, `description drift on ${ours[i]!.name}`);
+    assert.deepEqual(ours[i]!.inputSchema, theirs[i]!.inputSchema, `inputSchema drift on ${ours[i]!.name}`);
   }
+  const toolsPath = fileURLToPath(new URL('../../dsh-plugin/dist/coordinator-tools.js', import.meta.url));
+  assert.ok(existsSync(toolsPath), `missing ${toolsPath}; build @1agents/dsh-acp before running this check`);
+  const pluginTools = await import(pathToFileURL(toolsPath).href) as { ASYNC_TASK_NEXT_STEP_HINT?: string };
+  assert.equal(pluginTools.ASYNC_TASK_NEXT_STEP_HINT, ASYNC_TASK_NEXT_STEP_HINT,
+    'the async nextStep hint must stay verbatim across the MCP and DSH plugin surfaces');
 });
 
 test('the coordinator MCP rejects a caller originSessionId, enforces mandatory Todo, and stamps coach identity', async () => {
@@ -432,7 +519,7 @@ test('the coordinator MCP rejects a caller originSessionId, enforces mandatory T
   assert.match(bareRejected.result.content[0].text, /必须绑定待办/);
 
   const dispatched = await handler.handleJsonRpc({ jsonrpc: '2.0', id: 3, method: 'tools/call',
-    params: { name: 'task', arguments: { action: 'dispatch', todo: { todoId: 'todo-1', title: '做一份汇报', goal: '整理本周核心进展并输出结构化汇报文档' } } } }) as { result: { isError?: boolean; content: { text: string }[] } };
+    params: { name: 'task', arguments: { action: 'dispatch', optionMode: 'last', cwd: '/workspace/repo', todo: { todoId: 'todo-1', title: '做一份汇报', goal: '整理本周核心进展并输出结构化汇报文档' } } } }) as { result: { isError?: boolean; content: { text: string }[] } };
   assert.equal(dispatched.result.isError ?? false, false, dispatched.result.content[0].text);
   assert.deepEqual(calls.map(call => call.method), ['session_capability_get', 'session_bind', 'execution_target_list', 'async_todo_dispatch']);
   assert.deepEqual(calls.find(call => call.method === 'session_capability_get')!.params, { originSessionId: 'coach-x' });
@@ -451,7 +538,7 @@ test('coordinator task(dispatch) forwards declarative worktree isolation and rej
   });
   const handler = createA2AApprovalMcpHandler({ gatewayUrl: 'http://gateway.test', fetch,
     defaultOriginSessionId: 'coach-x', defaultSessionHost: 'dsh-local', defaultHostSessionId: 'sess-x' });
-  const result = await handler.invokeTool('task', { action: 'dispatch', todoId: 'todo-wt', cwd: '/workspace/repo', isolation: 'worktree', isolationMerge: 'ff-only' });
+  const result = await handler.invokeTool('task', { action: 'dispatch', optionMode: 'last', todoId: 'todo-wt', cwd: '/workspace/repo', isolation: 'worktree', isolationMerge: 'ff-only' });
   assert.equal(result.isError, undefined);
   const submit = calls.find(call => call.method === 'async_todo_dispatch')!.params;
   assert.equal(submit.isolation, 'worktree');
@@ -473,7 +560,7 @@ test('coordinator todo dispatch preserves the isolation object instead of overwr
   });
   const handler = createA2AApprovalMcpHandler({ gatewayUrl: 'http://gateway.test', fetch,
     defaultOriginSessionId: 'coach-x', defaultSessionHost: 'dsh-local', defaultHostSessionId: 'sess-x' });
-  const result = await handler.invokeTool('task', { action: 'dispatch', cwd: '/workspace/repo', isolation: 'worktree',
+  const result = await handler.invokeTool('task', { action: 'dispatch', optionMode: 'last', cwd: '/workspace/repo', isolation: 'worktree',
     todo: { todoId: 'todo-1', title: 'Isolated', goal: '在隔离 worktree 中完成模块改造并验证' } });
   assert.equal(result.isError, undefined);
   assert.deepEqual(result.structuredContent!.isolation, isolation);
@@ -666,4 +753,29 @@ test('SHOULD #4: process_request toolDetail is truncated and strips credential s
   }
   assert.match(text, /\[redacted\]/);
   stream.close();
+});
+
+test('the resolved SSE frame carries the answer preview, exactly like the subscriber notice', async t => {
+  const app = await fixture(t);
+  const job = app.seed('coach-a');
+  const coach = await openEvents(app.base, '?originSessionId=coach-a&includeSnapshot=0');
+  const otherLabel = 'C（其他/请说明）';
+  const opened = await app.gateway.openProcessRequest(job.jobId, {
+    jobId: job.jobId, attemptId: job.attemptId, sessionId: 'fixture-session', kind: 'question',
+    questions: [{ id: '0', question: 'Pick one', options: [{ label: 'A' }, { label: otherLabel }] }],
+  });
+  await coach.waitForEvent('process_request');
+  await app.gateway.answerProcessRequest(job.jobId, opened.requestId, {
+    clientRequestId: 'answer-other', outcome: 'accepted',
+    answers: { 'Pick one': otherLabel },
+    answerDetails: { 'Pick one': { value: otherLabel, otherText: '想看测试报告' } },
+    decidedBy: { kind: 'person' },
+  });
+  const resolved = await coach.waitForEvent('process_request_resolved');
+  assert.equal(resolved.data.outcome, 'accepted');
+  assert.equal(resolved.data.decidedByKind, 'person');
+  assert.equal(resolved.data.answerPreview, `${otherLabel} · 补充说明：想看测试报告`);
+  // The preview is a read-only answer summary: it never carries the prompt.
+  assert.equal(String(coach.body).includes('private-prompt-must-not-leak'), false);
+  coach.close();
 });

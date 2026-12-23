@@ -35,9 +35,12 @@ import { AcpSubagentMirror } from './subagent-mirror.js';
 import { currentA2AExecution } from '@1agents/acp-service/a2a';
 import { toSafeError } from '@1agents/acp-service/runtime';
 import { capacityPendingOf, noteProcessCapacity, noteProcessReady, noteSessionRestore, requestWhenAdmitted } from './process-admission.js';
-import { acpFromProcessView, type ProcessQuestionInput, type ProcessRequestClient } from './process-requests.js';
+import { acpFromProcessView, buildLocalAnswerPayload, LocalAnswerError, type ProcessAnswerDetail,
+  type ProcessQuestionInput, type ProcessRequestClient } from './process-requests.js';
+import { canonicalPermissionToolTitle, normalizeAcpToolFacts, type PermissionRisk, type PermissionToolKind } from './permission-facts.js';
 import { steerApprovalRejectionNote } from './native-approvals.js';
-import { AgentSessionSettings, pinnedModeError, pinnedOptionError, replayPinnedOptions } from './session-settings.js';
+import type { A2AAcpConfigOption, A2AAcpConfigOptionChoice, A2AAcpOptionItem, A2AAcpOptions, A2AOptionCatalog } from '@1agents/acp-service/a2a';
+import { AgentSessionSettings, migrateOptionId, pinnedModeError, pinnedOptionError, replayPinnedOptions } from './session-settings.js';
 import { isForwardableSource, selectPromptInput, sourceOf } from './prompt-input.js';
 import {
   collectDurableUserMessages,
@@ -45,7 +48,7 @@ import {
   type DshAttachmentStoreLike,
   type DshFsPathMapperLike,
 } from './prompt-attachments.js';
-import type { AcpMcpExecutionContext, AcpMcpSessionContext } from './mcp-registry.js';
+import { acpMcpExecutionContextForSession, type AcpMcpSessionContext } from './mcp-registry.js';
 
 // Owned by dsh-sandbox-policy, which this plugin does not link: the last logged sandbox/mode switch, or null.
 declare module '@deepseek-ai/dsh-session-projection/types' {
@@ -200,6 +203,30 @@ class Queue<T> {
   }
 }
 
+/** Flatten a single-level or grouped ACP SessionConfigOption into `{ value, name? }` choices. */
+function flattenConfigOptionChoices(option: unknown): A2AAcpConfigOptionChoice[] {
+  const choices: A2AAcpConfigOptionChoice[] = [];
+  const rawList = option && typeof option === 'object' && Array.isArray((option as { options?: unknown }).options)
+    ? (option as { options: readonly unknown[] }).options
+    : [];
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    const record = item as { value?: unknown; name?: unknown; options?: unknown };
+    if (typeof record.value === 'string' && record.value) {
+      choices.push({ value: record.value, ...(typeof record.name === 'string' && record.name ? { name: record.name } : {}) });
+    }
+    if (!Array.isArray(record.options)) continue;
+    for (const child of record.options) {
+      if (!child || typeof child !== 'object') continue;
+      const c = child as { value?: unknown; name?: unknown };
+      if (typeof c.value === 'string' && c.value) {
+        choices.push({ value: c.value, ...(typeof c.name === 'string' && c.name ? { name: c.name } : {}) });
+      }
+    }
+  }
+  return choices;
+}
+
 /** Re-exported so the workbench→ACP view mapping can be unit tested without a linked DeepSeek Harness install. */
 export { acpFromProcessView };
 
@@ -217,6 +244,8 @@ export class AcpAdapter implements LlmAdapter {
   private output = new Map<string, (update: SessionUpdate) => void>();
   private lifetime = new AbortController();
   private readonly sessionSettings: AgentSessionSettings;
+  /** Per-session task-scoped ACP options (never persisted to global AgentSessionSettings). */
+  private readonly taskOptions = new Map<string, A2AAcpOptions>();
   /** MCP servers offered when a session is created or restored, aggregated from built-in and plugin providers. */
   mcpServersFor?: (context: AcpMcpSessionContext) => McpServer[] | Promise<McpServer[]>;
   /** Optional hook notified whenever a DSH session binds/restores an ACP & native agent session ID. */
@@ -369,20 +398,164 @@ export class AcpAdapter implements LlmAdapter {
     for (const dispose of this.commandDisposers.get(agent.id) ?? []) dispose();
     const disposers: (() => void)[] = [];
     this.commandDisposers.set(agent.id, disposers);
+    const seen = new Set<string>();
+    let hasPlan = false;
     for (const command of commands) {
       // Normalize optional leading slashes advertised by some ACP adapters.
       const name = command.name.replace(/^\/+/, '');
-      // /model is the client picker over the Agent's advertised model options.
-      if (name === 'model' || !/^[a-z][a-z0-9_-]*$/.test(name)) continue;
+      // /model is the client picker over the Agent's advertised model options;
+      // /usage is a DSH host command (commandUi / adapter.run) and collides.
+      if (name === 'model' || name === 'usage' || !/^[a-z][a-z0-9_-]*$/.test(name)) continue;
+      // Some adapters advertise both `/name` and `name`; a duplicate name throws
+      // inside scope.commands.register, so keep only the first normalized one.
+      if (seen.has(name)) continue;
+      seen.add(name);
+      if (name === 'plan') hasPlan = true;
       disposers.push(scope.commands.register({
         name, description: command.description || `ACP /${name}`,
-        ...(command.input ? { input: { hint: command.input.hint || 'Arguments' } } : {}),
+        // DSH 0.3 needs an input descriptor to accept arguments; commands
+        // advertised without one would submit bare and drop the trailing text.
+        input: { hint: command.input?.hint?.trim() || 'Arguments' },
         handler: ({ rawInput }) => {
-          agent.followup({ id: randomUUID() as MessageId, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: `/${name}${rawInput}` }] });
+          this.followAcpCommand(agent, name, rawInput);
           return { kind: 'success' };
         },
       }));
     }
+    // DSH 0.3 ships a global built-in /plan that would intercept the line and
+    // strip the prefix. A session-scoped command shadows it until the remote
+    // advertises its own plan command (then the remote entry replaces this).
+    if (!hasPlan) disposers.push(this.registerPlanFallback(agent, scope));
+  }
+  private followAcpCommand(agent: Agent, name: string, rawInput: string): void {
+    const separator = rawInput.length > 0 && !/^\s/.test(rawInput) ? ' ' : '';
+    agent.followup({ id: randomUUID() as MessageId, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: `/${name}${separator}${rawInput}` }] });
+  }
+  private registerPlanFallback(agent: Agent, scope: Context): () => void {
+    return scope.commands.register({
+      name: 'plan',
+      description: 'Send /plan to the ACP Agent',
+      input: { hint: 'Arguments' },
+      handler: ({ rawInput }) => {
+        this.followAcpCommand(agent, 'plan', rawInput);
+        return { kind: 'success' };
+      },
+    });
+  }
+  private ensurePlanFallback(agent: Agent): void {
+    if (this.commandDisposers.has(agent.id)) return;
+    const scope = this.commandContexts.get(agent.id);
+    if (!scope) return;
+    this.commandDisposers.set(agent.id, [this.registerPlanFallback(agent, scope)]);
+  }
+  /** Register task-scoped ACP options for a DSH session (never persisted to global AgentSessionSettings). */
+  setTaskOptions(sessionId: string, options: A2AAcpOptions | undefined): void {
+    if (options === undefined) this.taskOptions.delete(sessionId);
+    else this.taskOptions.set(sessionId, structuredClone(options));
+  }
+  /**
+   * Probe an ACP Agent's live `configOptions` and `modes` without injecting MCP servers,
+   * minting a DreamMate scoped token, or persisting anything to global AgentSessionSettings.
+   */
+  async probeOptions(input: { agentPreset: string; cwd: string; signal?: AbortSignal }): Promise<A2AOptionCatalog> {
+    if (!input.agentPreset.startsWith('oneagents-acp-')) {
+      throw Object.assign(new Error('probeOptions applies only to oneagents-acp-* presets'), { code: 'OPTION_KIND_MISMATCH' });
+    }
+    const name = input.agentPreset.slice('oneagents-acp-'.length);
+    if (!this.config.agents.includes(name)) {
+      throw Object.assign(new Error(`ACP Agent preset "${input.agentPreset}" is not enabled on this host`), { code: 'PRESET_UNSUPPORTED' });
+    }
+    const endpoint = new URL(`/agents/${encodeURIComponent(name)}`, this.config.serviceUrl);
+    endpoint.protocol = endpoint.protocol === 'https:' ? 'wss:' : 'ws:';
+    const handshake = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(60_000), ...(input.signal ? [input.signal] : [])]);
+    const link = await connect(endpoint.href, {
+      update: () => {},
+      permission: async () => ({ outcome: { outcome: 'cancelled' } }),
+      question: async () => ({ outcome: { outcome: 'cancelled' } }),
+      plan: async () => ({ outcome: { outcome: 'cancelled' } }),
+      closed: () => {},
+    }, handshake);
+    let acpSessionId: string | undefined;
+    try {
+      const result = await link.rpc.request('session/new', { cwd: input.cwd, mcpServers: [] }, { cancellationSignal: handshake }) as {
+        sessionId?: string;
+        configOptions?: SessionConfigOption[];
+        modes?: { currentModeId?: string; availableModes?: { id: string; name?: string }[] };
+      };
+      acpSessionId = typeof result.sessionId === 'string' ? result.sessionId : undefined;
+      const rawOptions = Array.isArray(result.configOptions) ? result.configOptions : [];
+      const configOptions: A2AAcpConfigOption[] = rawOptions
+        .filter(opt => opt && typeof opt.id === 'string' && opt.id)
+        .map(opt => ({
+          id: opt.id,
+          ...(typeof opt.name === 'string' && opt.name ? { name: opt.name } : {}),
+          ...(typeof opt.category === 'string' && opt.category ? { category: opt.category } : {}),
+          ...(typeof opt.currentValue === 'string' && opt.currentValue ? { currentValue: opt.currentValue } : {}),
+          options: flattenConfigOptionChoices(opt),
+        }));
+      const currentOptions: A2AAcpOptionItem[] = configOptions
+        .filter(opt => typeof opt.currentValue === 'string' && opt.currentValue)
+        .map(opt => ({ id: opt.id, value: opt.currentValue! }));
+      const modes = Array.isArray(result.modes?.availableModes)
+        ? result.modes!.availableModes.map(m => ({ id: m.id, ...(typeof m.name === 'string' && m.name ? { name: m.name } : {}) }))
+        : undefined;
+      return {
+        kind: 'acp',
+        preset: input.agentPreset,
+        agent: name,
+        current: {
+          ...(typeof result.modes?.currentModeId === 'string' && result.modes.currentModeId ? { modeId: result.modes.currentModeId } : {}),
+          options: currentOptions,
+        },
+        ...(modes?.length ? { modes } : {}),
+        configOptions,
+      };
+    } finally {
+      if (acpSessionId) {
+        await link.rpc.request('session/delete', { sessionId: acpSessionId }, { cancellationSignal: AbortSignal.timeout(5_000) }).catch(() => undefined);
+      }
+      link.close();
+    }
+  }
+  /** Apply task-scoped ACP options (model-first, fail-closed, never saved to global AgentSessionSettings). */
+  private async applyExplicitTaskOptions(
+    name: string,
+    link: Link,
+    sessionId: string,
+    capabilities: Capabilities,
+    taskOptions: A2AAcpOptions,
+    cancellationSignal: AbortSignal,
+  ): Promise<{ optionsApplied: number; modeApplied: boolean }> {
+    let advertised = capabilities.configOptions;
+    let optionsApplied = 0;
+    const migrated = (taskOptions.options ?? []).map(item => {
+      const id = migrateOptionId(name, item.id);
+      const found = advertised.find(opt => opt.id === id);
+      const isModel = found?.category === 'model' || id === 'model';
+      return { id, value: item.value, ...(isModel ? { model: true as const } : {}) };
+    });
+    for (const option of replayPinnedOptions(migrated)) {
+      const mismatch = pinnedOptionError(name, option, advertised);
+      if (mismatch) {
+        const currentOpt = advertised.find(item => item.id === option.id);
+        const choices = currentOpt ? flattenConfigOptionChoices(currentOpt).map(c => c.value).slice(0, 12) : [];
+        const suffix = choices.length ? `. Available for ${option.id}: ${choices.join(', ')}` : '';
+        throw Object.assign(new Error(`${mismatch}${suffix}`), { code: 'OPTION_UNAVAILABLE' });
+      }
+      const current = advertised.find(item => item.id === option.id);
+      if (current?.currentValue === option.value) continue;
+      const next = await link.rpc.request('session/set_config_option', { sessionId, configId: option.id, value: option.value }, { cancellationSignal });
+      advertised = next.configOptions ?? [];
+      capabilities.configOptions = advertised;
+      optionsApplied += 1;
+    }
+    if (!taskOptions.modeId) return { optionsApplied, modeApplied: false };
+    const modeMismatch = pinnedModeError(name, taskOptions.modeId, capabilities.modes?.availableModes);
+    if (modeMismatch) throw Object.assign(new Error(modeMismatch), { code: 'OPTION_UNAVAILABLE' });
+    if (capabilities.modes?.currentModeId === taskOptions.modeId) return { optionsApplied, modeApplied: false };
+    await link.rpc.request('session/set_mode', { sessionId, modeId: taskOptions.modeId }, { cancellationSignal });
+    if (capabilities.modes) capabilities.modes.currentModeId = taskOptions.modeId;
+    return { optionsApplied, modeApplied: true };
   }
   /** Replay this Agent's own accepted values. Another Agent's catalog is never consulted. */
   private async applyPinnedSettings(name: string, cwd: string, link: Link, sessionId: string, capabilities: Capabilities, policy: SessionPolicy | undefined, cancellationSignal: AbortSignal): Promise<{ optionsApplied: number; modeApplied: boolean }> {
@@ -390,15 +563,12 @@ export class AcpAdapter implements LlmAdapter {
     let advertised = capabilities.configOptions;
     let optionsApplied = 0;
     for (const option of replayPinnedOptions(pinned?.options ?? [])) {
-      const mismatch = pinnedOptionError(name, option, advertised);
-      if (mismatch) {
-        // A saved model can drop out of an Agent's catalog after an upgrade
-        // (e.g. Antigravity's agy acp model list). Keep the model the Agent
-        // just advertised and retry this pin if the id returns; a stale model
-        // must never block a forked session. Other stale pins still fail.
-        if (option.model) continue;
-        throw new Error(mismatch);
-      }
+      // Saved options are preferences, not requirements. An Agent can change
+      // its catalog per model (agy acp hides thought_level for its orchestrator
+      // models) or after an upgrade; replay only values the live catalog still
+      // advertises, then let the client render that catalog. The pin stays
+      // saved and applies again when the Agent advertises it once more.
+      if (pinnedOptionError(name, option, advertised)) continue;
       const current = advertised.find(item => item.id === option.id);
       if (current?.currentValue === option.value) continue;
       const next = await link.rpc.request('session/set_config_option', { sessionId, configId: option.id, value: option.value }, { cancellationSignal });
@@ -411,7 +581,11 @@ export class AcpAdapter implements LlmAdapter {
     const mismatch = pinned?.modeId
       ? pinnedModeError(name, modeId, capabilities.modes?.availableModes)
       : capabilities.modes?.availableModes.some(mode => mode.id === modeId) ? undefined : 'Configured initial ACP mode is not advertised by the Agent';
-    if (mismatch) throw new Error(mismatch);
+    if (mismatch) {
+      // A saved mode is best-effort for the same reason as a saved option.
+      if (pinned?.modeId) return { optionsApplied, modeApplied: false };
+      throw new Error(mismatch);
+    }
     if (capabilities.modes?.currentModeId === modeId) return { optionsApplied, modeApplied: false };
     await link.rpc.request('session/set_mode', { sessionId, modeId }, { cancellationSignal });
     if (capabilities.modes) capabilities.modes.currentModeId = modeId;
@@ -485,6 +659,7 @@ export class AcpAdapter implements LlmAdapter {
       }
       const capabilities: Capabilities = { agent: name, commands: [], configOptions: [] };
       this.capabilities.set(agent.id, capabilities);
+      this.ensurePlanFallback(agent);
       const interactionSignal = (signal: AbortSignal) => AbortSignal.any([signal, this.lifetime.signal, ...(this.controllers.has(agent.id) ? [this.controllers.get(agent.id)!.signal] : [])]);
       let linkRef: Link | undefined;
       const tWsConnect = performance.now();
@@ -531,19 +706,7 @@ export class AcpAdapter implements LlmAdapter {
         // session/set_config_option, or the settings kept by a native import.
         // initialModeId below still selects an advertised native mode.
         const lifecycle = binding ? 'restore' : 'new';
-        const activeExecution = currentA2AExecution(agent.id);
-        const execution: AcpMcpExecutionContext | undefined = activeExecution
-          ? {
-            jobId: activeExecution.jobId,
-            attemptId: activeExecution.attemptId,
-            traceId: activeExecution.traceId ?? activeExecution.jobId,
-            roleLayer: 'L3',
-            ...(activeExecution.originSessionId ? { originSessionId: activeExecution.originSessionId } : {}),
-            ...(activeExecution.roleId ? { roleId: activeExecution.roleId } : {}),
-            ...(activeExecution.sandboxMode ? { sandboxMode: activeExecution.sandboxMode } : {}),
-            projectRoot: activeExecution.projectRoot ?? cwd,
-          }
-          : undefined;
+        const execution = acpMcpExecutionContextForSession(agent.id, cwd);
         const mcpServers = this.mcpServersFor
           ? await this.mcpServersFor({
             sessionId: agent.id, agent: name, cwd, lifecycle,
@@ -582,7 +745,10 @@ export class AcpAdapter implements LlmAdapter {
         let pinnedModeApplied = false;
         if (!binding) {
           const tPinned = performance.now();
-          const applied = await this.applyPinnedSettings(name, resolve(cwd), link, (result as { sessionId: string }).sessionId, capabilities, policy, handshake());
+          const explicitTaskOptions = this.taskOptions.get(agent.id);
+          const applied = explicitTaskOptions !== undefined
+            ? await this.applyExplicitTaskOptions(name, link, (result as { sessionId: string }).sessionId, capabilities, explicitTaskOptions, handshake())
+            : await this.applyPinnedSettings(name, resolve(cwd), link, (result as { sessionId: string }).sessionId, capabilities, policy, handshake());
           pinnedSettingsMs = performance.now() - tPinned;
           pinnedOptions = applied.optionsApplied;
           pinnedModeApplied = applied.modeApplied;
@@ -660,6 +826,7 @@ export class AcpAdapter implements LlmAdapter {
   }
   /** Ordinary ACP release. The binding, session id, and restore method stay. No session/delete. */
   async releaseSession(sessionId: string): Promise<{ processReleased: true | 'pending'; acp: boolean }> {
+    this.taskOptions.delete(sessionId);
     const agent = this.ctx.agents.get(sessionId as never);
     if (!agent) {
       const error = new Error('Session not found') as Error & { code: string };
@@ -711,6 +878,7 @@ export class AcpAdapter implements LlmAdapter {
    * The DSH session and its history stay. A detached session gets a bare link, so no agent process starts.
    */
   async deleteSession(sessionId: string): Promise<{ processReleased: true | 'pending'; acp: boolean }> {
+    this.taskOptions.delete(sessionId);
     await ensureLlmError();
     const agent = this.ctx.agents.get(sessionId as never);
     if (!agent) {
@@ -775,12 +943,18 @@ export class AcpAdapter implements LlmAdapter {
     if (this.ctx.sessionProjections.stateOf(agent.session, 'sandboxMode') === 'danger-full-access') {
       return { outcome: { outcome: 'selected', optionId: allow.optionId } };
     }
-    const toolName = params.toolCall.title || 'ACP tool';
-    const reason = JSON.stringify(params.toolCall.rawInput ?? params.toolCall.content ?? {}, null, 2);
+    const toolCall = params.toolCall;
+    // ACP tool calls carry their own structured facts; never correlate with DSH `tools/pre-execute`.
+    const facts = normalizeAcpToolFacts(toolCall);
+    const toolName = (canonicalPermissionToolTitle(toolCall.name, toolCall.kind, facts?.argv) ?? toolCall.title) || 'ACP tool';
+    const reason = JSON.stringify(toolCall.rawInput ?? toolCall.content ?? {}, null, 2);
     // An A2A turn also offers the approval to the workbench; the first answer wins. The tool call id keeps
     // each call its own request, so an earlier approval never covers a later identical command.
-    const { value: result, requestId } = await this.withProcessRequest(agent, signal, { kind: 'permission', body: [params.toolCall.toolCallId, toolName, reason],
+    const body: unknown[] = [toolCall.toolCallId, toolName, reason];
+    if (facts) body.push([facts.toolKind, facts.argv ?? null, facts.paths ?? null, facts.risk ?? null]);
+    const { value: result, requestId } = await this.withProcessRequest(agent, signal, { kind: 'permission', body,
       toolTitle: toolName.slice(0, 500), toolDetail: reason.slice(0, 16 * 1024),
+      ...(facts ? { toolKind: facts.toolKind, ...(facts.argv ? { argv: facts.argv } : {}), ...(facts.paths ? { paths: facts.paths } : {}), ...(facts.risk ? { risk: facts.risk } : {}) } : {}),
       local: async localSignal => {
         const decision = await this.ctx.approval.request({ agent, toolName, reason, signal: localSignal });
         return { outcome: decision === 'allowed-once' ? 'approved' : decision === 'rejected' ? 'rejected' : 'cancelled' };
@@ -823,12 +997,9 @@ export class AcpAdapter implements LlmAdapter {
   private async askQuestions(agent: Agent, questions: ProcessQuestionInput[], signal: AbortSignal): Promise<JsonObject> {
     try {
       const result = await this.ctx.userQuestions.ask({ agent, questions, signal });
-      const answers = Object.fromEntries(result.answers.map(a => {
-        const matched = questions.find(q => q.id === a.id) ?? questions[Number(a.id)];
-        const key = matched?.question ?? a.id;
-        return [key, a.custom || (a.selected.length === 1 ? a.selected[0] : a.selected)];
-      }));
-      return { outcome: 'accepted', answers };
+      const { answers, answerDetails } = buildLocalAnswerPayload(questions, result.answers);
+      const hasOtherText = Object.values(answerDetails).some(detail => typeof detail.otherText === 'string');
+      return { outcome: 'accepted', answers, ...(hasOtherText ? { answerDetails } : {}) };
     } catch (error) {
       if (signal.aborted) return { outcome: 'cancelled' };
       throw error;
@@ -840,14 +1011,14 @@ export class AcpAdapter implements LlmAdapter {
     signal: AbortSignal,
   ): Promise<
     | { outcome: 'accepted'; answerItems: QuestionAnswerItem[] }
-    | { outcome: 'cancelled'; errorCode: 'ASK_CANCELLED' | 'ASK_ABORTED' }
+    | { outcome: 'cancelled'; errorCode: 'ASK_CANCELLED' | 'ASK_ABORTED' | 'OTHER_REQUIRES_TEXT' | 'ANSWER_REJECTED' }
     | { outcome: 'unavailable' }
   > {
     const hasLocalUi = typeof this.ctx.userQuestions?.ask === 'function';
     const hasWorkbench = Boolean(this.processRequests && currentA2AExecution(agent.id));
     if (!hasLocalUi && !hasWorkbench) return { outcome: 'unavailable' };
     let capturedAnswerItems: QuestionAnswerItem[] | undefined;
-    let capturedCancelCode: 'ASK_CANCELLED' | 'ASK_ABORTED' | undefined;
+    let capturedCancelCode: 'ASK_CANCELLED' | 'ASK_ABORTED' | 'OTHER_REQUIRES_TEXT' | 'ANSWER_REJECTED' | undefined;
     try {
       const { value } = await this.withProcessRequest(agent, signal, {
         kind: 'question',
@@ -857,28 +1028,34 @@ export class AcpAdapter implements LlmAdapter {
           if (!hasLocalUi) return { outcome: 'unavailable' };
           try {
             const result = await this.ctx.userQuestions.ask({ agent, questions, signal: askSignal });
-            const answers = Object.fromEntries(result.answers.map(a => {
-              const matched = questions.find(q => q.id === a.id) ?? questions[Number(a.id)];
-              const key = matched?.question ?? a.id;
-              return [key, a.custom || (a.selected.length === 1 ? a.selected[0] : a.selected)];
-            }));
+            const { answers, answerDetails } = buildLocalAnswerPayload(questions, result.answers);
+            const hasOtherText = Object.values(answerDetails).some(detail => typeof detail.otherText === 'string');
             capturedAnswerItems = result.answers.map(a => ({
               id: a.id,
               selected: Array.isArray(a.selected) ? a.selected.map(String) : [],
               ...(typeof a.custom === 'string' && a.custom !== '' ? { custom: a.custom } : {}),
             }));
-            return { outcome: 'accepted', answers };
+            return { outcome: 'accepted', answers, ...(hasOtherText ? { answerDetails } : {}) };
           } catch (error) {
             const code = typeof (error as { code?: unknown } | null)?.code === 'string'
               ? (error as { code: string }).code
               : undefined;
             if (askSignal.aborted || code === 'ASK_ABORTED') {
+              capturedAnswerItems = undefined;
               capturedCancelCode = 'ASK_ABORTED';
               return { outcome: 'cancelled' };
             }
             if (code === 'ASK_CANCELLED') {
+              capturedAnswerItems = undefined;
               capturedCancelCode = 'ASK_CANCELLED';
               return { outcome: 'cancelled' };
+            }
+            // A local "other" answer without text is a validation error, not an accepted answer. Clear any
+            // captured items and let it surface so the card fails closed instead of reaching the agent.
+            if (error instanceof LocalAnswerError || code === 'OTHER_REQUIRES_TEXT' || code === 'ANSWER_REJECTED') {
+              capturedAnswerItems = undefined;
+              capturedCancelCode = error instanceof LocalAnswerError ? error.code : code as 'OTHER_REQUIRES_TEXT' | 'ANSWER_REJECTED';
+              throw error;
             }
             throw error;
           }
@@ -911,6 +1088,7 @@ export class AcpAdapter implements LlmAdapter {
         : undefined;
       if (signal.aborted || code === 'ASK_ABORTED') return { outcome: 'cancelled', errorCode: 'ASK_ABORTED' };
       if (code === 'ASK_CANCELLED') return { outcome: 'cancelled', errorCode: 'ASK_CANCELLED' };
+      if (code === 'OTHER_REQUIRES_TEXT' || code === 'ANSWER_REJECTED') return { outcome: 'cancelled', errorCode: code };
       if (code === 'NO_PROVIDER' || code === 'CALLER_NOT_LIVE' || code === 'DELEGATED_CALLER') {
         return { outcome: 'unavailable' };
       }
@@ -937,6 +1115,7 @@ export class AcpAdapter implements LlmAdapter {
   private async withProcessRequest(agent: Agent, signal: AbortSignal, spec: {
     kind: 'question' | 'plan' | 'permission'; body: unknown; questions?: ProcessQuestionInput[]; planContent?: string;
     toolTitle?: string; toolDetail?: string;
+    toolKind?: PermissionToolKind; argv?: string[]; paths?: string[]; risk?: PermissionRisk;
     local: (signal: AbortSignal) => Promise<JsonObject>;
   }): Promise<{ value: JsonObject; requestId?: string }> {
     const fallback = spec.kind === 'plan' ? 'abandoned' : 'cancelled';
@@ -946,10 +1125,12 @@ export class AcpAdapter implements LlmAdapter {
     const requestId = `prc-${createHash('sha256').update(JSON.stringify([binding.jobId, binding.attemptId, spec.kind, spec.body])).digest('hex').slice(0, 32)}`;
     let opened: { requestId: string };
     try { opened = await this.processRequests.open({ requestId, jobId: binding.jobId, attemptId: binding.attemptId, sessionId: agent.id, kind: spec.kind, questions: spec.questions, planContent: spec.planContent,
-      ...(spec.toolTitle ? { toolTitle: spec.toolTitle, toolDetail: spec.toolDetail } : {}) }); }
+      ...(spec.toolTitle ? { toolTitle: spec.toolTitle, toolDetail: spec.toolDetail,
+        ...(spec.toolKind ? { toolKind: spec.toolKind, ...(spec.argv ? { argv: spec.argv } : {}), ...(spec.paths ? { paths: spec.paths } : {}), ...(spec.risk ? { risk: spec.risk } : {}) } : {}) } : {}) }); }
     catch { return { value: await spec.local(signal) }; }
     if (signal.aborted) {
-      void this.reportProcess(binding.jobId, opened.requestId, fallback, undefined, `dsh-cancel:${opened.requestId}`);
+      try { await this.reportProcess(binding.jobId, opened.requestId, fallback, undefined, `dsh-cancel:${opened.requestId}`); }
+      catch { /* cleanup only: an unreachable gateway leaves the card to expire */ }
       return { value: { outcome: fallback }, requestId: opened.requestId };
     }
     const child = new AbortController(), waitAbort = new AbortController();
@@ -968,11 +1149,27 @@ export class AcpAdapter implements LlmAdapter {
         waitAbort.abort();
         const outcome = typeof winner.value.outcome === 'string' ? winner.value.outcome : fallback;
         const answers = winner.value.answers as Record<string, string | string[]> | undefined;
+        const reportedDetails = winner.value.answerDetails as Record<string, ProcessAnswerDetail> | undefined;
+        // A legacy-only local answer (no custom text) still has to be reported as a structured answer:
+        // wrap each value in { value } so the gateway never has to accept an answers-only report.
+        const answerDetails = reportedDetails ?? (answers
+          ? Object.fromEntries(Object.entries(answers).map(([key, value]) => [key, { value }]))
+          : undefined);
         const closed = outcome === 'cancelled' || outcome === 'abandoned';
         // A real click in the DSH desktop UI is a person decision relayed for its page. Cancel/abandon
         // fallbacks are cleanup, not an answer, so they never claim to be a person.
-        void this.reportProcess(binding.jobId, opened.requestId, outcome, answers,
-          closed ? `dsh-cancel:${opened.requestId}` : `dsh-ui:${opened.requestId}`, closed ? undefined : { asPerson: true });
+        try {
+          // Wait for the durable gateway decision before handing the answer to the ACP agent. A 400 here
+          // (for example an "other" answer without text) must never be delivered as an accepted answer.
+          await this.reportProcess(binding.jobId, opened.requestId, outcome, answers,
+            closed ? `dsh-cancel:${opened.requestId}` : `dsh-ui:${opened.requestId}`,
+            closed ? undefined : { asPerson: true, answerDetails });
+        } catch (error) {
+          try { await this.reportProcess(binding.jobId, opened.requestId, fallback, undefined, `dsh-cancel:${opened.requestId}`); }
+          catch { /* best-effort cleanup so no card stays pending */ }
+          if (!closed) throw new LocalAnswerError('ANSWER_REJECTED',
+            `Gateway refused the process request answer: ${error instanceof Error ? error.message : String(error)}`);
+        }
         return { value: winner.value, requestId: opened.requestId };
       }
       child.abort();
@@ -980,17 +1177,23 @@ export class AcpAdapter implements LlmAdapter {
     } catch (error) {
       child.abort(); waitAbort.abort();
       if (signal.aborted) {
-        void this.reportProcess(binding.jobId, opened.requestId, fallback, undefined, `dsh-cancel:${opened.requestId}`);
+        try { await this.reportProcess(binding.jobId, opened.requestId, fallback, undefined, `dsh-cancel:${opened.requestId}`); }
+        catch { /* cleanup only */ }
         return { value: { outcome: fallback }, requestId: opened.requestId };
       }
-      void this.reportProcess(binding.jobId, opened.requestId, fallback, undefined, `dsh-cancel:${opened.requestId}`);
+      // ANSWER_REJECTED already closed the card in the local-wins branch; don't report a second cancel.
+      if (!(error instanceof LocalAnswerError && error.code === 'ANSWER_REJECTED')) {
+        try { await this.reportProcess(binding.jobId, opened.requestId, fallback, undefined, `dsh-cancel:${opened.requestId}`); }
+        catch { /* cleanup only; the original error is what the caller must see */ }
+      }
       throw error;
     } finally { signal.removeEventListener('abort', stop); }
   }
   private reportProcess(jobId: string, requestId: string, outcome: string, answers?: Record<string, string | string[]>,
-    clientRequestId?: string, options?: { asPerson?: boolean }): Promise<void> {
+    clientRequestId?: string, options?: { asPerson?: boolean; answerDetails?: Record<string, ProcessAnswerDetail> }): Promise<void> {
     return this.processRequests!.report({ jobId, requestId, clientRequestId: clientRequestId ?? `dsh-ui:${requestId}`, outcome,
-      ...(answers ? { answers } : {}), ...(options?.asPerson ? { asPerson: true } : {}) }).catch(() => {});
+      ...(answers ? { answers } : {}), ...(options?.answerDetails ? { answerDetails: options.answerDetails } : {}),
+      ...(options?.asPerson ? { asPerson: true } : {}) });
   }
   private async run(agent: Agent, options: GenerateOptions, signal: AbortSignal, queue: Queue<StreamChunk>): Promise<void> {
     const cwd = agent.session.header.cwd;
@@ -1279,13 +1482,15 @@ export class AcpAdapter implements LlmAdapter {
           }
           if (!askHandledByHost) flushPendingAskFallback();
           const meta = result._meta?.['1agents'] as JsonObject | undefined;
+          const hasTerminalAnswer = typeof meta?.finalAnswer === 'string' && (meta.finalAnswer.length > 0 || hasPhasedText);
           if (!askHandledByHost && typeof meta?.finalAnswer === 'string' && (!answer || (hasPhasedText && !streamedFinalAnswer))) {
             emit('text', meta.finalAnswer, { messagePhase: 'final_answer' });
           }
           endBlock();
-          if (typeof meta?.finalAnswer === 'string') {
-            // The terminal answer is authoritative even when it is empty. Keep
-            // it durable without printing a second copy of streamed output.
+          if (hasTerminalAnswer) {
+            // The terminal answer is authoritative even when it is empty for phased turns.
+            // For unphased turns, an empty terminal answer must not overwrite streamed text
+            // or force a missing-final-answer failure after a valid tool-only end_turn.
             const block = { type: 'text' as const, text: '', acpResult: { ...acpStream, finalAnswer: meta.finalAnswer } };
             queue.push({ type: 'block-start', index, blockType: 'text' });
             queue.push({ type: 'block-end', index, block });

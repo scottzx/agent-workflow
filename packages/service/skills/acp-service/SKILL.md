@@ -54,6 +54,14 @@ DSH 多会话场景把工具面拆成两层，避免每个主会话都依赖静�
    - 通过 `dreammate_search_tools` → `dreammate_inspect` → `dreammate_invoke` 逐层发现并调用：统一任务派发 / 查询 / 审批 / 验收 / 订阅 / 远端进程管理。
    - 多会话 DSH 优先使用 `oneagents-conversation`（会话身份与留言）+ `a2a-gateway`（任务面）组合，不再依赖静态全局会话环境变量驱动的 `mcp-a2a-approval`。
 
+### Pi（`pi-acp`）会话的 MCP 桥接与网关别名兜底
+
+`pi-acp` 适配器不把 ACP `session/new` 的 `mcpServers` 转发给底层 `pi`，因此 DSH 中的 Pi 会话通过以下三项机制与 AGY 对齐（不修改 `pi` / `pi-acp` 源码）：
+
+- **层 2 全局静态挂载（`~/.pi/agent/mcp.json`）**：配置 `dreammate-node`（`url: "http://127.0.0.1:36908/mcp"`, `exposure: "direct"`），可用 `pi mcp list` 自检连通性。
+- **层 1 会话级动态桥接（`oneagents-conversation`）**：DSH 插件在 ACP 会话绑定时同步原子写入 `0o600` 回环描述文件 `~/.1agents/pi-mcp-bridge/<sha256(agentSessionId)>.json`；Pi 扩展 `~/.pi/agent/extensions/oneagents-conversation-bridge.js`（源码位于 `packages/dsh-plugin/assets/pi-extension/oneagents-conversation-bridge.js`）在 `session_start` / `before_agent_start` 按当前 `PI_SESSION_ID` 读取并调用 `pi.registerMcpServer('oneagents-conversation', { url, headers, exposure: 'direct' })`（仅接受 loopback HTTP URL，DSH 换端口/令牌自动重挂）。
+- **网关侧会话别名兜底（`session_alias_register` / `session_alias_resolve`）**：DSH 插件同时把 `PI_SESSION_ID` / `acpSessionId` 注册为当前 DSH `originSessionId` 的别名（持久化于 `gateway.json` 与 SQLite `session_aliases` 表）。即使模型退回 CLI 误传底层 `PI_SESSION_ID` 调用 `execution_submit` / `execution_get` / `execution_list` / `session_bind`，网关入口也会自动归一到规范 DSH `originSessionId`，确保顶栏「A2A 子任务」标签与通知回投不丢失；排查时可用 `echo '{"sessionId":"<id>"}' | acp-service a2a invoke session_alias_resolve` 只读核对。
+
 ## 只读协作事件流与来源过滤（Step 1）
 
 - **`GET /workbench/tasks` / `GET /workbench/approvals` 支持可选 `originSessionId`（1..512）**：只返回归属该来源会话的任务；审批还包含其整棵委派子树（请求祖先链含该来源）。未传时行为完全不变。
@@ -107,6 +115,8 @@ acp-service skill uninstall                  # 只删本安装器创建的条目
 常驻角色的技能放在其工作目录的 `.agents/skills/`（Claude Code 经 `.claude/skills` 软链读取），由 DSH、Codex 或 Claude Code 在会话开始时自行加载；宿主只在第一条消息前加角色说明和技能指南路径。不再有技能锁，续派读目录当前内容。技能的复制与更新在派单前的独立阶段用 `acp-service roles sync` 完成，详见项目 `.1agents/README.md`。
 
 开发、部署与回归先独立完成。所有任务提交并保存回执后必须立即结束本轮；只有实际通知唤醒后才单次读取回执、记录结论、ack 并答复。禁止主会话主动轮询 get/list/inbox、sleep/wait 等完成、读取子会话日志/进程，或重复文件/hash/图像/事实验收。用户明确要求单次查询/取消时只执行该动作；受理未知不自动重派。此纪律限定主会话调用，不关闭后台网关的状态核对能力。
+
+`task(action="query", jobId)` / 对外 `/invoke` 的 `execution_get` 还会对同一调用方、同一 job 的 30 秒内重复查询直接短路并返回当前账本状态，附可选 `pollingReminder`（含 `message`、`retryAfterMs` 等）。账本由后台 reconcile 按 `pollIntervalMs`（默认 3 秒）持续刷新，所以返回的是当前已保存视图，不是冻结 30 秒前的旧状态；节流窗口内只是不再额外触发远端刷新。收到提醒说明 A2A 任务正在异步执行、不阻塞调用方；完成或需要处理时系统会主动提醒，无需继续轮询。`acp-service rsi` 等需要按需刷新的内部编排、分页列表的内部详情读和 `task(action="review")` 的内部读会显式发送 `x-1agents-query-fresh: 1` 头绕过该守卫；首次查询与窗口外查询不受影响，不同任务/调用方互不影响。
 
 普通固定角色/临时任务按下面及 [API 路由](references/roles-and-tasks.md) 直接提交。`scripts/a2a-caller.py` 是现稿 PPT 独立只验收与 Codex 计步专用入口，仅该场景读取 [只验收计步流程](references/async-caller.md)；不要为普通任务伪造 PPT 报告字段或沿用其“不接受原稿”的结论。
 

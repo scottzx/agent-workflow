@@ -23,8 +23,9 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type {
-  BusinessAcceptance, ExecutionStatus, LedgerActor, LedgerJob,
+  BusinessAcceptance, ExecutionStatus, LedgerActor, LedgerAttempt, LedgerJob, SubmissionStatus,
 } from './ledger.js';
+import { projectExecutionFields, type ExecutionProjectionHints } from './execution-projection.js';
 import type { StepGatesConfig, StepStatus, StepSubmitMode } from './step-orchestration.js';
 
 /** A single origin board may hold this many non-tombstone todos (active/parked/blocked/terminal). */
@@ -33,6 +34,11 @@ export const MAX_NON_TOMBSTONE_TODOS = 200;
 export const MAX_TOMBSTONES = 100;
 /** `on_wave_all` settlement keys kept per origin; beyond this the earliest settlement is evicted first. */
 export const MAX_WAVE_SETTLEMENTS = 200;
+/**
+ * Per-task nudge dedupe keys kept per origin; beyond this the earliest reminder is evicted first.
+ * They are persisted on the board and survive every quiet-epoch reset, so a task STATE is nudged once.
+ */
+export const MAX_NUDGE_DEDUPE_KEYS = 500;
 /** The gateway-issued id namespace (`todo-<seq>`); never valid for a caller-supplied NEW todo. */
 export const RESERVED_SYSTEM_TODO_ID_RE = /^todo-[0-9]+$/;
 
@@ -133,9 +139,9 @@ const wakePolicyFields = {
   notifyOnTerminal: z.boolean(),
   /** Extra silent nudge for `coordinator` mode; affects the Watchdog only, never a gate. */
   nudgeWhenIdle: z.boolean(),
-  /** Single quiet grace period; never shorter than one normal host turn. */
+  /** Single quiet grace period; never shorter than one normal host turn. Default: 15 minutes. */
   quietGraceMs: z.number().int().min(30_000).max(24 * 60 * 60 * 1000),
-  /** Maximum nudges inside one quiet epoch. */
+  /** Maximum nudges inside one quiet epoch. Default: one nudge (0 opts out). */
   maxNudges: z.number().int().min(0).max(10),
 };
 
@@ -144,8 +150,8 @@ export const todoWakePolicySchema = z.object({
   scope: wakePolicyFields.scope.default('on_each'),
   notifyOnTerminal: wakePolicyFields.notifyOnTerminal.default(true),
   nudgeWhenIdle: wakePolicyFields.nudgeWhenIdle.default(true),
-  quietGraceMs: wakePolicyFields.quietGraceMs.default(120_000),
-  maxNudges: wakePolicyFields.maxNudges.default(3),
+  quietGraceMs: wakePolicyFields.quietGraceMs.default(900_000),
+  maxNudges: wakePolicyFields.maxNudges.default(1),
 }).strict();
 export type TodoWakePolicy = z.infer<typeof todoWakePolicySchema>;
 
@@ -312,6 +318,12 @@ export interface AsyncTodoBoard {
   /** The Watchdog's durable quiet epoch and circuit state; never held only in process memory. */
   watchdog: AsyncTodoWatchdogState;
   /**
+   * Session-level idle heartbeat (opt-in and independent from {@link watchdog}). Absent on every board
+   * that never opted in, which is the disabled default. A heartbeat is a gateway idle tick, never a
+   * business todo: it never adds an `items` row.
+   */
+  heartbeat?: AsyncTodoHeartbeat;
+  /**
    * `on_wave_all` settlements already woken, keyed by {@link todoWaveDedupeKey} → `settledAt`. A board
    * never re-wakes the same terminal set, while a member reaching a new terminal status produces a new
    * key and therefore a new wake (§4.2). Bounded to {@link MAX_WAVE_SETTLEMENTS} (earliest first).
@@ -330,8 +342,18 @@ export interface AsyncTodoBoard {
 export interface AsyncTodoWatchdogState {
   /** Advanced by REAL business activity only (todo write/delete/dispatch/review, bound Job status). */
   epoch: number;
+  /**
+   * The last REAL business activity (Job status/result, todo write, review). ONE of the quiet anchors:
+   * the gate uses `max(board.updatedAt, quietSince, lastOwnerWakeAt)` so a completion resets the wait
+   * even when the board's own `updatedAt` was not moved. A nudge NEVER writes it.
+   */
   quietSince?: string;
   lastNudgeAt?: string;
+  /**
+   * When the gateway last woke the owner with a terminal/owner notice. It is a quiet anchor too:
+   * the owner has just been woken, so a quiet nudge must wait a FULL quietGraceMs after that wake.
+   */
+  lastOwnerWakeAt?: string;
   nudgesInEpoch: number;
   lastSignature?: string;
   /**
@@ -341,8 +363,83 @@ export interface AsyncTodoWatchdogState {
    * budget (§4.4, Round 2 CR S1). Boards written before that field simply have no replayable slot.
    */
   nudgeSlots: Record<string, { boardRevision: number; generatedAt: string; textSha256: string; messageId?: string }>;
+  /**
+   * Persistent per-task nudge dedupe: `todoNudgeDedupeKey(todoId, jobId, resultRevision, resultDigest,
+   * readiness)` → the `generatedAt` of the nudge that covered it. NOT cleared by a quiet-epoch reset
+   * (only `epoch` counters/slots are): a task STATE is reminded at most once across epochs and
+   * restarts. Bounded to {@link MAX_NUDGE_DEDUPE_KEYS}.
+   */
+  nudgeDedupe?: Record<string, string>;
   /** A same-slot content conflict opened the breaker: no further nudge until a NEW epoch begins. */
   circuitOpen?: boolean;
+}
+
+// -------------------------------------------------------------------------------------------------
+// Session-level idle heartbeat (opt-in). It lives on the SAME board blob but is deliberately SEPARATE
+// from `watchdog`: a heartbeat never consumes `nudgesInEpoch`/`lastNudgeAt`, and a todo nudge never
+// consumes the heartbeat budget. It is the gateway's idle "are you still there?" tick, not a business
+// todo — no `items` row is ever created for it, and no `boardRevision`/`updatedAt`/SSE event is moved.
+// -------------------------------------------------------------------------------------------------
+
+/** 15 minutes — the same anchor as a todo quiet epoch, used when a heartbeat omits the field. */
+export const HEARTBEAT_DEFAULT_QUIET_GRACE_MS = 900_000;
+/** One idle heartbeat per window by default. */
+export const HEARTBEAT_DEFAULT_MAX_NUDGES = 1;
+/** Cadence/window length; when it elapses the budget window advances. Defaults to the quiet grace. */
+export const HEARTBEAT_DEFAULT_INTERVAL_MS = 900_000;
+/** Minimum meaningful quiet/cadence duration: never shorter than one normal host turn. */
+export const HEARTBEAT_MIN_MS = 30_000;
+export const HEARTBEAT_MAX_MS = 24 * 60 * 60 * 1000;
+export const HEARTBEAT_MAX_NUDGES_LIMIT = 10;
+/** Persistent heartbeat dedupe keys; beyond this the earliest `generatedAt` is evicted first. */
+export const MAX_HEARTBEAT_DEDUPE_KEYS = 200;
+
+const heartbeatMs = z.number().int().min(HEARTBEAT_MIN_MS).max(HEARTBEAT_MAX_MS);
+
+/** The opt-in heartbeat configuration. `enabled` is explicit; an absent config means OFF. */
+export const heartbeatConfigSchema = z.object({
+  enabled: z.boolean(),
+  quietGraceMs: heartbeatMs.optional(),
+  maxNudges: z.number().int().min(0).max(HEARTBEAT_MAX_NUDGES_LIMIT).optional(),
+  intervalMs: heartbeatMs.optional(),
+}).strict();
+export type AsyncTodoHeartbeatConfig = z.infer<typeof heartbeatConfigSchema>;
+
+/** The RESOLVED config: every optional field has a concrete value. */
+export interface ResolvedHeartbeatConfig {
+  enabled: boolean;
+  quietGraceMs: number;
+  maxNudges: number;
+  intervalMs: number;
+}
+
+/**
+ * Durable, independent heartbeat state/budget. It shares NO field with {@link AsyncTodoWatchdogState}:
+ * the only coupling is a READ of `watchdog.lastOwnerWakeAt` for owner cooldown.
+ */
+export interface AsyncTodoHeartbeatState {
+  /** Start of the current budget window; also the base of the first idle-quiet wait. */
+  windowStart: string;
+  /** Last heartbeat nudge; together with `windowStart` it anchors the quiet/cadence gate. */
+  lastNudgeAt?: string;
+  /** Nudges spent in the current window; reset only by a new window or a fresh configuration. */
+  nudgesInWindow: number;
+  /** Dedupe key → the `generatedAt` of the heartbeat that covered it. Survives window resets. */
+  nudgeDedupe?: Record<string, string>;
+  /** A content/messageId conflict opened the breaker; no heartbeat until the window advances. */
+  circuitOpen?: boolean;
+}
+
+/** The board's heartbeat envelope. Both fields are optional, so old boards keep their exact bytes. */
+export interface AsyncTodoHeartbeat {
+  config: AsyncTodoHeartbeatConfig;
+  state?: AsyncTodoHeartbeatState;
+}
+
+/** Read-only view returned to the gateway: resolved config plus a clone of the current state. */
+export interface AsyncTodoHeartbeatView {
+  config: ResolvedHeartbeatConfig;
+  state?: AsyncTodoHeartbeatState;
 }
 
 export interface TodoSnapshotItem {
@@ -378,21 +475,56 @@ export interface TodoSnapshot {
 export interface TodoJobFacts {
   jobId: string;
   executionStatus: ExecutionStatus;
+  submissionStatus?: SubmissionStatus;
+  unresolvedAttemptIds?: string[];
+  awaitingOptions?: true;
   currentStepId?: string;
   steps?: ReadonlyArray<{ stepId: string; status: StepStatus }>;
   /** Present only for a vertical queue aggregate delivery; projected live, never persisted on the board. */
   queueDelivery?: QueueDeliveryBinding;
+  /**
+   * The CURRENT result identity of this Job: the aggregate queue delivery's revision/digest when it
+   * exists, otherwise the current attempt's result. Used only by the Watchdog's per-task nudge dedupe
+   * key; absent when the round has not produced a result yet.
+   */
+  resultRevision?: string;
+  resultDigest?: string;
 }
 export type TodoJobLookup = (jobId: string) => TodoJobFacts | undefined;
 
-/** Build the facts a projection needs from a real ledger job (no clone, no write). */
-export function todoJobFactsOf(job: Pick<LedgerJob, 'jobId' | 'executionStatus' | 'currentStepId' | 'steps' | 'queueDelivery'>): TodoJobFacts {
+/**
+ * Build the facts a projection needs from a real ledger job (no clone, no write).
+ *
+ * The optional `result` is the current attempt's result; callers that only have the Job (the pre-P0
+ * call sites) simply omit it, and the result identity stays unknown rather than fabricated.
+ */
+export function todoJobFactsOf(
+  job: Pick<LedgerJob, 'jobId' | 'executionStatus' | 'currentStepId' | 'steps' | 'queueDelivery' | 'unresolvedAttemptIds'>,
+  result?: { resultRevision?: string; resultDigest?: string },
+  currentAttempt?: Pick<LedgerAttempt, 'submissionStatus' | 'executionStatus' | 'backendRunRef'>,
+  projectionHints?: ExecutionProjectionHints,
+): TodoJobFacts {
+  const queueDelivery = job.queueDelivery;
+  const resultRevision = queueDelivery?.resultRevision ?? result?.resultRevision;
+  const resultDigest = queueDelivery?.resultDigest ?? result?.resultDigest;
+  const projected = currentAttempt
+    ? projectExecutionFields(
+      { jobId: job.jobId, executionStatus: job.executionStatus, unresolvedAttemptIds: job.unresolvedAttemptIds ?? [] },
+      currentAttempt as LedgerAttempt,
+      projectionHints,
+    )
+    : undefined;
   return {
     jobId: job.jobId,
     executionStatus: job.executionStatus,
+    ...(projected?.submissionStatus !== undefined ? { submissionStatus: projected.submissionStatus } : {}),
+    ...(projected?.unresolvedAttemptIds !== undefined ? { unresolvedAttemptIds: projected.unresolvedAttemptIds } : {}),
+    ...(projected?.awaitingOptions ? { awaitingOptions: true as const } : {}),
     ...(job.currentStepId !== undefined ? { currentStepId: job.currentStepId } : {}),
     ...(job.steps?.length ? { steps: job.steps.map(step => ({ stepId: step.stepId, status: step.status })) } : {}),
-    ...(job.queueDelivery !== undefined ? { queueDelivery: job.queueDelivery } : {}),
+    ...(queueDelivery !== undefined ? { queueDelivery } : {}),
+    ...(resultRevision !== undefined ? { resultRevision } : {}),
+    ...(resultDigest !== undefined ? { resultDigest } : {}),
   };
 }
 
@@ -940,6 +1072,35 @@ export function computeTodoCandidateSignature(board: AsyncTodoBoard, jobLookup: 
   return createHash('sha256').update(rows.join('\n')).digest('hex');
 }
 
+/**
+ * The persisted per-task nudge dedupe key (§4.4). The tuple is EXACTLY
+ * `(todoId, jobId, resultRevision, resultDigest, readiness)`: a new bound Job, a new result version or a
+ * readiness change is a genuinely new state and may be reminded again; the same tuple is reminded once
+ * ever, across quiet epochs, restarts and `nudgeWhenIdle` re-earms. Hashing keeps the persisted map
+ * bounded and makes the tuple unambiguous.
+ */
+export function todoNudgeDedupeKey(input: {
+  todoId: string; jobId?: string; resultRevision?: string; resultDigest?: string; readiness: string;
+}): string {
+  return createHash('sha256').update(JSON.stringify([
+    input.todoId, input.jobId ?? '', input.resultRevision ?? '', input.resultDigest ?? '', input.readiness,
+  ])).digest('hex');
+}
+
+/**
+ * The quiet anchor the Watchdog measures `quietGraceMs` from: the newest of the board's own last
+ * change, the last REAL business activity (`watchdog.quietSince` — a bound Job completion/result change
+ * does NOT move `board.updatedAt`) and the last owner wake (`watchdog.lastOwnerWakeAt`). Missing values
+ * are ignored. The Watchdog's own nudge write-back is in none of these fields, so it can never refresh
+ * the clock it reads.
+ */
+export function asyncTodoQuietAnchor(board: Pick<AsyncTodoBoard, 'updatedAt' | 'watchdog'>): number {
+  const values = [board.updatedAt, board.watchdog.quietSince, board.watchdog.lastOwnerWakeAt]
+    .map(value => (value === undefined ? Number.NaN : Date.parse(value)))
+    .filter(value => Number.isFinite(value));
+  return values.length ? Math.max(...values) : Number.NaN;
+}
+
 /** The composite key that fixes ONE nudge slot inside one quiet epoch (`${epoch}:${nudgeIndex}`). */
 export function asyncTodoNudgeSlotKey(epoch: number, nudgeIndex: number): string {
   return `${epoch}:${nudgeIndex}`;
@@ -961,4 +1122,50 @@ export function asyncTodoNudgeMessageId(sourceId: string, originSessionId: strin
 export function asyncTodoWaveMessageId(sourceId: string, originSessionId: string, dedupeKey: string): string {
   const digest = createHash('sha256').update([sourceId, originSessionId, 'wave', dedupeKey].join('\n')).digest('hex');
   return `async-todo:${digest}`;
+}
+
+/**
+ * Resolve a heartbeat config to concrete values. An absent OR INVALID config resolves to DISABLED:
+ * a hand-edited or older board with a malformed heartbeat envelope must never accidentally enable
+ * nudges, and a read path must never throw on data the gateway did not write.
+ */
+export function resolveHeartbeatConfig(config: AsyncTodoHeartbeatConfig | undefined): ResolvedHeartbeatConfig {
+  const disabled: ResolvedHeartbeatConfig = {
+    enabled: false,
+    quietGraceMs: HEARTBEAT_DEFAULT_QUIET_GRACE_MS,
+    maxNudges: HEARTBEAT_DEFAULT_MAX_NUDGES,
+    intervalMs: HEARTBEAT_DEFAULT_INTERVAL_MS,
+  };
+  const parsed = config === undefined ? undefined : heartbeatConfigSchema.safeParse(config);
+  if (!parsed?.success || !parsed.data.enabled) return disabled;
+  const value = parsed.data;
+  const quietGraceMs = value.quietGraceMs ?? HEARTBEAT_DEFAULT_QUIET_GRACE_MS;
+  // A budget window shorter than the required quiet can never accumulate enough silence: each
+  // window advance would re-anchor the quiet gate and throttle forever. Clamp (do not reject) so
+  // independently legal config values still produce a working heartbeat; the default equal case
+  // and every quietGraceMs < intervalMs config are unchanged.
+  const intervalMs = Math.max(value.intervalMs ?? HEARTBEAT_DEFAULT_INTERVAL_MS, quietGraceMs);
+  return {
+    enabled: true,
+    quietGraceMs,
+    maxNudges: value.maxNudges ?? HEARTBEAT_DEFAULT_MAX_NUDGES,
+    intervalMs,
+  };
+}
+
+/**
+ * The idle anchor a heartbeat measures `quietGraceMs` from: the newest of the heartbeat window start,
+ * its own last nudge, and the OWNER wake shared from the todo watchdog. The read of `ownerWakeAt` is
+ * the ONLY coupling to the watchdog; heartbeat code never writes that field.
+ */
+export function heartbeatQuietAnchor(state: AsyncTodoHeartbeatState, ownerWakeAt: string | undefined): number {
+  const values = [state.windowStart, state.lastNudgeAt, ownerWakeAt]
+    .map(value => (value === undefined ? Number.NaN : Date.parse(value)))
+    .filter(value => Number.isFinite(value));
+  return values.length ? Math.max(...values) : Number.NaN;
+}
+
+/** A stable dedupe key a gateway can use for one logical idle-heartbeat reason. */
+export function heartbeatDedupeKey(reason: string, dedupeId = ''): string {
+  return createHash('sha256').update(JSON.stringify([reason, dedupeId])).digest('hex');
 }
