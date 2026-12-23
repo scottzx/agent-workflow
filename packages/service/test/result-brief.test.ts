@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
-import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -159,4 +159,159 @@ test('multiple text artifacts are aggregated deterministically with observable w
   assert.deepEqual(out.meta.textArtifactPaths, ['first.md', 'second.txt', 'missing.md']);
   assert.ok(out.meta.warnings?.includes('multi_text_artifacts:3'));
   assert.ok(out.meta.warnings?.includes('artifact_unreadable:missing.md'));
+});
+
+test('M1: real 0.12.15 contract resolves symlinked package.json without --version and parses nested summary.text', async t => {
+  resetSessionReaderVersionCache();
+  const dir = await mkdtemp(join(tmpdir(), 'result-brief-01215-'));
+  t.after(async () => { await rm(dir, { recursive: true, force: true }); });
+  const pkgRoot = join(dir, 'pkg');
+  const binDir = join(pkgRoot, 'dist', 'bin');
+  const linkDir = join(dir, 'bin');
+  await mkdir(binDir, { recursive: true });
+  await mkdir(linkDir, { recursive: true });
+  await writeFile(join(pkgRoot, 'package.json'), JSON.stringify({ name: '@1agents/session-reader', version: '0.12.15' }), 'utf8');
+  const realBin = join(binDir, '1session.js');
+  const script = `#!/usr/bin/env node
+if (process.argv[2] === '--version') process.exit(1);
+if (process.argv[2] === 'summarize') {
+  console.log(JSON.stringify({ ok: true, summary: { text: '来自 0.12.15 嵌套 summary.text 的完成摘要。' } }));
+  process.exit(0);
+}
+process.exit(2);
+`;
+  await writeFile(realBin, script, 'utf8');
+  await chmod(realBin, 0o755);
+  const linkPath = join(linkDir, '1session');
+  await symlink(realBin, linkPath);
+  t.after(() => resetSessionReaderVersionCache(linkPath));
+
+  const out = generateResultBrief({
+    executionStatus: 'completed',
+    resultSummary: '不应使用兜底。',
+    sessionId: 'session-01215',
+    sessionReaderExecutable: linkPath,
+  });
+  assert.equal(out.meta.source, 'summarize');
+  assert.equal(out.meta.sessionReaderVersion, '0.12.15');
+  assert.equal(out.resultBrief, '来自 0.12.15 嵌套 summary.text 的完成摘要。');
+
+  // Unrelated package.json with another name must never be mistaken for @1agents/session-reader.
+  const wrongPkg = join(dir, 'wrong');
+  await mkdir(join(wrongPkg, 'bin'), { recursive: true });
+  await writeFile(join(wrongPkg, 'package.json'), JSON.stringify({ name: '@other/pkg', version: '9.9.9' }), 'utf8');
+  const wrongBin = join(wrongPkg, 'bin', '1session');
+  await writeFile(wrongBin, '#!/bin/sh\nexit 1\n', 'utf8');
+  await chmod(wrongBin, 0o755);
+  t.after(() => resetSessionReaderVersionCache(wrongBin));
+  const wrongOut = generateResultBrief({
+    executionStatus: 'completed',
+    resultSummary: '未误认版本。',
+    sessionId: 'session-wrong',
+    sessionReaderExecutable: wrongBin,
+  });
+  assert.equal(wrongOut.meta.source, 'fallback');
+  assert.equal(wrongOut.meta.sessionReaderVersion, undefined);
+});
+
+test('M2: non-completed terminal states skip summarize and never emit 完成 placeholder or override failure text', async t => {
+  resetSessionReaderVersionCache();
+  const dir = await mkdtemp(join(tmpdir(), 'result-brief-noncompleted-'));
+  t.after(async () => { await rm(dir, { recursive: true, force: true }); });
+  const marker = join(dir, 'summarize-called');
+  const bin = join(dir, '1session');
+  await writeFile(bin, `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "1session 0.12.15"; exit 0; fi
+if [ "$1" = "summarize" ]; then echo called > "${marker}"; echo '{"summary":{"text":"should not be called"}}'; exit 0; fi
+exit 1
+`, 'utf8');
+  await chmod(bin, 0o755);
+  t.after(() => resetSessionReaderVersionCache(bin));
+
+  const failed = generateResultBrief({ executionStatus: 'failed', sessionId: 'sess-fail', sessionReaderExecutable: bin });
+  const canceled = generateResultBrief({ executionStatus: 'canceled', sessionId: 'sess-cancel', sessionReaderExecutable: bin });
+  const rejected = generateResultBrief({ executionStatus: 'rejected', sessionId: 'sess-reject', sessionReaderExecutable: bin });
+  assert.equal(failed.meta.source, 'fallback');
+  assert.ok(failed.meta.warnings?.includes('summarize_skipped_non_completed'));
+  assert.match(failed.resultBrief, /已失败/);
+  assert.doesNotMatch(failed.resultBrief, /已完成/);
+  assert.match(canceled.resultBrief, /已取消/);
+  assert.doesNotMatch(canceled.resultBrief, /已完成/);
+  assert.match(rejected.resultBrief, /被拒绝/);
+  assert.doesNotMatch(rejected.resultBrief, /已完成/);
+  await assert.rejects(() => readFile(marker, 'utf8'));
+
+  const failedNotice = formatNotice({
+    ...baseNotice,
+    state: 'TASK_STATE_FAILED',
+    result: '原始失败说明',
+    resultBrief: '不应覆盖失败原因的 brief',
+  });
+  assert.ok(failedNotice.includes('原始失败说明'));
+  assert.ok(!failedNotice.includes('不应覆盖失败原因的 brief'));
+});
+
+test('M3: readBoundedTextFile enforces strict realpath cwd boundary and refuses missing cwd, prefix bypass, and symlinks', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'result-brief-boundary-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const allowed = join(dir, 'packages', 'servic');
+  const siblingPrefix = join(dir, 'packages', 'service');
+  const outside = join(dir, 'outside');
+  await mkdir(allowed, { recursive: true });
+  await mkdir(siblingPrefix, { recursive: true });
+  await mkdir(outside, { recursive: true });
+  await writeFile(join(siblingPrefix, 'report.md'), 'PREFIX_LEAK_SECRET', 'utf8');
+  await writeFile(join(outside, 'secret.md'), 'SYMLINK_LEAK_SECRET', 'utf8');
+  await symlink(join(outside, 'secret.md'), join(allowed, 'escape.md'));
+  await writeFile(join(allowed, 'ok.md'), 'ALLOWED_REPORT_TEXT', 'utf8');
+
+  const noCwd = generateResultBrief({
+    resultArtifacts: [{ path: join(allowed, 'ok.md'), mediaType: 'text/markdown' }],
+    resultSummary: 'NO_CWD_FALLBACK',
+    sessionReaderExecutable: '/definitely/missing/1session',
+  });
+  assert.equal(noCwd.resultBrief, 'NO_CWD_FALLBACK');
+  assert.ok(noCwd.meta.warnings?.includes(`artifact_unreadable:${join(allowed, 'ok.md')}`));
+
+  const escaped = generateResultBrief({
+    cwd: allowed,
+    resultArtifacts: [
+      { path: join(siblingPrefix, 'report.md'), mediaType: 'text/markdown' },
+      { path: 'escape.md', mediaType: 'text/markdown' },
+      { path: 'ok.md', mediaType: 'text/markdown' },
+    ],
+    resultSummary: 'FALLBACK',
+    sessionReaderExecutable: '/definitely/missing/1session',
+  });
+  assert.equal(escaped.resultBrief, 'ALLOWED_REPORT_TEXT');
+  assert.ok(!escaped.resultBrief.includes('PREFIX_LEAK_SECRET'));
+  assert.ok(!escaped.resultBrief.includes('SYMLINK_LEAK_SECRET'));
+});
+
+test('S2/S3/S4: excludes binary final-report.pdf, preserves emoji surrogate pairs, and sanitizes sessionId line', () => {
+  const paths = collectTextArtifactPaths({
+    resultArtifacts: [
+      { path: 'final-report.pdf', mediaType: 'application/pdf' },
+      { path: 'final-report-no-mime.pdf' },
+      { path: 'summary.png', mediaType: 'image/png' },
+      { path: 'report.pptx' },
+      { path: 'final.bin', mediaType: 'application/octet-stream' },
+      { path: 'final-report.md', mediaType: 'text/markdown' },
+    ],
+    structuredResultRef: { pdf: 'final-report.pdf', md: 'notes/final.md' },
+  });
+  assert.deepEqual(paths, ['final-report.md', 'notes/final.md']);
+
+  const emojis = '😀'.repeat(10);
+  const clipped = boundedSentenceSummary(emojis, 8);
+  assert.ok(clipped.length <= 8);
+  assert.ok(clipped.endsWith('…'));
+  assert.doesNotMatch(clipped, /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u);
+
+  const rawSessionId = `sess-1\ninjected=${'x'.repeat(300)}`;
+  const noticeText = formatNotice({ ...baseNotice, sessionId: rawSessionId });
+  const sessionLine = noticeText.split('\n').find(line => line.startsWith('sessionId='));
+  assert.ok(sessionLine);
+  assert.ok(!sessionLine.includes('\n'));
+  assert.ok(sessionLine.length <= 'sessionId='.length + 200);
 });

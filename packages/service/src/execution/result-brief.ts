@@ -12,9 +12,13 @@
  */
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { readFileSync, statSync } from 'node:fs';
-import { isAbsolute, resolve } from 'node:path';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { safeErrorText } from '../safe-error-summary.js';
+
+const require = createRequire(import.meta.url);
+const SESSION_READER_PACKAGE = '@1agents/session-reader';
 
 export const RESULT_BRIEF_MAX_CHARS = 500;
 export const SUMMARIZE_MIN_SESSION_READER = '0.12.15';
@@ -33,6 +37,7 @@ export interface ResultBriefMeta {
 
 export interface ResultBriefInput {
   cwd?: string;
+  executionStatus?: string;
   resultSummary?: string;
   sessionId?: string;
   resultArtifacts?: unknown[];
@@ -72,22 +77,69 @@ export function summarizeCapable(version: string | undefined): boolean {
 /** One probe per executable per TTL: the gateway must not spawn a process per poll. */
 const versionCache = new Map<string, { version?: string; at: number }>();
 
+function readSessionReaderPackageVersion(pkgPath: string): string | undefined {
+  try {
+    const raw = JSON.parse(readFileSync(pkgPath, 'utf8')) as { name?: unknown; version?: unknown };
+    if (raw.name !== SESSION_READER_PACKAGE || typeof raw.version !== 'string') return undefined;
+    return parseSemverTriplet(raw.version) ? raw.version.trim() : undefined;
+  } catch { return undefined; }
+}
+
+/** Walk up from a resolved binary path to locate its owning `@1agents/session-reader` package.json. */
+function findSessionReaderVersionFromPath(executablePath: string): string | undefined {
+  let realPath: string;
+  try { realPath = realpathSync(executablePath); } catch { return undefined; }
+  let dir = dirname(realPath);
+  for (;;) {
+    const found = readSessionReaderPackageVersion(join(dir, 'package.json'));
+    if (found) return found;
+    const parent = dirname(dir);
+    if (parent === dir) return undefined;
+    dir = parent;
+  }
+}
+
+function findExecutableOnPath(name: string): string | undefined {
+  const pathEnv = process.env.PATH ?? '';
+  const exts = process.platform === 'win32' ? ['', '.cmd', '.exe', '.bat'] : [''];
+  for (const dir of pathEnv.split(delimiter)) {
+    if (!dir) continue;
+    for (const ext of exts) {
+      const candidate = join(dir, `${name}${ext}`);
+      try {
+        if (statSync(candidate).isFile()) return candidate;
+      } catch { /* continue scanning PATH */ }
+    }
+  }
+  return undefined;
+}
+
+function probeVersionFlag(exe: string): string | undefined {
+  try {
+    const stdout = execFileSync(exe, ['--version'], { timeout: VERSION_PROBE_TIMEOUT_MS, encoding: 'utf8' }).trim();
+    return /(\d+\.\d+\.\d+)/.exec(stdout)?.[1];
+  } catch { return undefined; }
+}
+
 export function resolveSessionReaderVersion(executable: string | undefined, current = Date.now()): string | undefined {
   if (!executable?.trim()) return undefined;
   const exe = executable.trim();
   const cached = versionCache.get(exe);
   if (cached && current - cached.at < VERSION_CACHE_TTL_MS) return cached.version;
   let version: string | undefined;
-  try {
-    const stdout = execFileSync(exe, ['--version'], { timeout: VERSION_PROBE_TIMEOUT_MS, encoding: 'utf8' }).trim();
-    version = /(\d+\.\d+\.\d+)/.exec(stdout)?.[1];
-  } catch { /* the reader may be missing or may not answer --version */ }
-  if (!version) {
-    try {
-      const pkg = resolve(exe.replace(/\/$/, ''), '..', 'package.json');
-      const raw = JSON.parse(readFileSync(pkg, 'utf8')) as { version?: string };
-      version = typeof raw.version === 'string' ? raw.version : undefined;
-    } catch { version = undefined; }
+  const hasPathSep = exe.includes('/') || exe.includes('\\');
+  if (hasPathSep) {
+    // Prefer real package metadata first: `@1agents/session-reader@0.12.15` has no `--version` flag.
+    version = findSessionReaderVersionFromPath(exe) ?? probeVersionFlag(exe);
+  } else {
+    const onPath = findExecutableOnPath(exe);
+    if (onPath) version = findSessionReaderVersionFromPath(onPath);
+    if (!version) version = probeVersionFlag(exe);
+    if (!version && exe === '1session') {
+      try {
+        version = readSessionReaderPackageVersion(require.resolve(`${SESSION_READER_PACKAGE}/package.json`));
+      } catch { version = undefined; }
+    }
   }
   versionCache.set(exe, { version, at: current });
   return version;
@@ -101,22 +153,46 @@ export function resetSessionReaderVersionCache(executable?: string): void {
 
 const sentenceEnd = /[。！？.!?…]\s*/gu;
 
-/** ≤ maxChars UTF-16 units, ending on a sentence boundary when possible (never half a CJK sentence mid-clause). */
+function trimTrailingHighSurrogate(value: string): string {
+  if (!value.length) return value;
+  const last = value.charCodeAt(value.length - 1);
+  return last >= 0xd800 && last <= 0xdbff ? value.slice(0, -1) : value;
+}
+
+/** ≤ maxChars UTF-16 units, ending on a sentence boundary when possible (never splitting surrogate pairs). */
 export function boundedSentenceSummary(text: string, maxChars = RESULT_BRIEF_MAX_CHARS): string {
   const cleaned = safeErrorText(text, 64 * 1024);
   if (!cleaned) return '';
   if (cleaned.length <= maxChars) return cleaned;
-  const slice = cleaned.slice(0, maxChars - 1);
+  const maxContent = Math.max(0, maxChars - 1);
+  const slice = trimTrailingHighSurrogate(cleaned.slice(0, maxContent));
   let lastEnd = -1;
   for (const match of slice.matchAll(sentenceEnd)) {
     const idx = match.index ?? -1;
     if (idx >= Math.floor(maxChars * 0.4)) lastEnd = idx + match[0].length;
   }
-  const cut = lastEnd > 0 && lastEnd <= maxChars - 1
+  const cut = trimTrailingHighSurrogate((lastEnd > 0 && lastEnd <= maxContent
     ? slice.slice(0, lastEnd).trimEnd()
-    : slice.trimEnd();
+    : slice.trimEnd()));
   const bounded = cut.endsWith('…') ? cut : `${cut}…`;
-  return bounded.length <= maxChars ? bounded : `${bounded.slice(0, maxChars - 1)}…`;
+  return bounded.length <= maxChars ? bounded : `${trimTrailingHighSurrogate(bounded.slice(0, maxContent))}…`;
+}
+
+const BINARY_MEDIA_TYPE_PREFIXES = [
+  'image/', 'audio/', 'video/', 'font/',
+  'application/pdf', 'application/octet-stream', 'application/zip', 'application/gzip',
+  'application/x-tar', 'application/x-7z-compressed', 'application/x-rar-compressed',
+  'application/vnd.openxmlformats-officedocument.', 'application/vnd.ms-',
+];
+
+const BINARY_ARTIFACT_EXT = /\.(pdf|png|jpe?g|gif|webp|bmp|ico|svgz?|mp[34]|mov|avi|mkv|wav|flac|zip|tar|gz|bz2|xz|7z|rar|pptx?|xlsx?|docx?|bin|exe|dll|so|dylib|wasm|woff2?|ttf|otf|sqlite3?|db)$/i;
+
+function isBinaryArtifact(path: string, mediaType: unknown): boolean {
+  if (typeof mediaType === 'string') {
+    const lower = mediaType.trim().toLowerCase();
+    if (BINARY_MEDIA_TYPE_PREFIXES.some(prefix => lower.startsWith(prefix))) return true;
+  }
+  return BINARY_ARTIFACT_EXT.test(path.trim());
 }
 
 function isTextMediaType(mediaType: unknown): boolean {
@@ -129,7 +205,7 @@ function isTextArtifactPath(path: string): boolean {
 
 /**
  * Collect the deterministic text-artifact paths of one attempt. Order is stable (host order first,
- * then the structured reference), duplicates collapse, and a binary artifact is never included.
+ * then the structured reference), duplicates collapse, and binary artifacts are always excluded.
  */
 export function collectTextArtifactPaths(input: {
   resultArtifacts?: unknown[];
@@ -147,26 +223,32 @@ export function collectTextArtifactPaths(input: {
   for (const raw of input.resultArtifacts ?? []) {
     const item = raw as { path?: unknown; mediaType?: unknown };
     if (typeof item.path !== 'string') continue;
+    if (isBinaryArtifact(item.path, item.mediaType)) continue;
     if (isTextMediaType(item.mediaType) || isTextArtifactPath(item.path)) push(item.path);
   }
-  if (typeof input.structuredResultRef === 'string') push(input.structuredResultRef);
-  else if (input.structuredResultRef && typeof input.structuredResultRef === 'object') {
+  if (typeof input.structuredResultRef === 'string') {
+    if (!isBinaryArtifact(input.structuredResultRef, undefined)) push(input.structuredResultRef);
+  } else if (input.structuredResultRef && typeof input.structuredResultRef === 'object') {
     for (const value of Object.values(input.structuredResultRef as Record<string, unknown>)) {
-      if (typeof value === 'string' && isTextArtifactPath(value)) push(value);
+      if (typeof value === 'string' && !isBinaryArtifact(value, undefined) && isTextArtifactPath(value)) push(value);
     }
   }
   return paths;
 }
 
 function readBoundedTextFile(cwd: string | undefined, relOrAbs: string, budget: { remaining: number }): string {
-  if (budget.remaining <= 0) return '';
-  const base = cwd ? resolve(cwd) : process.cwd();
-  const target = isAbsolute(relOrAbs) ? resolve(relOrAbs) : resolve(base, relOrAbs);
-  if (cwd && !target.startsWith(base)) return '';
+  if (budget.remaining <= 0 || !cwd?.trim()) return '';
+  let realBase: string;
+  try { realBase = realpathSync(resolve(cwd)); } catch { return ''; }
+  const candidate = isAbsolute(relOrAbs) ? resolve(relOrAbs) : resolve(realBase, relOrAbs);
+  let realTarget: string;
+  try { realTarget = realpathSync(candidate); } catch { return ''; }
+  const rel = relative(realBase, realTarget);
+  if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return '';
   try {
-    const stat = statSync(target);
+    const stat = statSync(realTarget);
     if (!stat.isFile() || stat.size > budget.remaining) return '';
-    const bytes = readFileSync(target);
+    const bytes = readFileSync(realTarget);
     budget.remaining -= bytes.byteLength;
     return bytes.toString('utf8').replace(/\u0000/g, '');
   } catch { return ''; }
@@ -188,11 +270,46 @@ function summarizeViaSessionReader(executable: string, sessionId: string, versio
   const raw = runSessionReaderText(executable, ['summarize', sessionId, '--json']);
   if (!raw.text) return { reason: raw.reason ?? 'summarize_failed' };
   try {
-    const parsed = JSON.parse(raw.text) as { brief?: string; summary?: string; text?: string; narrative?: string; markdown?: string };
-    const text = [parsed.brief, parsed.summary, parsed.text, parsed.narrative, parsed.markdown]
-      .find(value => typeof value === 'string' && value.trim());
+    const parsed = JSON.parse(raw.text) as {
+      brief?: unknown;
+      summary?: unknown;
+      text?: unknown;
+      narrative?: unknown;
+      markdown?: unknown;
+    };
+    const summaryObj = parsed.summary && typeof parsed.summary === 'object' && !Array.isArray(parsed.summary)
+      ? parsed.summary as { text?: unknown; brief?: unknown; summary?: unknown; narrative?: unknown; markdown?: unknown }
+      : undefined;
+    const text = [
+      parsed.brief,
+      parsed.summary,
+      summaryObj?.text,
+      summaryObj?.brief,
+      summaryObj?.summary,
+      summaryObj?.narrative,
+      summaryObj?.markdown,
+      parsed.text,
+      parsed.narrative,
+      parsed.markdown,
+    ].find((value): value is string => typeof value === 'string' && value.trim().length > 0);
     return text ? { text: text.trim() } : { reason: 'summarize_empty' };
   } catch { return { reason: 'summarize_invalid_json' }; }
+}
+
+function emptyBriefPlaceholder(executionStatus: string | undefined): string {
+  switch (executionStatus) {
+    case undefined:
+    case 'completed':
+      return '任务已完成，详细结果请通过 execution_get 查询。';
+    case 'failed':
+      return '任务已失败，详细状态请通过 execution_get 查询。';
+    case 'canceled':
+      return '任务已取消，详细状态请通过 execution_get 查询。';
+    case 'rejected':
+      return '任务已被拒绝，详细状态请通过 execution_get 查询。';
+    default:
+      return '任务已结束，详细状态请通过 execution_get 查询。';
+  }
 }
 
 /**
@@ -223,7 +340,10 @@ export function generateResultBrief(input: ResultBriefInput): ResultBriefOutput 
   const combinedArtifacts = artifactTexts.join('\n\n---\n\n');
   let text: string | undefined;
   let source: ResultBriefMeta['source'] = 'fallback';
-  if (input.sessionId?.trim() && /^[\w:.-]+$/.test(input.sessionId.trim())) {
+  const allowSummarize = input.executionStatus === undefined || input.executionStatus === 'completed';
+  if (!allowSummarize) {
+    warnings.push('summarize_skipped_non_completed');
+  } else if (input.sessionId?.trim() && /^[\w:.-]+$/.test(input.sessionId.trim())) {
     const fromReader = summarizeViaSessionReader(executable, input.sessionId.trim(), version ?? '0.0.0');
     if (fromReader.reason) warnings.push(fromReader.reason);
     if (fromReader.text) { text = fromReader.text; source = 'summarize'; }
@@ -238,7 +358,7 @@ export function generateResultBrief(input: ResultBriefInput): ResultBriefOutput 
   const resultBrief = boundedSentenceSummary(text);
   if (!resultBrief) {
     return {
-      resultBrief: '任务已完成，详细结果请通过 execution_get 查询。',
+      resultBrief: emptyBriefPlaceholder(input.executionStatus),
       meta: { source: 'fallback', frozenAt: now, ...(version ? { sessionReaderVersion: version } : {}), warnings: [...warnings, 'empty_source'] },
     };
   }

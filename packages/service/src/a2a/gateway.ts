@@ -24,7 +24,7 @@ import { A2AAutomation, automationConfigSchema, createAutomationServer } from '.
 import { sessionHostSchema } from './session-hosts.js';
 import { formatSessionMessageMetadata, messagePreview, isReservedMessageId, RESERVED_MESSAGE_ID_PREFIXES, SessionDelivery, sessionBindSchema, sessionCapabilityDeclareSchema, sessionCapabilityGetSchema, sessionOriginSchema, sessionSendSchema, sessionMessageSchema, sessionResolveSchema, sessionHostMigrateSchema } from './session-delivery.js';
 import { messageCorrelationSchema, normalizeCorrelation, SESSION_DELIVERY_MODES, type MessageCorrelation } from './session-hosts.js';
-import { artifactLinks, attemptFailureNoticeResult, buildAttemptFailureContext, formatExecutionNoticeText, formatNotice, formatNoticeSummary, formatProcessRequestNotice, formatProcessRequestSummary, formatSubscriberNotice, formatSubscriberNoticeSummary, formatTodoSnapshotBlock, type RemoteAgentNotice, type SubscriberNotice } from './notices.js';
+import { artifactLinks, attemptFailureNoticeResult, buildAttemptFailureContext, formatNotice, formatNoticeSummary, formatProcessRequestNotice, formatProcessRequestSummary, formatSubscriberNotice, formatSubscriberNoticeSummary, formatTodoSnapshotBlock, type RemoteAgentNotice, type SubscriberNotice } from './notices.js';
 import { generateResultBrief } from '../execution/result-brief.js';
 import { materializeSubscription, notificationListSchema, notificationSubscribeSchema, notificationSubscriptionSchema, notificationUnsubscribeSchema, notifySubscriptionInputSchema, subscriberMessageId, subscriberTargetKey, type NotificationSubscription, type NotifySubscriptionInput } from './notifications.js';
 import { a2aModelCatalogSchema } from './model-catalog.js';
@@ -6536,6 +6536,7 @@ export class RemoteAgentGateway {
     if (!ledgerTerminalStatuses.has(attempt.executionStatus)) return undefined;
     const { resultBrief, meta } = generateResultBrief({
       cwd: job.cwd,
+      executionStatus: attempt.executionStatus,
       resultSummary: observation.resultSummary,
       sessionId: job.sessionId ?? (typeof observation.backendSessionId === 'string' ? observation.backendSessionId : undefined),
       resultArtifacts: observation.resultArtifacts,
@@ -6596,7 +6597,7 @@ export class RemoteAgentGateway {
     const singleStepSnapshot = this.asyncTodoSnapshotForJob(job.originSessionId, job.ledgerJobId, ledgerStatusOfWireState(state));
     const meta = task.metadata?.['1agents'] as { sessionId?: unknown } | undefined;
     const sessionId = job.sessionId ?? (typeof meta?.sessionId === 'string' ? meta.sessionId : undefined);
-    const resultBrief = this.noticeResultBriefForJob(job);
+    const resultBrief = state === 'TASK_STATE_COMPLETED' ? this.noticeResultBriefForJob(job) : undefined;
     const notice: RemoteAgentNotice = { noticeId, originSessionId: job.originSessionId, remote: job.remote, taskId: job.taskId, contextId: job.contextId,
       cwd: job.cwd, agentPreset: job.agentPreset, title: job.title, state, result: reason ? `${reason}\n\n${resultText(task)}`.trim() : resultText(task),
       ...(job.ledgerJobId ? { jobId: job.ledgerJobId } : {}),

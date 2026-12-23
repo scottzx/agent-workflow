@@ -273,7 +273,7 @@ function completionBody(notice: RemoteAgentNotice): string {
       : '（正文较长，以上为节选；完整答复可通过 remote_agent_get 或 remote_agent_inbox 查询。）';
     return `${excerpt(text, 48 * 1024)}\n\n${pointer}`;
   }
-  const brief = notice.resultBrief?.trim();
+  const brief = notice.state === 'TASK_STATE_COMPLETED' ? notice.resultBrief?.trim() : undefined;
   if (brief) return brief;
   const text = notice.result.trim();
   if (!text) return '远端尚未提供答复正文，可查询任务详情。';
@@ -324,7 +324,7 @@ export function formatNotice(notice: RemoteAgentNotice): string {
     ...(notice.asyncTodoSnapshot ? ['', ...formatTodoSnapshotBlock(notice.asyncTodoSnapshot)] : []), '',
     ...(notice.jobId ? [`jobId=${notice.jobId}`] : []),
     ...(notice.attemptId ? [`attemptId=${notice.attemptId}`] : []),
-    ...(notice.sessionId ? [`sessionId=${notice.sessionId}`] : []),
+    ...(notice.sessionId ? [`sessionId=${oneLineText(notice.sessionId)}`] : []),
     ...(executionGetPointer(notice) ? [executionGetPointer(notice)!] : []),
     footer,
     '', '---', '任务定位信息：',
@@ -333,36 +333,9 @@ export function formatNotice(notice: RemoteAgentNotice): string {
       ...(notice.jobId ? { jobId: notice.jobId } : {}),
       ...(notice.attemptId ? { attemptId: notice.attemptId } : {}),
       ...(notice.sessionId ? { sessionId: notice.sessionId } : {}),
-      ...(notice.resultBrief ? { resultBrief: notice.resultBrief } : {}),
+      ...(notice.state === 'TASK_STATE_COMPLETED' && notice.resultBrief ? { resultBrief: notice.resultBrief } : {}),
       ...(notice.attemptFailure ? { attemptFailure: notice.attemptFailure } : {}),
       ...(failure ? { error: failure } : {}) }),
-  ].join('\n');
-}
-
-/** Bounded text for domain `execution_notices` rows. */
-export function formatExecutionNoticeText(input: {
-  originSessionId: string;
-  jobId: string;
-  attemptId: string;
-  executionStatus: string;
-  title?: string;
-  resultBrief?: string;
-  resultSummary?: string;
-}): string {
-  const body = input.resultBrief?.trim()
-    || boundedSentenceSummary(input.resultSummary ?? '', RESULT_BRIEF_MAX_CHARS)
-    || '任务状态已更新，详细回执请通过 execution_get 查询。';
-  return [
-    `[A2A执行通知] ${input.executionStatus}`,
-    ...(input.title ? [input.title] : []),
-    '',
-    body,
-    '',
-    `jobId=${input.jobId}`,
-    `attemptId=${input.attemptId}`,
-    `全文：请调用 execution_get ${JSON.stringify({ originSessionId: input.originSessionId, jobId: input.jobId })} 读取完整回执。`,
-    '',
-    '请通过 execution_inbox / execution_ack 处理通知；业务验收使用 execution_review，分别记录。',
   ].join('\n');
 }
 
