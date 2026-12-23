@@ -887,6 +887,8 @@ test('PRESET_UNSUPPORTED and headless MODEL_SELECTION_UNSUPPORTED surface host-a
   const presetTask = await submit(f.client, message('run acp', { metadata: { agentPreset: 'oneagents-acp-grok-build' } }));
   const presetFailed = await waitForTask(f.client, presetTask.id, TaskState.TASK_STATE_FAILED);
   assert.equal((presetFailed.metadata?.['1agents'] as { result: { validation: { code: string } } }).result.validation.code, 'PRESET_UNSUPPORTED');
+  assert.equal((presetFailed.metadata?.['1agents'] as { error: SafeError }).error.code, 'PRESET_UNSUPPORTED');
+  assert.equal((presetFailed.metadata?.['1agents'] as { error: SafeError }).error.message, 'Only the configured DSH headless composition is supported');
   const presetMsg = presetFailed.status?.message?.parts?.[0]?.content?.$case === 'text' ? presetFailed.status.message.parts[0].content.value : '';
   assert.equal(presetMsg, 'Only the configured DSH headless composition is supported');
   const presetHistory = (presetFailed.history ?? []).flatMap(item => item.parts.map(part => part.content?.$case === 'text' ? part.content.value : ''));
@@ -896,6 +898,8 @@ test('PRESET_UNSUPPORTED and headless MODEL_SELECTION_UNSUPPORTED surface host-a
   const scrubbedTask = await submit(f.client, message('run untrusted', { metadata: { agentPreset: 'oneagents-acp-codex' } }));
   const scrubbedFailed = await waitForTask(f.client, scrubbedTask.id, TaskState.TASK_STATE_FAILED);
   assert.equal((scrubbedFailed.metadata?.['1agents'] as { result: { validation: { code: string } } }).result.validation.code, 'PRESET_UNSUPPORTED');
+  assert.equal((scrubbedFailed.metadata?.['1agents'] as { error: SafeError }).error.code, 'PRESET_UNSUPPORTED');
+  assert.equal((scrubbedFailed.metadata?.['1agents'] as { error: SafeError }).error.message, 'The requested agent preset is not supported by this host.');
   const scrubbedMsg = scrubbedFailed.status?.message?.parts?.[0]?.content?.$case === 'text' ? scrubbedFailed.status.message.parts[0].content.value : '';
   assert.equal(scrubbedMsg, 'The requested agent preset is not supported by this host.');
   assert.ok(!scrubbedMsg.includes('secret'));
@@ -904,6 +908,128 @@ test('PRESET_UNSUPPORTED and headless MODEL_SELECTION_UNSUPPORTED surface host-a
   const modelTask = await submit(f.client, message('pick model', { metadata: { agentPreset: 'standard', provider: 'deepseek', model: 'deepseek-v4' } }));
   const modelFailed = await waitForTask(f.client, modelTask.id, TaskState.TASK_STATE_FAILED);
   assert.equal((modelFailed.metadata?.['1agents'] as { result: { validation: { code: string } } }).result.validation.code, 'MODEL_SELECTION_UNSUPPORTED');
+  assert.equal((modelFailed.metadata?.['1agents'] as { error: SafeError }).error.code, 'MODEL_SELECTION_UNSUPPORTED');
+  assert.equal((modelFailed.metadata?.['1agents'] as { error: SafeError }).error.message, 'Configure the model on the DSH headless profile');
   const modelMsg = modelFailed.status?.message?.parts?.[0]?.content?.$case === 'text' ? modelFailed.status.message.parts[0].content.value : '';
   assert.equal(modelMsg, 'Configure the model on the DSH headless profile');
+});
+
+test('UNKNOWN_MODEL_OR_GROUP preserves Unicode model names in structured error and scrubs untrusted text', { timeout: 10000 }, async t => {
+  class ModelRejectingBackend extends DeferredBackend {
+    mode: 'unicode' | 'untrusted' = 'unicode';
+    override async prepare(): Promise<A2ATarget> {
+      if (this.mode === 'unicode') {
+        throw Object.assign(
+          new Error('Unknown model or routing group: magpie/免费低能. Available: deepseek/deepseek-v4, group/daily-choice'),
+          { code: 'UNKNOWN_MODEL_OR_GROUP' },
+        );
+      }
+      throw Object.assign(
+        new Error('Unknown model or routing group: leaked secret token=SYNTHETIC_SECRET_CANARY'),
+        { code: 'UNKNOWN_MODEL_OR_GROUP' },
+      );
+    }
+  }
+  const backend = new ModelRejectingBackend();
+  const f = await fixture(t, { defaultAgentPreset: 'standard' }, backend);
+
+  const unicodeTask = await submit(f.client, message('run unicode model', {
+    metadata: { agentPreset: 'standard', provider: 'magpie', model: '免费低能' },
+  }));
+  const unicodeFailed = await waitForTask(f.client, unicodeTask.id, TaskState.TASK_STATE_FAILED);
+  const unicodeMeta = unicodeFailed.metadata?.['1agents'] as { error: SafeError; result: { validation: { code: string } } };
+  assert.equal(unicodeMeta.result.validation.code, 'UNKNOWN_MODEL_OR_GROUP');
+  assert.equal(unicodeMeta.error.code, 'UNKNOWN_MODEL_OR_GROUP');
+  assert.equal(unicodeMeta.error.message, 'Unknown model or routing group: magpie/免费低能. Available: deepseek/deepseek-v4, group/daily-choice');
+  const unicodeMsg = unicodeFailed.status?.message?.parts?.[0]?.content?.$case === 'text' ? unicodeFailed.status.message.parts[0].content.value : '';
+  assert.equal(unicodeMsg, unicodeMeta.error.message);
+
+  backend.mode = 'untrusted';
+  const untrustedTask = await submit(f.client, message('run untrusted model', {
+    metadata: { agentPreset: 'standard', provider: 'magpie', model: 'bad' },
+  }));
+  const untrustedFailed = await waitForTask(f.client, untrustedTask.id, TaskState.TASK_STATE_FAILED);
+  const untrustedMeta = untrustedFailed.metadata?.['1agents'] as { error: SafeError; result: { validation: { code: string } } };
+  assert.equal(untrustedMeta.result.validation.code, 'UNKNOWN_MODEL_OR_GROUP');
+  assert.equal(untrustedMeta.error.code, 'UNKNOWN_MODEL_OR_GROUP');
+  assert.equal(untrustedMeta.error.message, 'Unknown model or routing group.');
+  assert.ok(!JSON.stringify(untrustedFailed).includes('SYNTHETIC_SECRET_CANARY'));
+});
+
+test('late onCapacity slotView settlement never reverts a settled task back to working or submitted', { timeout: 10000 }, async t => {
+  const { A2ASessionExecutor } = await import('../src/a2a/executor.js');
+  const stateDirectory = await mkdtemp(join(tmpdir(), 'a2a-oncapacity-race-'));
+  t.after(() => rm(stateDirectory, { recursive: true, force: true }));
+  const store = new FileA2AStore(stateDirectory);
+  t.after(() => store.close());
+
+  type SlotView = { taskSlot: { limit: number; used: number }; processSlot: { limit: number; used: number; headWaitMs: number } };
+  const pendingSlotViews: Array<ReturnType<typeof deferred<SlotView>>> = [];
+  const baseCapacity = testCapacity(stateDirectory);
+  let capturedOnCapacity: ((pending: { code: 'CAPACITY_PENDING'; position: number; waitedMs: number } | undefined) => void) | undefined;
+
+  class RaceBackend implements A2ABackend {
+    async prepare(input: A2APrepareInput): Promise<A2ATarget> {
+      return { sessionId: input.sessionId ?? 'acp-race-session', cwd: input.cwd ?? '/tmp/a2a-project', agentPreset: input.agentPreset };
+    }
+    async run(_target: A2ATarget, _prompt: string, options: { onCapacity?: (pending: { code: 'CAPACITY_PENDING'; position: number; waitedMs: number } | undefined) => void }): Promise<A2ARunResult> {
+      capturedOnCapacity = options.onCapacity;
+      // Trigger both a pending and a ready onCapacity callback whose slotView() promises stay in flight
+      // until after the task has already published TASK_STATE_COMPLETED.
+      options.onCapacity?.({ code: 'CAPACITY_PENDING', position: 1, waitedMs: 120 });
+      options.onCapacity?.(undefined);
+      return { outcome: 'completed', text: 'finished fast' };
+    }
+  }
+
+  const executor = new A2ASessionExecutor(new RaceBackend(), store, {
+    capacity: baseCapacity,
+    defaultCwd: '/tmp/a2a-default',
+    defaultAgentPreset: 'oneagents-acp-agy2',
+  });
+  const capacity = Reflect.get(executor, 'capacity') as { slotView: () => Promise<SlotView> };
+  capacity.slotView = () => {
+    const gate = deferred<SlotView>();
+    pendingSlotViews.push(gate);
+    return gate.promise;
+  };
+
+  const publishedStates: TaskState[] = [];
+  const bus = {
+    publish(event: { kind?: string; data?: { status?: { state?: TaskState } } }) {
+      const state = event.data?.status?.state;
+      if (state !== undefined) publishedStates.push(state);
+    },
+    finished() {},
+  };
+
+  const contextId = `ctx-${randomUUID()}`;
+  const taskId = `task-${randomUUID()}`;
+  const req = message('run fast', { contextId, taskId, metadata: { agentPreset: 'oneagents-acp-agy2' } });
+  const context = {
+    taskId,
+    contextId,
+    userMessage: req.message!,
+    request: req,
+    context: new ServerCallContext({ user: { isAuthenticated: true, userName: 'tester' } }),
+  };
+
+  await executor.execute(context as never, bus as never);
+  assert.equal(publishedStates.at(-1), TaskState.TASK_STATE_COMPLETED);
+  assert.equal(pendingSlotViews.length, 2, 'both in-flight onCapacity slotView calls should have been initiated');
+
+  // Resolve the first and reject the second AFTER the task has already settled.
+  pendingSlotViews[0].resolve({
+    taskSlot: { limit: 4, used: 1 },
+    processSlot: { limit: 2, used: 1, headWaitMs: 0 },
+  });
+  pendingSlotViews[1].reject(new Error('late slotView failure'));
+  // Also invoke onCapacity synchronously after settlement.
+  capturedOnCapacity?.(undefined);
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setTimeout(resolve, 20));
+
+  assert.equal(publishedStates.at(-1), TaskState.TASK_STATE_COMPLETED, 'settled task must not revert to working or submitted');
+  assert.equal(publishedStates.filter(state => state === TaskState.TASK_STATE_WORKING).length, 0);
+  await executor.close();
 });

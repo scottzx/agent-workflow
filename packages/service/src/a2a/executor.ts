@@ -15,6 +15,7 @@ import { a2aResultContractSchema, A2AResultValidationError, createA2AResultMetad
   type A2AHostUsage, type A2AResultContract, type A2AResultMetadata } from './result-metadata.js';
 import { CapacityGovernor, CapacityError, type CapacityOptions, type CapacityLease } from '../capacity.js';
 import { CapacityQueue } from '../capacity-queue.js';
+import { safeErrorCode, safeErrorText } from '../safe-error-summary.js';
 
 const FAILURE_MESSAGES: Record<NonNullable<A2ARunResult['failureReason']>, string> = {
   'missing-final-answer': 'DSH completed the task without a final answer; ACP final-answer metadata contained no final output',
@@ -26,6 +27,14 @@ const FAILURE_MESSAGES: Record<NonNullable<A2ARunResult['failureReason']>, strin
   aborted: 'DSH task execution was canceled',
   interrupted: 'DSH task execution was interrupted',
 };
+
+const settledStates = new Set<TaskState>([
+  TaskState.TASK_STATE_COMPLETED,
+  TaskState.TASK_STATE_FAILED,
+  TaskState.TASK_STATE_CANCELED,
+  TaskState.TASK_STATE_REJECTED,
+  TaskState.TASK_STATE_INPUT_REQUIRED,
+]);
 
 export interface A2AExecutionOptions {
   /** Trusted host policy. All A2A executions are automatic; request metadata cannot override it. */
@@ -58,16 +67,20 @@ class RoleSkillLoadingError extends Error {
 
 const sessionFailureCodes = new Set(['SESSION_NOT_FOUND', 'SESSION_DELETED', 'SESSION_CLOSED', 'SESSION_CONFLICT', 'SESSION_ATTACH_IN_PROGRESS', 'MODEL_UNAVAILABLE', 'MODEL_SELECTION_UNSUPPORTED', 'PRESET_UNSUPPORTED', 'UNKNOWN_MODEL_OR_GROUP', 'OPTION_UNAVAILABLE', 'OPTION_KIND_MISMATCH']);
 /** Host-authored model/preset failure text only. A mismatch keeps the static sentence and drops whatever else the error carried. */
-const MODEL_FAILURE_MESSAGE = /^(?:Unknown model or routing group: [A-Za-z0-9][A-Za-z0-9._:/@+-]*(?:\. Available: [A-Za-z0-9][A-Za-z0-9._:/@+-]*(?:, [A-Za-z0-9][A-Za-z0-9._:/@+-]*)*)?|The requested model is not in the DSH model catalog\.|DSH did not select [A-Za-z0-9][A-Za-z0-9._:/@+-]*|Configure the model on the DSH headless profile|provider and model apply only to standard presets|acpOptions apply only to oneagents-acp-\* presets|Only the configured DSH headless composition is supported)$/;
+const MODEL_FAILURE_MESSAGE = /^(?:Unknown model or routing group: [\p{L}\p{N}][\p{L}\p{N}._:/@+-]{0,127}(?:\. Available: [\p{L}\p{N}][\p{L}\p{N}._:/@+-]{0,127}(?:, [\p{L}\p{N}][\p{L}\p{N}._:/@+-]{0,127})*)?|The requested model is not in the DSH model catalog\.|DSH did not select [\p{L}\p{N}][\p{L}\p{N}._:/@+-]{0,127}|Configure the model on the DSH headless profile|provider and model apply only to standard presets|acpOptions apply only to oneagents-acp-\* presets|Only the configured DSH headless composition is supported)$/u;
 
 function modelFailureMessage(error: unknown, code: string | undefined): string | undefined {
   if (code !== 'UNKNOWN_MODEL_OR_GROUP' && code !== 'MODEL_UNAVAILABLE' && code !== 'MODEL_SELECTION_UNSUPPORTED' && code !== 'PRESET_UNSUPPORTED' && code !== 'OPTION_UNAVAILABLE' && code !== 'OPTION_KIND_MISMATCH') return undefined;
   const message = error && typeof error === 'object' && typeof (error as { message?: unknown }).message === 'string'
     ? (error as { message: string }).message : '';
   if (code === 'OPTION_UNAVAILABLE' || code === 'OPTION_KIND_MISMATCH') {
-    return message && !/\p{Cc}/u.test(message) && message.length <= 512 ? message : 'The requested ACP option is not advertised by this agent.';
+    const sanitized = message && !/\p{Cc}/u.test(message) && message.length <= 512 ? safeErrorText(message, 512) : '';
+    return sanitized || 'The requested ACP option is not advertised by this agent.';
   }
-  if (MODEL_FAILURE_MESSAGE.test(message)) return message;
+  if (MODEL_FAILURE_MESSAGE.test(message)) {
+    const sanitized = safeErrorText(message, 512);
+    if (sanitized) return sanitized;
+  }
   if (code === 'UNKNOWN_MODEL_OR_GROUP') return 'Unknown model or routing group.';
   if (code === 'MODEL_SELECTION_UNSUPPORTED') return 'provider and model apply only to standard presets';
   if (code === 'PRESET_UNSUPPORTED') return 'The requested agent preset is not supported by this host.';
@@ -285,12 +298,14 @@ export class A2ASessionExecutor implements AgentExecutor {
     const done = new Promise<void>(resolve => { finish = resolve; });
     this.active.set(context.taskId, { controller, done });
     let published = false;
+    let settled = false;
     let target: A2ATarget | undefined;
     let returnedError: SafeError | undefined;
     let returnedFailureMessage: string | undefined;
     const startedAt = new Date().toISOString();
     let resultContract: A2AResultContract | undefined;
     let resultMetadata: A2AResultMetadata | undefined;
+    let executionMeta: { jobId: string; attemptId: string; originSessionId?: string; traceId?: string } | undefined;
     /**
      * The host's authoritative usage for this turn, once resolved (PR-T2 S4, hardened in PR-T4 M2).
      *
@@ -312,11 +327,13 @@ export class A2ASessionExecutor implements AgentExecutor {
     // have several input-required turns, each with its own message identity.
     const requestId = a2aRequestId(context.taskId, context.userMessage.messageId);
     const status = (state: TaskState, text?: string, error?: SafeError, capacity?: { code: 'CAPACITY_PENDING'; position: number; waitedMs: number }, slots?: { taskSlot: { limit: number; used: number }; processSlot: { limit: number; used: number; headWaitMs: number } }): void => {
+      if (settledStates.has(state)) settled = true;
       bus.publish(AgentEvent.statusUpdate({ taskId: context.taskId, contextId: context.contextId,
         status: { state, timestamp: new Date().toISOString(), message: text ? Message.fromJSON({
           messageId: randomUUID(), role: 'ROLE_AGENT', contextId: context.contextId, taskId: context.taskId, parts: [{ text }],
-        }) : undefined }, metadata: target || error || resultMetadata || capacity || slots ? { '1agents': {
-          ...target, ...(resultMetadata ? { result: resultMetadata } : {}), ...(error ? { error } : {}),
+        }) : undefined }, metadata: target || error || resultMetadata || capacity || slots || executionMeta ? { '1agents': {
+          ...target, ...(executionMeta ? { execution: executionMeta } : {}),
+          ...(resultMetadata ? { result: resultMetadata } : {}), ...(error ? { error } : {}),
           ...(capacity ? { capacity } : {}),
           ...(slots ? { taskSlot: slots.taskSlot, processSlot: slots.processSlot } : {}),
         } } : undefined }));
@@ -327,7 +344,7 @@ export class A2ASessionExecutor implements AgentExecutor {
         status: { state: 'TASK_STATE_SUBMITTED', timestamp: new Date().toISOString(),
           ...(text ? { message: { messageId: randomUUID(), role: 'ROLE_AGENT', contextId: context.contextId,
             taskId: context.taskId, parts: [{ text }] } } : {}) },
-        metadata: { ...context.task?.metadata, '1agents': target ?? {} } });
+        metadata: { ...context.task?.metadata, '1agents': { ...(target ?? {}), ...(executionMeta ? { execution: executionMeta } : {}) } } });
       bus.publish(AgentEvent.task(task));
       published = true;
     };
@@ -359,6 +376,7 @@ export class A2ASessionExecutor implements AgentExecutor {
     try {
       const parsed = parseA2AInput(context.request, this.options);
       const { prompt, input } = parsed;
+      executionMeta = parsed.execution;
       resultContract = parsed.resultContract;
       // Only role loading needs early admission for potentially cold packages.
       // Ordinary clients retain the first Task's prepared session metadata.
@@ -443,13 +461,15 @@ export class A2ASessionExecutor implements AgentExecutor {
       // model using a memory observation taken before that work.
       await beforeStart();
       const onCapacity = (pending: { code: 'CAPACITY_PENDING'; position: number; waitedMs: number } | undefined): void => {
-        if (!target?.agentPreset?.startsWith('oneagents-acp-')) return;
+        if (settled || !target?.agentPreset?.startsWith('oneagents-acp-')) return;
         void this.capacity.slotView().then(slots => {
+          if (settled) return;
           if (pending) {
             submitted();
             status(TaskState.TASK_STATE_SUBMITTED, 'CAPACITY_PENDING', undefined, pending, slots);
           } else status(TaskState.TASK_STATE_WORKING, undefined, undefined, undefined, slots);
         }).catch(() => {
+          if (settled) return;
           if (pending) {
             submitted();
             status(TaskState.TASK_STATE_SUBMITTED, 'CAPACITY_PENDING', undefined, pending);
@@ -467,6 +487,7 @@ export class A2ASessionExecutor implements AgentExecutor {
         : undefined;
       const result = await this.backend.run(target, promptPrefix + prompt, { requestId, signal: controller.signal, beforeStart, onCapacity,
         ...(enrichedExecution ? { execution: enrichedExecution } : {}) });
+      settled = true;
       // M2: take the DIRECT sample the moment the turn returns, BEFORE the first metadata build.
       //
       // The build below can throw on its own (artifact validation, a preflight directory that moved),
@@ -512,17 +533,21 @@ export class A2ASessionExecutor implements AgentExecutor {
         ? toSafeError(returnedError, { origin: 'a2a', operationId: requestId }) : undefined;
       status(result.outcome === 'completed' ? TaskState.TASK_STATE_COMPLETED : result.outcome === 'input-required' ? TaskState.TASK_STATE_INPUT_REQUIRED : TaskState.TASK_STATE_FAILED, returnedFailureMessage ?? error?.message ?? result.detail, error);
     } catch (error) {
+      settled = true;
       if (error instanceof CapacityError) capacityFailure = error;
       if (!published) bus.publish(AgentEvent.task(Task.fromJSON({ id: context.taskId, contextId: context.contextId,
-        status: { state: 'TASK_STATE_SUBMITTED', timestamp: new Date().toISOString() } })));
+        status: { state: 'TASK_STATE_SUBMITTED', timestamp: new Date().toISOString() },
+        ...(executionMeta ? { metadata: { '1agents': { execution: executionMeta } } } : {}) })));
       const projected = controller.signal.aborted && returnedError ? returnedError : toSafeError(error, { origin: 'a2a', operationId: requestId });
       const cancellationOnly = controller.signal.aborted && !returnedError && error === controller.signal.reason;
       const safe = toSafeError(cancellationOnly ? new DOMException('A2A task canceled', 'AbortError') : projected, {
         origin: 'a2a', operationId: requestId, outcomeUnknown: projected.outcomeUnknown,
       });
+      const modelCode = sessionFailureCode(error);
+      const validationCode = capacityFailure?.code ?? modelCode ?? (error instanceof A2AResultValidationError ? error.code : error instanceof RoleSkillLoadingError ? 'role-skills-unavailable' : undefined);
       resultMetadata = await createA2AResultMetadata({ taskId: context.taskId, contextId: context.contextId,
         requestId, startedAt, outcome: controller.signal.aborted ? 'canceled' : 'failed', target, contract: resultContract,
-        validationCode: capacityFailure?.code ?? sessionFailureCode(error) ?? (error instanceof A2AResultValidationError ? error.code : error instanceof RoleSkillLoadingError ? 'role-skills-unavailable' : undefined),
+        validationCode,
         ...(error instanceof A2APreflightError ? { preflight: error.report } : {}),
         // S4: the success path already consumed the host's usage sample. Rebuilding metadata here must
         // pass it back explicitly — the slot is empty by now, so omitting it would silently drop a
@@ -530,9 +555,23 @@ export class A2ASessionExecutor implements AgentExecutor {
         ...(hostUsage ? { usage: hostUsage } : {}) });
       try { await saveA2AResultMetadata(resultMetadata, target); }
       catch { resultMetadata.validation = { status: 'failed', code: 'result-record-write-failed' }; delete resultMetadata.recordPath; }
-      const modelCode = sessionFailureCode(error);
-      status(controller.signal.aborted ? TaskState.TASK_STATE_CANCELED : TaskState.TASK_STATE_FAILED, capacityFailure?.message ?? modelFailureMessage(error, modelCode) ?? returnedFailureMessage ?? safe.message, safe);
+      const failureMessage = cancellationOnly
+        ? undefined
+        : (capacityFailure?.message ?? modelFailureMessage(error, modelCode) ?? returnedFailureMessage);
+      const publishedCode = !cancellationOnly && !safe.code ? safeErrorCode(validationCode) : undefined;
+      const publishedMessage = failureMessage ? safeErrorText(failureMessage, 512) : undefined;
+      const publishedError: SafeError = {
+        ...safe,
+        ...(publishedCode ? { code: publishedCode } : {}),
+        ...(publishedMessage && (!safe.message || safe.message === 'ACP execution failed.') ? { message: publishedMessage } : {}),
+      };
+      status(
+        controller.signal.aborted ? TaskState.TASK_STATE_CANCELED : TaskState.TASK_STATE_FAILED,
+        publishedMessage ?? safe.message,
+        publishedError,
+      );
     } finally {
+      settled = true;
       // Release failures retain the durable reservation and cannot strand close().
       try { await capacityLease?.release(); }
       catch { console.warn('ACP task capacity reservation could not be released'); }
@@ -552,7 +591,7 @@ export class A2ASessionExecutor implements AgentExecutor {
       catch { result.validation = { status: 'failed', code: 'result-record-write-failed' }; delete result.recordPath; }
       bus.publish(AgentEvent.statusUpdate({ taskId, contextId: pending.contextId,
         status: { state: TaskState.TASK_STATE_CANCELED, timestamp: result.finishedAt, message: undefined },
-        metadata: { '1agents': { ...pending.target, result } } }));
+        metadata: { '1agents': { ...pending.target, ...(pending.execution ? { execution: pending.execution } : {}), result } } }));
       if (pending.execution?.jobId) {
         try { await this.backend.onJobTerminal?.(pending.execution.jobId, 'canceled', 'a2a_awaiting_input_canceled'); }
         catch { /* fail-open: cancellation already settled */ }

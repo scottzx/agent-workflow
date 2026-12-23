@@ -7,6 +7,16 @@ import { randomUUID } from 'node:crypto';
 import { lstat, readdir, readFile, realpath } from 'node:fs/promises';
 import { join, sep } from 'node:path';
 import { COORDINATOR_TOOLS, validateCoordinatorArguments, type CoordinatorToolName } from './coordinator-spec.js';
+import {
+  AWAITING_OPTIONS_CONTINUE_NEXT_STEP,
+  buildCoordinatorUnknownOutcome,
+  clearStableClientRequestId,
+  CoordinatorInvokeUnknown,
+  continueClientRequestScope,
+  dispatchClientRequestScope,
+  isAbortLikeError,
+  resolveStableClientRequestId,
+} from './coordinator-client-request.js';
 
 export interface CoordinatorGateway {
   invoke(method: string, params: Record<string, unknown>, options?: { bypassPollingGuard?: boolean }): Promise<unknown>;
@@ -39,6 +49,45 @@ function coach(ctx: CoordinatorContext) {
 
 function compact(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+async function invokeGatewayResilient(
+  gateway: CoordinatorGateway,
+  method: string,
+  params: Record<string, unknown>,
+  meta: { sessionId: string; scope: string; clientRequestId: string; jobId?: string },
+  options?: { bypassPollingGuard?: boolean },
+): Promise<unknown> {
+  try {
+    return await gateway.invoke(method, params, options);
+  } catch (error) {
+    if (!isAbortLikeError(error)) throw error;
+    const jobId = typeof params.jobId === 'string' ? params.jobId : undefined;
+    throw new CoordinatorInvokeUnknown(
+      buildCoordinatorUnknownOutcome({ clientRequestId: meta.clientRequestId, scope: meta.scope, ...(jobId ? { jobId } : {}) }),
+      error,
+    );
+  }
+}
+
+function enrichTaskDispatchResult(view: Record<string, unknown>, clientRequestId: string): Record<string, unknown> {
+  const jobId = typeof view.jobId === 'string' ? view.jobId : undefined;
+  const attemptId = typeof view.attemptId === 'string' ? view.attemptId : undefined;
+  const base = {
+    ...view,
+    clientRequestId,
+    ...(view.awaitingOptions === true ? { displayState: 'awaiting_options_confirmation' } : {}),
+  };
+  if (view.awaitingOptions === true && jobId) {
+    return {
+      ...base,
+      nextStep: { ...AWAITING_OPTIONS_CONTINUE_NEXT_STEP, jobId, ...(attemptId ? { attemptId } : {}) },
+    };
+  }
+  if (view.started === true) {
+    return { ...base, nextStep: ASYNC_TASK_NEXT_STEP_HINT };
+  }
+  return { ...base, nextStep: ASYNC_TASK_NEXT_STEP_HINT };
 }
 
 /**
@@ -140,17 +189,21 @@ async function todoList(gateway: CoordinatorGateway, ctx: CoordinatorContext, ar
 }
 
 async function todoUpdate(gateway: CoordinatorGateway, ctx: CoordinatorContext, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const scope = 'todo:update';
+  const clientRequestId = resolveStableClientRequestId(ctx.sessionId, scope, typeof args.clientRequestId === 'string' ? args.clientRequestId : undefined);
   const items = (Array.isArray(args.items) ? args.items : []).map(raw => {
     const item = compact(raw);
     return item.delete === true ? { todoId: item.todoId, delete: true } : item;
   });
-  const result = compact(await gateway.invoke('async_todo_upsert', {
+  const result = compact(await invokeGatewayResilient(gateway, 'async_todo_upsert', {
     originSessionId: ctx.sessionId, items,
     ...(args.expectedBoardRevision !== undefined ? { expectedBoardRevision: args.expectedBoardRevision } : {}),
-    clientRequestId: typeof args.clientRequestId === 'string' ? args.clientRequestId : `coordinator:${randomUUID()}`,
+    clientRequestId,
     decidedBy: coach(ctx),
-  }));
+  }, { sessionId: ctx.sessionId, scope, clientRequestId }));
+  clearStableClientRequestId(ctx.sessionId, scope);
   return {
+    clientRequestId,
     boardRevision: result.boardRevision ?? 0,
     replayed: result.replayed === true,
     todos: (Array.isArray(result.items) ? result.items : []).map(todoRow),
@@ -159,6 +212,8 @@ async function todoUpdate(gateway: CoordinatorGateway, ctx: CoordinatorContext, 
 
 async function taskDispatch(gateway: CoordinatorGateway, ctx: CoordinatorContext, args: Record<string, unknown>): Promise<Record<string, unknown>> {
   await ensureBound(gateway, ctx);
+  const scope = dispatchClientRequestScope(args);
+  const clientRequestId = resolveStableClientRequestId(ctx.sessionId, scope, typeof args.clientRequestId === 'string' ? args.clientRequestId : undefined);
   const requestedTargetId = typeof args.targetId === 'string'
     ? args.targetId
     : (typeof args.remote === 'string' ? `host:${args.remote}` : undefined);
@@ -168,7 +223,7 @@ async function taskDispatch(gateway: CoordinatorGateway, ctx: CoordinatorContext
     originSessionId: ctx.sessionId,
     targetId: resolvedTargetId,
     initiatedBy: coach(ctx),
-    clientRequestId: typeof args.clientRequestId === 'string' ? args.clientRequestId : `coordinator:${randomUUID()}`,
+    clientRequestId,
     ...(args.todoId !== undefined ? { todoId: args.todoId } : {}),
     ...(args.todo !== undefined ? { todo: args.todo } : {}),
     ...(args.todoIds !== undefined ? { todoIds: args.todoIds } : {}),
@@ -185,8 +240,9 @@ async function taskDispatch(gateway: CoordinatorGateway, ctx: CoordinatorContext
   if (typeof args.atomicTaskId === 'string' && args.todo !== undefined) params.atomicTaskId = args.atomicTaskId;
   if (typeof args.title === 'string' && args.title.trim()) params.title = args.title.trim();
   if (typeof args.replacesJobId === 'string') params.replacesJobId = args.replacesJobId;
-  const view = compact(await gateway.invoke('async_todo_dispatch', params));
-  return {
+  const view = compact(await invokeGatewayResilient(gateway, 'async_todo_dispatch', params, { sessionId: ctx.sessionId, scope, clientRequestId }));
+  clearStableClientRequestId(ctx.sessionId, scope);
+  return enrichTaskDispatchResult({
     jobId: view.jobId, attemptId: view.attemptId, executionStatus: view.executionStatus, targetId: view.targetId ?? resolvedTargetId,
     traceId: view.traceId ?? view.jobId, boardRevision: view.boardRevision ?? 0,
     todoBindings: Array.isArray(view.todoBindings) ? view.todoBindings : [],
@@ -199,20 +255,20 @@ async function taskDispatch(gateway: CoordinatorGateway, ctx: CoordinatorContext
     ...(view.taskId ? { taskId: view.taskId } : {}),
     ...(view.sessionId ? { sessionId: view.sessionId } : {}),
     ...(view.isolation ? { isolation: view.isolation } : {}),
-    ...(view.awaitingOptions === true ? { awaitingOptions: true } : {}),
-    ...(view.optionSelection ? { optionSelection: view.optionSelection } : {}),
     ...(args.atomicTaskId !== undefined ? { atomicTaskId: args.atomicTaskId } : {}),
     ...(args.sandboxMode !== undefined ? { sandboxMode: args.sandboxMode } : {}),
     ...(args.isolation !== undefined ? { isolationMode: args.isolation } : {}),
     ...(args.isolationMerge !== undefined ? { isolationMergeMode: args.isolationMerge } : {}),
     ...(args.readOnlyPaths !== undefined ? { readOnlyPaths: args.readOnlyPaths } : {}),
-    nextStep: ASYNC_TASK_NEXT_STEP_HINT,
-  };
+  }, clientRequestId);
 }
 
 async function taskGet(gateway: CoordinatorGateway, ctx: CoordinatorContext, args: Record<string, unknown>): Promise<Record<string, unknown>> {
   const includeAttempts = args.includeAttempts === true, includePrompt = args.includePrompt === true;
-  const view = compact(await gateway.invoke('execution_get', { originSessionId: ctx.sessionId, jobId: args.jobId }));
+  const queryParams: Record<string, unknown> = { originSessionId: ctx.sessionId };
+  if (typeof args.jobId === 'string') queryParams.jobId = args.jobId;
+  if (typeof args.clientRequestId === 'string') queryParams.clientRequestId = args.clientRequestId;
+  const view = compact(await gateway.invoke('execution_get', queryParams));
   const result = compact(view.result);
   const acceptance = compact(view.businessAcceptance);
   const history = Array.isArray(view.acceptanceHistory) ? view.acceptanceHistory : [];
@@ -240,7 +296,11 @@ async function taskGet(gateway: CoordinatorGateway, ctx: CoordinatorContext, arg
     resultSummary: view.resultSummary ?? result.resultSummary ?? '',
     resultArtifacts: Array.isArray(result.resultArtifacts) ? result.resultArtifacts : (Array.isArray(view.artifactLinks) ? view.artifactLinks : []),
     ...(view.isolation ? { isolation: view.isolation } : {}),
-    ...(view.awaitingOptions === true ? { awaitingOptions: true } : {}),
+    ...(view.awaitingOptions === true ? {
+      awaitingOptions: true,
+      displayState: view.displayState ?? 'awaiting_options_confirmation',
+      ...(view.nextStep ? { nextStep: view.nextStep } : {}),
+    } : {}),
     ...(view.optionSelection ? { optionSelection: view.optionSelection } : {}),
     ...(view.atomicTaskReceipt ? { atomicTaskReceipt: view.atomicTaskReceipt } : {}),
     ...(view.atomicTaskGate ? { atomicTaskGate: view.atomicTaskGate } : {}),
@@ -290,17 +350,21 @@ async function taskList(gateway: CoordinatorGateway, ctx: CoordinatorContext, ar
 }
 
 async function taskContinue(gateway: CoordinatorGateway, ctx: CoordinatorContext, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const jobId = String(args.jobId);
+  const scope = continueClientRequestScope(jobId);
+  const clientRequestId = resolveStableClientRequestId(ctx.sessionId, scope, typeof args.clientRequestId === 'string' ? args.clientRequestId : undefined);
   const continueInput: Record<string, unknown> = {
     ...(args.prompt !== undefined ? { prompt: args.prompt } : {}),
     ...(args.selectedOptions !== undefined ? { selectedOptions: args.selectedOptions } : {}),
   };
-  const view = compact(await gateway.invoke('execution_continue', {
-    originSessionId: ctx.sessionId, jobId: args.jobId, input: continueInput,
-    clientRequestId: typeof args.clientRequestId === 'string' ? args.clientRequestId : `coordinator:${randomUUID()}`,
+  const view = compact(await invokeGatewayResilient(gateway, 'execution_continue', {
+    originSessionId: ctx.sessionId, jobId, input: continueInput,
+    clientRequestId,
     initiatedBy: coach(ctx), ...(args.deliveryMode !== undefined ? { deliveryMode: args.deliveryMode } : {}),
-  }));
+  }, { sessionId: ctx.sessionId, scope, clientRequestId, jobId }));
+  clearStableClientRequestId(ctx.sessionId, scope);
   return {
-    jobId: view.jobId, attemptId: view.attemptId, executionStatus: view.executionStatus, traceId: view.traceId ?? view.jobId,
+    clientRequestId, jobId: view.jobId, attemptId: view.attemptId, executionStatus: view.executionStatus, traceId: view.traceId ?? view.jobId,
     ...(view.started === true ? { started: true } : {}),
     ...(view.optionSource ? { optionSource: view.optionSource } : {}),
     ...(view.appliedOptions ? { appliedOptions: view.appliedOptions } : {}),
@@ -561,35 +625,41 @@ async function telemetryRead(ctx: CoordinatorContext, args: Record<string, unkno
 export async function runCoordinatorTool(
   gateway: CoordinatorGateway, ctx: CoordinatorContext, name: string, rawArgs: unknown,
 ): Promise<CoordinatorToolResult> {
-  const validated = validateCoordinatorArguments(name, rawArgs);
-  if ('error' in validated) throw new Error(validated.error);
-  const args = validated.value;
-  switch (name as CoordinatorToolName) {
+  try {
+    const validated = validateCoordinatorArguments(name, rawArgs);
+    if ('error' in validated) throw new Error(validated.error);
+    const args = validated.value;
+    switch (name as CoordinatorToolName) {
     case 'todo':
-      return args.action === 'update' ? todoUpdate(gateway, ctx, args) : todoList(gateway, ctx, args);
+      return await (args.action === 'update' ? todoUpdate(gateway, ctx, args) : todoList(gateway, ctx, args));
     case 'task':
       switch (String(args.action)) {
-        case 'dispatch': return taskDispatch(gateway, ctx, args);
-        case 'continue': return taskContinue(gateway, ctx, args);
-        case 'query': return typeof args.jobId === 'string' ? taskGet(gateway, ctx, args) : taskList(gateway, ctx, args);
-        case 'review': return taskReview(gateway, ctx, args);
-        case 'cancel': return taskCancel(gateway, ctx, args);
-        case 'ack': return taskAck(gateway, ctx, args);
+        case 'dispatch': return await taskDispatch(gateway, ctx, args);
+        case 'continue': return await taskContinue(gateway, ctx, args);
+        case 'query': return await ((typeof args.jobId === 'string' || typeof args.clientRequestId === 'string')
+          ? taskGet(gateway, ctx, args) : taskList(gateway, ctx, args));
+        case 'review': return await taskReview(gateway, ctx, args);
+        case 'cancel': return await taskCancel(gateway, ctx, args);
+        case 'ack': return await taskAck(gateway, ctx, args);
         default: throw new Error(`Unknown task action: ${String(args.action)}`);
       }
     case 'approval':
       switch (String(args.action)) {
-        case 'list': return approvalList(gateway, ctx, args);
-        case 'answer': return approvalAnswer(gateway, ctx, args);
-        case 'decide_proposal': return approvalDecideProposal(gateway, ctx, args);
+        case 'list': return await approvalList(gateway, ctx, args);
+        case 'answer': return await approvalAnswer(gateway, ctx, args);
+        case 'decide_proposal': return await approvalDecideProposal(gateway, ctx, args);
         default: throw new Error(`Unknown approval action: ${String(args.action)}`);
       }
     case 'discover':
-      return args.action === 'role_rules' ? discoverRoleRules(ctx, args) : discoverTargets(gateway, ctx, args);
+      return await (args.action === 'role_rules' ? discoverRoleRules(ctx, args) : discoverTargets(gateway, ctx, args));
     case 'observe':
-      return args.action === 'exemplar' ? exemplarCapture(gateway, ctx, args) : telemetryRead(ctx, args);
-    default:
-      throw new Error(`Unknown coordinator tool: ${name}`);
+      return await (args.action === 'exemplar' ? exemplarCapture(gateway, ctx, args) : telemetryRead(ctx, args));
+      default:
+        throw new Error(`Unknown coordinator tool: ${name}`);
+    }
+  } catch (error) {
+    if (error instanceof CoordinatorInvokeUnknown) return error.outcome;
+    throw error;
   }
 }
 

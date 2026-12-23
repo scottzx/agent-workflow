@@ -787,6 +787,29 @@ test('an unphased legacy stream keeps its existing transcript without appending 
   assert.equal(chunks.find(c => c.block?.acpResult).block.acpResult.finalAnswer, 'Hello ACP');
 });
 
+test('an unphased turn with an empty terminal finalAnswer does not emit acpResult or erase streamed text', { timeout: 5000 }, async t => {
+  const toolOnly = await fixture(t, false, 'permission', async () => {}, [], {
+    updates: [
+      { sessionUpdate: 'tool_call', toolCallId: 'edit-1', title: 'Edit', kind: 'edit', status: 'in_progress' },
+      { sessionUpdate: 'tool_call_update', toolCallId: 'edit-1', status: 'completed', rawOutput: 'ok' },
+    ],
+    result: promptResult(''),
+  });
+  const toolOnlyChunks = await collect(toolOnly.adapter, toolOnly.options('unphased-tool-only'));
+  assert.equal(toolOnlyChunks.filter(c => c.block?.acpResult).length, 0);
+  assert.equal(toolOnlyChunks.at(-1).type, 'finish');
+  assert.equal(toolOnlyChunks.at(-1).reason.kind, 'stop');
+
+  const streamed = await fixture(t, false, 'permission', async () => {}, [], {
+    updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Streamed unphased answer' } }],
+    result: promptResult(''),
+  });
+  const streamedChunks = await collect(streamed.adapter, streamed.options('unphased-streamed-empty-terminal'));
+  assert.equal(streamedChunks.filter(c => c.type === 'text-delta').map(c => c.text).join(''), 'Streamed unphased answer');
+  assert.equal(streamedChunks.filter(c => c.block?.acpResult).length, 0);
+  assert.equal(streamedChunks.at(-1).type, 'finish');
+});
+
 test('an unknown producer phase stays unphased and does not append another terminal copy', { timeout: 5000 }, async t => {
   const f = await fixture(t, true, 'permission', async () => {}, [], {
     updates: [textUpdate('Legacy final answer', 'vendor_hint', 'legacy')], result: promptResult('Legacy final answer'),
@@ -1172,7 +1195,7 @@ test('a remote plan command replaces the session-scoped /plan fallback', async t
   assert.equal(f.sent.at(-1).content[0].text, '/plan ship it');
 });
 
-test('pinned settings stay with their own agent and a changed catalog fails before prompting', async t => {
+test('pinned settings stay with their own agent and a changed catalog replays only advertised options', async t => {
   const grokModes = { currentModeId: 'acceptEdits', availableModes: [{ id: 'acceptEdits', name: 'Accept Edits' }, { id: 'bypassPermissions', name: 'Always Approve' }] };
   const codexModes = { currentModeId: 'read', availableModes: [{ id: 'read', name: 'Read' }, { id: 'write', name: 'Write' }] };
   const grokModel = { id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: 'grok-2', options: [{ group: 'Grok', name: 'Grok', options: [{ value: 'grok-2', name: 'Grok 2' }, { value: 'grok-2-mini', name: 'Mini' }] }] };
@@ -1219,10 +1242,84 @@ test('pinned settings stay with their own agent and a changed catalog fails befo
   assert.equal(f.prompts.length, 0);
   dropGrokEffort = true;
   const mismatched = spawn('dsh-grok-mismatch', 'oneagents-acp-grok-build');
-  await assert.rejects(f.adapter.describe(mismatched), /Pinned ACP option "reasoningEffort" value "high" is not advertised by grok-build/);
+  const capabilities = await f.adapter.describe(mismatched);
+  assert.deepEqual(f.changes.slice(6).map(change => [change.configId ?? change.modeId, change.value ?? change.modeId]), [
+    ['model', 'grok-2-mini'], ['bypassPermissions', 'bypassPermissions'],
+  ]);
+  assert.equal(capabilities.configOptions.find(option => option.id === 'reasoningEffort')?.currentValue, 'low');
   assert.equal(f.prompts.length, 0);
-  assert.equal(new State(f.config.stateDirectory).get(mismatched.id), undefined);
-  assert.ok(f.closedSessions.includes('remote-' + f.counts().creations));
+  assert.equal(new State(f.config.stateDirectory).get(mismatched.id)?.agent, 'grok-build');
+});
+
+test('a pinned model switch drops options the new model no longer advertises', { timeout: 10000 }, async t => {
+  let currentModel = 'gemini-4-neon';
+  const modelOption = () => ({ id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: currentModel, options: [
+    { value: 'gemini-4-neon', name: 'Neon' }, { value: 'gemini-pro-orchestrator-neon', name: 'Orchestrator' },
+  ] });
+  const thoughtLevel = () => ({ id: 'thought_level', name: 'Thinking Level', type: 'select', currentValue: 'high', options: [
+    { value: 'low', name: 'Low' }, { value: 'medium', name: 'Medium' }, { value: 'high', name: 'High' }, { value: 'xhigh', name: 'Extra' },
+  ] });
+  const catalog = () => currentModel.startsWith('gemini-pro-orchestrator') ? [modelOption()] : [modelOption(), thoughtLevel()];
+  const f = await fixture(t, false, 'permission', async () => {}, [], {
+    onNew: ({ sessionId }) => ({ sessionId, configOptions: catalog(), modes: { currentModeId: 'default', availableModes: [{ id: 'default' }] } }),
+    onConfig: ({ params }) => { if (params.configId === 'model') currentModel = params.value; return { configOptions: catalog() }; },
+  });
+  f.config.agents.push('agy2');
+  const agents = new Map([[f.local.id, f.local]]);
+  f.ctx.agents.get = id => agents.get(id);
+  const spawn = id => {
+    const agent = { id, session: { header: { cwd: f.local.session.header.cwd, agentPreset: 'oneagents-acp-agy2' }, boundary: { openTurnStartSeq: null, lastTurn: 0 } }, ctx: f.local.ctx, followup: f.local.followup };
+    agents.set(id, agent);
+    return agent;
+  };
+  const original = spawn('dsh-agy2');
+  await f.adapter.describe(original);
+  await f.adapter.configure(original, 'thought_level', 'medium');
+  await f.adapter.configure(original, 'model', 'gemini-pro-orchestrator-neon');
+  f.changes.length = 0;
+  // A fresh agy acp session starts on its default model, which advertises thought_level.
+  currentModel = 'gemini-4-neon';
+  const replay = spawn('dsh-agy2-next');
+  const capabilities = await f.adapter.describe(replay);
+  assert.deepEqual(f.changes.map(change => [change.configId, change.value]), [['model', 'gemini-pro-orchestrator-neon']]);
+  assert.deepEqual(capabilities.configOptions.map(option => option.id), ['model']);
+  assert.equal(new State(f.config.stateDirectory).get(replay.id)?.agent, 'agy2');
+});
+
+test('a pinned model switch skips a pinned value the new model no longer advertises', { timeout: 10000 }, async t => {
+  let currentModel = 'gemini-4-neon';
+  const modelOption = () => ({ id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: currentModel, options: [
+    { value: 'gemini-4-neon', name: 'Neon' }, { value: 'claude-opus-5-5', name: 'Claude Opus' },
+  ] });
+  const thoughtLevel = () => currentModel === 'gemini-4-neon'
+    ? { id: 'thought_level', name: 'Thinking Level', type: 'select', currentValue: 'high', options: [
+      { value: 'low', name: 'Low' }, { value: 'medium', name: 'Medium' }, { value: 'high', name: 'High' }, { value: 'xhigh', name: 'Extra' },
+    ] }
+    : { id: 'thought_level', name: 'Thinking Level', type: 'select', currentValue: 'medium', options: [
+      { value: 'low', name: 'Low' }, { value: 'medium', name: 'Medium' }, { value: 'high', name: 'High' },
+    ] };
+  const f = await fixture(t, false, 'permission', async () => {}, [], {
+    onNew: ({ sessionId }) => ({ sessionId, configOptions: [modelOption(), thoughtLevel()], modes: { currentModeId: 'default', availableModes: [{ id: 'default' }] } }),
+    onConfig: ({ params }) => { if (params.configId === 'model') currentModel = params.value; return { configOptions: [modelOption(), thoughtLevel()] }; },
+  });
+  f.config.agents.push('agy2');
+  const agents = new Map([[f.local.id, f.local]]);
+  f.ctx.agents.get = id => agents.get(id);
+  const spawn = id => {
+    const agent = { id, session: { header: { cwd: f.local.session.header.cwd, agentPreset: 'oneagents-acp-agy2' }, boundary: { openTurnStartSeq: null, lastTurn: 0 } }, ctx: f.local.ctx, followup: f.local.followup };
+    agents.set(id, agent);
+    return agent;
+  };
+  const original = spawn('dsh-agy2-value');
+  await f.adapter.describe(original);
+  await f.adapter.configure(original, 'thought_level', 'xhigh');
+  await f.adapter.configure(original, 'model', 'claude-opus-5-5');
+  f.changes.length = 0;
+  currentModel = 'gemini-4-neon';
+  const replay = spawn('dsh-agy2-value-next');
+  const capabilities = await f.adapter.describe(replay);
+  assert.deepEqual(f.changes.map(change => [change.configId, change.value]), [['model', 'claude-opus-5-5']]);
+  assert.equal(capabilities.configOptions.find(option => option.id === 'thought_level')?.currentValue, 'medium');
 });
 
 test('unstarted sessions switch ACP agents and replace native commands', async t => {

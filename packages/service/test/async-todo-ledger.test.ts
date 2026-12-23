@@ -786,10 +786,10 @@ test('23: the read view projects queueDelivery live from the job and never write
 // =================================================================================================
 // 6. Public surface: /manifest bytes are unchanged (A36)
 // =================================================================================================
-test('24: the gateway manifest stays at exactly 257,960 bytes with the Async Todo ledger in place (A36)', () => {
+test('24: the gateway manifest stays at exactly 252,716 bytes with the Async Todo ledger in place (A36)', () => {
   const manifest = buildGatewayServiceManifest(36814);
   const bytes = Buffer.byteLength(JSON.stringify(manifest), 'utf8');
-  assert.equal(bytes, 257_960, 'manifest baseline is 257960 after ticket_proposal_decide');
+  assert.equal(bytes, 252_716, 'manifest baseline is 252716 after PR #176 + P1-6');
   assert.ok(bytes <= 257_964, 'manifest red line is 257,964 bytes');
 });
 

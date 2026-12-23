@@ -563,15 +563,12 @@ export class AcpAdapter implements LlmAdapter {
     let advertised = capabilities.configOptions;
     let optionsApplied = 0;
     for (const option of replayPinnedOptions(pinned?.options ?? [])) {
-      const mismatch = pinnedOptionError(name, option, advertised);
-      if (mismatch) {
-        // A saved model can drop out of an Agent's catalog after an upgrade
-        // (e.g. Antigravity's agy acp model list). Keep the model the Agent
-        // just advertised and retry this pin if the id returns; a stale model
-        // must never block a forked session. Other stale pins still fail.
-        if (option.model) continue;
-        throw new Error(mismatch);
-      }
+      // Saved options are preferences, not requirements. An Agent can change
+      // its catalog per model (agy acp hides thought_level for its orchestrator
+      // models) or after an upgrade; replay only values the live catalog still
+      // advertises, then let the client render that catalog. The pin stays
+      // saved and applies again when the Agent advertises it once more.
+      if (pinnedOptionError(name, option, advertised)) continue;
       const current = advertised.find(item => item.id === option.id);
       if (current?.currentValue === option.value) continue;
       const next = await link.rpc.request('session/set_config_option', { sessionId, configId: option.id, value: option.value }, { cancellationSignal });
@@ -584,7 +581,11 @@ export class AcpAdapter implements LlmAdapter {
     const mismatch = pinned?.modeId
       ? pinnedModeError(name, modeId, capabilities.modes?.availableModes)
       : capabilities.modes?.availableModes.some(mode => mode.id === modeId) ? undefined : 'Configured initial ACP mode is not advertised by the Agent';
-    if (mismatch) throw new Error(mismatch);
+    if (mismatch) {
+      // A saved mode is best-effort for the same reason as a saved option.
+      if (pinned?.modeId) return { optionsApplied, modeApplied: false };
+      throw new Error(mismatch);
+    }
     if (capabilities.modes?.currentModeId === modeId) return { optionsApplied, modeApplied: false };
     await link.rpc.request('session/set_mode', { sessionId, modeId }, { cancellationSignal });
     if (capabilities.modes) capabilities.modes.currentModeId = modeId;
@@ -1481,13 +1482,15 @@ export class AcpAdapter implements LlmAdapter {
           }
           if (!askHandledByHost) flushPendingAskFallback();
           const meta = result._meta?.['1agents'] as JsonObject | undefined;
+          const hasTerminalAnswer = typeof meta?.finalAnswer === 'string' && (meta.finalAnswer.length > 0 || hasPhasedText);
           if (!askHandledByHost && typeof meta?.finalAnswer === 'string' && (!answer || (hasPhasedText && !streamedFinalAnswer))) {
             emit('text', meta.finalAnswer, { messagePhase: 'final_answer' });
           }
           endBlock();
-          if (typeof meta?.finalAnswer === 'string') {
-            // The terminal answer is authoritative even when it is empty. Keep
-            // it durable without printing a second copy of streamed output.
+          if (hasTerminalAnswer) {
+            // The terminal answer is authoritative even when it is empty for phased turns.
+            // For unphased turns, an empty terminal answer must not overwrite streamed text
+            // or force a missing-final-answer failure after a valid tool-only end_turn.
             const block = { type: 'text' as const, text: '', acpResult: { ...acpStream, finalAnswer: meta.finalAnswer } };
             queue.push({ type: 'block-start', index, blockType: 'text' });
             queue.push({ type: 'block-end', index, block });

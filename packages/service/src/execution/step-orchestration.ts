@@ -767,6 +767,11 @@ export function transitionStep(
 export interface FoldStepsOptions {
   /** A `process_request` is waiting for a person, so the job is `input_required` regardless of step. */
   hasPendingProcessRequest?: boolean;
+  /**
+   * When the current attempt is `submission_unknown` / `unknown`, a running step must not fold the job to
+   * `working` (P0-minimal execution projection).
+   */
+  currentAttempt?: { submissionStatus?: string; executionStatus?: string };
 }
 
 /**
@@ -784,6 +789,15 @@ export function foldStepsToExecutionStatus(steps: readonly StepRecord[], options
   if (steps.some(step => step.status === 'canceled')) return 'canceled';
   if (steps.some(step => step.status === 'awaiting_approval' || step.status === 'blocked')) return 'input_required';
   if (options.hasPendingProcessRequest) return 'input_required';
-  if (steps.some(step => step.status === 'running' || step.status === 'checking')) return 'working';
-  return 'submitted';
+  let folded: ExecutionStatus;
+  if (steps.some(step => step.status === 'running' || step.status === 'checking')) folded = 'working';
+  else folded = 'submitted';
+  const current = options.currentAttempt;
+  if (!current) return folded;
+  const unresolved = current.submissionStatus === 'submission_unknown' || current.executionStatus === 'unknown';
+  if (!unresolved) return folded;
+  if (folded === 'working') return 'input_required';
+  if (current.executionStatus === 'unknown' && folded === 'submitted') return 'unknown';
+  if (current.executionStatus === 'input_required') return 'input_required';
+  return folded;
 }

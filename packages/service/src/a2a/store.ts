@@ -345,6 +345,40 @@ export class FileA2AStore {
     return latest && parseTask(Task.toJSON(latest));
   }
 
+  /**
+   * Look up a stored task by gateway execution attemptId (and optional jobId guard), within the
+   * caller's scope. Matches `metadata['1agents'].execution.attemptId` first and falls back to the
+   * user messageId (`attemptId` or `${attemptId}-fb*`) for tasks created before execution metadata
+   * was persisted onto the Task.
+   */
+  findTaskByAttempt(attemptId: string, context: ServerCallContext, options?: { jobId?: string }): Task | undefined {
+    this.assertOpen();
+    text(attemptId, 'attempt ID');
+    if (options?.jobId !== undefined) text(options.jobId, 'job ID');
+    const scope = scopeOf(context);
+    let matched: Task | undefined;
+    for (const cached of this.tasks.values()) {
+      if (cached.scope.tenant !== scope.tenant || cached.scope.owner !== scope.owner) continue;
+      const task = cached.task;
+      const meta = task.metadata?.['1agents'] as {
+        attemptId?: unknown;
+        execution?: { attemptId?: unknown; jobId?: unknown };
+      } | undefined;
+      const metaJobId = typeof meta?.execution?.jobId === 'string' ? meta.execution.jobId : undefined;
+      if (options?.jobId !== undefined && metaJobId !== undefined && metaJobId !== options.jobId) continue;
+      const byMeta = meta?.execution?.attemptId === attemptId || meta?.attemptId === attemptId;
+      const byHistory = !byMeta && task.history.some(
+        message => message.role === Role.ROLE_USER
+          && (message.messageId === attemptId || message.messageId.startsWith(`${attemptId}-fb`)),
+      );
+      if (!byMeta && !byHistory) continue;
+      if (!matched || Date.parse(task.status?.timestamp ?? '') > Date.parse(matched.status?.timestamp ?? '')) {
+        matched = task;
+      }
+    }
+    return matched && parseTask(Task.toJSON(matched));
+  }
+
   /** The DSH session a task ran in, within the caller's scope. */
   sessionOfTask(taskId: string, context: ServerCallContext): string | undefined {
     this.assertOpen();
