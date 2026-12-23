@@ -142,3 +142,54 @@ test('origin-scoped workbenchList, workbenchApprovals, and workbenchEventSnapsho
   const elapsedMs = performance.now() - t0;
   assert.ok(elapsedMs < 500, `expected 5x (approvals + lineage tasks + event snapshot) < 500ms, got ${elapsedMs.toFixed(1)}ms`);
 });
+
+test('P2-1: enqueueNotices syncs acknowledged notices once on cold start, skips steady-state ticks, and retries after failure', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'acp-enqueue-notices-dedupe-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const gateway = new RemoteAgentGateway({
+    stateDirectory: dir,
+    remotes: { local: { url: 'http://127.0.0.1:1/a2a', token: 'fixture-unused' } },
+    workbench: { reviewerId: 'reviewer-1' },
+    pollIntervalMs: 60_000,
+  });
+  t.after(() => gateway.close());
+
+  // Inject one already-acknowledged notice (simulating crash recovery or ackChild before reconcile).
+  const rawState = (gateway as unknown as { state: { notices: Array<Record<string, unknown>> } }).state;
+  rawState.notices.push({
+    notice: {
+      noticeId: 'n-ack-1',
+      originSessionId: 'origin-ack',
+      remote: 'local',
+      taskId: 'task-ack-1',
+      contextId: 'ctx-ack-1',
+      state: 'TASK_STATE_COMPLETED',
+      createdAt: '2026-12-23T01:00:00.000Z',
+    },
+    sessionDeliveryId: 'a2a-notice:n-ack-1',
+    acknowledged: true,
+    delivered: false,
+  });
+
+  // Spy on sessions.acknowledgeNotice; fail the first attempt to prove failures are not cached.
+  let calls = 0;
+  let shouldFail = true;
+  const origAck = gateway.sessions.acknowledgeNotice.bind(gateway.sessions);
+  gateway.sessions.acknowledgeNotice = (originSessionId: string, noticeId: string) => {
+    calls += 1;
+    if (shouldFail) throw new Error('transient-session-store-error');
+    origAck(originSessionId, noticeId);
+  };
+
+  await gateway.reconcile();
+  assert.equal(calls, 1, 'first reconcile attempts to sync acknowledged notice');
+
+  // Recover and reconcile twice: second round syncs once and caches; third round skips completely.
+  shouldFail = false;
+  await gateway.reconcile();
+  assert.equal(calls, 2, 'retries after transient failure and succeeds');
+
+  await gateway.reconcile();
+  assert.equal(calls, 2, 'steady-state reconcile skips already-synced acknowledged notice');
+});

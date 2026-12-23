@@ -1411,6 +1411,8 @@ export class RemoteAgentGateway {
   readonly exemplars: ExemplarStore;
   readonly ledger: JobLedger;
   private readonly lease: FileA2AStore;
+  /** In-memory set of `${originSessionId}\0${noticeId}` already synced to `sessions.acknowledgeNotice` in this process. */
+  private readonly syncedAcknowledgedNotices = new Set<string>();
   private readonly stateFile: string;
   private readonly archiveFile: string;
   /** The small companion to the (potentially tens-of-MB) cold archive: just archived idempotency keys. */
@@ -6686,7 +6688,14 @@ export class RemoteAgentGateway {
         // The persisted notice owns its route. Later bindings must not double-deliver old webhooks.
         for (const record of this.state.notices) {
           if (!record.sessionDeliveryId) continue;
-          if (record.acknowledged) { this.sessions.acknowledgeNotice(record.notice.originSessionId, record.notice.noticeId); continue; }
+          if (record.acknowledged) {
+            const ackKey = `${record.notice.originSessionId}\0${record.notice.noticeId}`;
+            if (!this.syncedAcknowledgedNotices.has(ackKey)) {
+              this.sessions.acknowledgeNotice(record.notice.originSessionId, record.notice.noticeId);
+              this.syncedAcknowledgedNotices.add(ackKey);
+            }
+            continue;
+          }
           const notice = record.notice;
           // Keep already-persisted queue text immutable across notification format upgrades.
           if (this.sessions.hasDelivery(notice.originSessionId, record.sessionDeliveryId)) continue;
@@ -8055,6 +8064,7 @@ export class RemoteAgentGateway {
       if (!notice) throw new Error('Notice not found for this origin session');
       notice.acknowledged = true; this.save();
       this.sessions.acknowledgeNotice(input.originSessionId, input.noticeId);
+      this.syncedAcknowledgedNotices.add(`${input.originSessionId}\0${input.noticeId}`);
       // PR-T1: mirror the execution-notice ack into the trace clock + return window.
       this.recordNoticeAck(input.originSessionId, input.noticeId, new Date(this.now()).toISOString());
       const acked = this.state.jobs.find(item => item.originSessionId === input.originSessionId && item.taskId === notice.notice.taskId);
