@@ -292,7 +292,7 @@ test('routing v2 schema, model family single-source assertion (M3), cross-family
   );
 });
 
-test('real createA2AServer 429/quota admission rejection + production routingSlot auto-load + ledger route persistence + peerJobId cross-family + zero-orphan pre-validation (M1/M2/M4/M5)', { timeout: 30_000 }, async t => {
+test('real createA2AServer 429/quota admission rejection + production routingSlot auto-load + ledger route persistence + peerJobId cross-family + zero-orphan pre-validation (M1/M2/M4/M5)', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'routing-v2-e2e-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const remoteStateDir = join(dir, 'remote-a2a');
@@ -331,7 +331,6 @@ test('real createA2AServer 429/quota admission rejection + production routingSlo
     stateDirectory: gatewayStateDir,
     remotes: { drill: { url: remoteUrl, token: 'remote-secret-token' } },
     pollIntervalMs: 50,
-    clientTimeoutMs: 1_500,
     capacityDirectory: capacity.directory,
   });
   t.after(() => gateway.close());

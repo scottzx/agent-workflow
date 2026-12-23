@@ -415,8 +415,8 @@ export interface SubscriberNotice {
   summary?: string;
   handoff?: { handoffId: string; status: string; purpose?: string; toTargetId?: string; childJobId?: string };
   artifacts?: { name: string; url?: string }[];
-  /** `outcome` / `decidedByKind` are present only on `process_request_resolved`. */
-  processRequest?: { requestId: string; kind: string; outcome?: string; decidedByKind?: 'person' | 'coach' };
+  /** `outcome` / `decidedByKind` / `answerPreview` are present only on `process_request_resolved`. */
+  processRequest?: { requestId: string; kind: string; outcome?: string; decidedByKind?: 'person' | 'coach'; answerPreview?: string };
   /** P0.5: the task that opened the request (equal to `jobId` unless this copy bubbled up an ancestor). */
   sourceJobId?: string;
   /** The whitelisted failure facts of a failed task. Absent for a task that did not fail. */
@@ -480,7 +480,7 @@ export function formatSubscriberNotice(notice: SubscriberNotice): string {
     ...(notice.jobId ? [`jobId：${notice.jobId}`] : []),
     `主归属：${notice.originSessionId}`,
     ...(notice.processRequest
-      ? [`过程请求：${notice.processRequest.kind} ${notice.processRequest.requestId}${notice.processRequest.outcome ? ` → ${notice.processRequest.outcome}` : ''}${notice.processRequest.decidedByKind ? `（decidedBy=${notice.processRequest.decidedByKind}）` : ''}（仅通知，请主归属处理）`]
+      ? [`过程请求：${notice.processRequest.kind} ${notice.processRequest.requestId}${notice.processRequest.outcome ? ` → ${notice.processRequest.outcome}` : ''}${notice.processRequest.decidedByKind ? `（decidedBy=${notice.processRequest.decidedByKind}）` : ''}${notice.processRequest.answerPreview ? ` · 回答：${oneLine(notice.processRequest.answerPreview).slice(0, 240)}` : ''}（仅通知，请主归属处理）`]
       : []),
     // P0.5: every process-request copy names the task that opened the request (equal to `jobId` on the
     // owner copy), so an external consumer can route the answer without guessing.

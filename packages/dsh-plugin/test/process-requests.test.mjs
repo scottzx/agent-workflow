@@ -34,3 +34,71 @@ test('a person answer from the DSH desktop UI carries the page relay secret; a c
   assert.deepEqual(open.seen.map(item => item.relay), ['relay-secret', undefined, undefined]);
   assert.deepEqual(open.seen.map(item => item.authorization), ['Bearer workbench-secret', 'Bearer workbench-secret', 'Bearer workbench-secret']);
 });
+
+// M1: the local answer channel and the gateway must agree on which option is "other, please specify".
+import { readFileSync } from 'node:fs';
+import { buildLocalAnswerPayload, inferOtherOptionLabel, isOtherOptionText } from '../dist/process-requests.js';
+const otherCases = JSON.parse(readFileSync(new URL('./helpers/other-option-cases.json', import.meta.url), 'utf8'));
+
+test('M1: the plugin other-option rule matches the canonical table shared with the service', () => {
+  for (const item of otherCases) {
+    assert.equal(isOtherOptionText(item.label), item.other, `label ${item.label}`);
+    assert.equal(inferOtherOptionLabel({ id: '0', question: 'Q', options: [{ label: item.label }] }),
+      item.other ? item.label : undefined, `option ${item.label}`);
+  }
+});
+
+test('M1: buildLocalAnswerPayload fails closed on other without text and preserves labels with text', () => {
+  const questions = [{ id: '0', question: 'Pick one', options: [{ label: 'A' }, { label: 'C（其他/请说明）' }] }];
+  assert.throws(() => buildLocalAnswerPayload(questions, [{ id: '0', selected: ['C（其他/请说明）'] }]),
+    error => error.code === 'OTHER_REQUIRES_TEXT');
+  assert.throws(() => buildLocalAnswerPayload(questions, [{ id: '0', selected: ['C（其他/请说明）'], custom: '   ' }]),
+    error => error.code === 'OTHER_REQUIRES_TEXT');
+  assert.deepEqual(buildLocalAnswerPayload(questions, [{ id: '0', selected: ['C（其他/请说明）'], custom: ' 说明 ' }]), {
+    answers: { 'Pick one': ['C（其他/请说明）', '说明'] },
+    answerDetails: { 'Pick one': { value: ['C（其他/请说明）'], otherText: '说明' } },
+  });
+  assert.deepEqual(buildLocalAnswerPayload(questions, [{ id: '0', selected: ['A'] }]), {
+    answers: { 'Pick one': 'A' },
+    answerDetails: { 'Pick one': { value: ['A'] } },
+  });
+  // A free-text question keeps its text as the value, never as a bogus otherText.
+  assert.deepEqual(buildLocalAnswerPayload([{ id: '0', question: 'Details' }], [{ id: '0', selected: [], custom: ' 回答 ' }]), {
+    answers: { Details: '回答' },
+    answerDetails: { Details: { value: '回答' } },
+  });
+});
+
+async function answerRecorder(t, status) {
+  const seen = [];
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      seen.push({ body: JSON.parse(body || '{}'), relay: req.headers['x-workbench-page-relay'] });
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end('{}');
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  return { url: `http://127.0.0.1:${server.address().port}`, seen };
+}
+
+test('M1: report sends answerDetails and a 400 invalid answer is thrown, not silently ignored', async t => {
+  const ok = await answerRecorder(t, 200);
+  await createWorkbenchProcessClient({ url: ok.url, pageRelaySecret: 'relay' }).report({ ...answer, asPerson: true,
+    answerDetails: { q: { value: 'C（其他/请说明）', otherText: '说明' } } });
+  assert.deepEqual(ok.seen[0].body, { clientRequestId: 'dsh-ui:prc-1', outcome: 'accepted', answers: { q: 'a' },
+    answerDetails: { q: { value: 'C（其他/请说明）', otherText: '说明' } } });
+  assert.equal(ok.seen[0].relay, 'relay');
+
+  const bad = await answerRecorder(t, 400);
+  await assert.rejects(createWorkbenchProcessClient({ url: bad.url }).report({ ...answer,
+    answerDetails: { q: { value: 'C（其他/请说明）' } } }), /400/);
+  assert.equal(bad.seen.length, 1);
+
+  const replay = await answerRecorder(t, 409);
+  await createWorkbenchProcessClient({ url: replay.url }).report(answer);
+  assert.equal(replay.seen.length, 1, 'a recorded 409 replay stays a no-op');
+});

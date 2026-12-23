@@ -34,7 +34,7 @@ import { deliveryInstructions, deliveryModeSchema, resolveDefaultJobDirectory, s
 import { WORKBENCH_UI_PATH, WorkbenchUi } from './workbench-ui.js';
 import { notifyDesktop } from './desktop-notify.js';
 import { noticeErrorSummary, readableErrorDigest, safeErrorSummary, safeErrorText, type SafeErrorSummary } from '../safe-error-summary.js';
-import { isAcpAgentPreset, legacyLifecycle, normalizeLifecycle, oneShotShouldClose, type CloseReason, type SessionLifecycle, sessionLifecycleSchema } from './session-lifecycle.js';
+import { isAcpAgentPreset, legacyLifecycle, normalizeLifecycle, oneShotShouldClose, contextAllowsClose, CONTEXT_TERMINAL_STATES, type CloseReason, type SessionLifecycle, sessionLifecycleSchema } from './session-lifecycle.js';
 import { CapacityGovernor, type CapacityInspection } from '../capacity.js';
 import { CapacityQueue } from '../capacity-queue.js';
 import { TargetDirectory, TARGET_METHODS, type ExecutionTargetSnapshot } from '../execution/targets.js';
@@ -88,11 +88,16 @@ import { factRecordSchema, factSatisfied, receiptRecordSchema, recordFact, recor
 import { SnapshotError, SnapshotStore } from '../execution/snapshots.js';
 import { decideHumanReview, HumanReviewError, humanReviewDecisionSchema } from '../execution/human-review.js';
 import { answerProcessRequest, createProcessRequest, expireProcessRequest, processRequestAnswerSchema, processRequestCreateSchema, processRequestSchema, ProcessRequestError, projectProcessRequest, QUESTION_REQUIRES_PERSON, sameProcessRequest, type ProcessRequest } from '../execution/process-request.js';
+import { answerPreviewFromAnswer } from '../execution/process-answer-view.js';
 import { chatItems, pageChat } from '../execution/workbench-chat.js';
-import { listWorkbenchTasksFromSource, listWorkbenchAgentsFromSource, projectWorkbenchTask, resolveActiveStepIndex, listWorkbenchTodos, getWorkbenchTodo,
+import { listWorkbenchTasksFromSource, listScopedWorkbenchTasksFromSource, filterWorkbenchSummariesFromSource, listWorkbenchAgentsFromSource, projectWorkbenchTask, resolveActiveStepIndex, listWorkbenchTodos, getWorkbenchTodo,
   WORKBENCH_TODO_LIMIT_MAX, type AcpTaskSummary, type WorkbenchListQuery, type WorkbenchTodoQuery } from '../execution/workbench.js';
+// S1 (a2a side): the read-only derived Todo relation projection. ONE derivation per request, shared by
+// the A2A Todo API and the workbench routes; it is never authoritative and never gate eligible.
+import { deriveTodoRelationProjection, derivedRowKey, type TodoDerivedRelationRow, type TodoDerivedRelationScope } from './todo-relation-view.js';
 import { WORKBENCH_EVENTS_PATH, WORKBENCH_EVENT_PREVIEW_MAX_CHARS, WorkbenchEventHub } from './workbench-events.js';
 import { RoomError, RoomService, roomCreateSchema, roomHistorySchema, roomMembersSchema, roomPostSchema, type RoomWake } from './rooms.js';
+import { classifyProbeError, redactForLog } from './safe-diagnostics.js';
 import { branchIsMerged, createManagedWorktree, disallowedDirtyFiles, fastForwardManagedWorktree, inspectManagedWorktree, removeManagedWorktree, worktreeIsolationRecordSchema, type WorktreeIsolationRecord } from '../execution/worktree-isolation.js';
 import { DEFAULT_ARCHIVE_AFTER_MS, DEFAULT_DEVICE_ID, DEFAULT_SENTINEL_HITS, DEFAULT_SENTINEL_WINDOW_MS, canonicalWorkspacePath, decideWorkspace, emptyWorkspaceActivity, projectWorkspaceActivity, observeWorkspaceDispatch, WORKSPACE_DECISION_CHOICES, type WorkspaceActivitySettings, type WorkspaceActivityState, type WorkspaceDecision } from '../execution/workspace-activity.js';
 import { DEFAULT_DOWNGRADE_AFTER_FIRST_PASS, emptyTaskHealth, observeTaskHealth, projectBirth, type TaskHealthState } from '../execution/workspace-memory.js';
@@ -114,6 +119,10 @@ import {
   type AsyncTodoBoard, type TodoItem, type TodoItemInput, type TodoItemView, type TodoSnapshot, type TodoUpdateItemInput,
 } from '../execution/async-todo.js';
 import type { AsyncTodoQueueReviewResult } from '../execution/ledger.js';
+import {
+  heartbeatMessageId, heartbeatWindowDedupeKey, resolveHeartbeatPort,
+  type AsyncTodoHeartbeatConfig, type HeartbeatLedgerPort, type HeartbeatNudgeOutcome,
+} from './async-todo-heartbeat.js';
 import {
   compileAsyncTodosToStepWorkflow, normalizeQueueTodoInputs, prefreezeAtomicTaskPackages,
   type CompiledAsyncTodoQueue,
@@ -222,6 +231,19 @@ const configSchema = z.object({
   /** Upper bound for the in-memory exponential backoff applied to a stuck or failing non-terminal job. */
   refreshMaxBackoffMs: z.number().int().min(50).max(24 * 60 * 60_000).default(5 * 60_000),
   /**
+   * Recovery policy for cached read-only probe failures. A single transient 5s timeout otherwise
+   * parks a target as unavailable for up to 10 minutes (exponential failure backoff), so every
+   * dispatch in that window blind-collides with the cache. A rate-limited forced re-probe before
+   * the first dispatch resolves this without letting a storm of retries hammer a dead host.
+   */
+  probeRecovery: z.object({
+    enabled: z.boolean().default(true),
+    /** Minimum wall-clock gap between two forced re-probes of the same target (single-flight is separate). */
+    minIntervalMs: z.number().int().min(100).max(10 * 60_000).default(10_000),
+    /** Operator knob to cap the failure TTL; the default keeps the historical 10-minute behaviour. */
+    maxFailureTtlMs: z.number().int().min(1_000).max(600_000).default(600_000),
+  }).strict().default({ enabled: true, minIntervalMs: 10_000, maxFailureTtlMs: 600_000 }),
+  /**
    * Safety window after which a `submission_unknown` attempt that never obtained ANY remote task reference
    * (no `taskId`/`flowRunId`/`runId`) and has no local wrapper/PPT/report run is converged to a deterministic
    * terminal `known_not_submitted` + `failed`, so a zombie unknown can leave the active view and be archived.
@@ -230,6 +252,13 @@ const configSchema = z.object({
    * and an attempt carrying a remote reference is never converged at all.
    */
   unknownConvergenceTimeoutMs: z.number().int().positive().default(24 * 60 * 60 * 1000),
+  /**
+   * Minimal observability: after a step's `passedAt`, warn (once per attempt) when the job has folded
+   * terminal but no owner notice exists yet. This is the silent-emission safety net for the
+   * "wrapper terminal before step passed" race (a real incident waited 9h44m for an explicit query).
+   * Configurable so tests can shrink the window; a non-positive value disables the check.
+   */
+  stepNoticeMissingAlertMs: z.number().int().min(0).max(24 * 60 * 60 * 1000).default(5 * 60 * 1000),
   pptDelivery: pptDeliveryPolicySchema.optional(),
   reportReview: reportReviewPolicySchema.optional(),
   /**
@@ -307,6 +336,15 @@ export type A2AGatewayConfig = z.input<typeof configSchema>;
 type Config = z.output<typeof configSchema>;
 
 const originFields = { originSessionId: string };
+/**
+ * `?todoIds=a,b,c` — the HTTP query string carries a comma separated id list, because
+ * `Object.fromEntries(url.searchParams)` keeps only the LAST value of a repeated key. An empty list is
+ * a legitimate filter (it selects nothing), so it is NOT folded into `undefined`.
+ */
+function parseTodoIdList(value: string | undefined): string[] | undefined {
+  if (value === undefined) return undefined;
+  return value.split(',').map(item => item.trim()).filter(item => item.length > 0);
+}
 /** Who acted: a person, or a coach agent naming its session. A person also carries the reviewer's id. */
 const actorSchema = z.object({ kind: z.enum(['person', 'coach']), id: string.optional(), agent: string.optional(), sessionId: string.optional(),
   via: z.enum(['page', 'relay']).optional() }).strict();
@@ -497,13 +535,46 @@ const asyncTodoUpsertSchema = z.object({ ...originFields,
   /** Optional audit identity; it may name a coach, never a person (§6.1 permission column). */
   decidedBy: actorSchema.optional(),
 }).strict();
+/**
+ * `async_todo_watchdog_configure`: independent gateway RPC for the opt-in session heartbeat.
+ *
+ * Omitting `heartbeat` is a READ of the current config; `{ enabled: false }` disables it. No field is
+ * added to any todo tool or to `session_bind`, and the method is NOT published in the manifest (it is
+ * a private `/invoke` RPC exactly like the other `async_todo_*` methods).
+ */
+const asyncHeartbeatConfigSchema = z.object({
+  enabled: z.boolean(),
+  quietGraceMs: z.number().int().min(30_000).max(24 * 60 * 60 * 1000).optional(),
+  maxNudges: z.number().int().min(0).max(10).optional(),
+  intervalMs: z.number().int().min(30_000).max(24 * 60 * 60 * 1000).optional(),
+}).strict();
+const asyncTodoWatchdogConfigureSchema = z.object({ ...originFields,
+  heartbeat: asyncHeartbeatConfigSchema.optional(),
+  expectedBoardRevision: z.number().int().min(0).optional(),
+  expectedWindowStart: string.optional(),
+  clientRequestId: string.optional(),
+  decidedBy: actorSchema.optional(),
+}).strict();
 const asyncTodoListSchema = z.object({ ...originFields,
   lifecycle: z.enum(['active', 'parked_waiting', 'blocked_human', 'terminal']).optional(),
   caseId: asyncTodoItemId.optional(),
+  /** S1: expand one root's derived component only (read-only, never authoritative). */
+  rootTodoId: asyncTodoItemId.optional(),
+  /** S1: explicit todo id filter, applied after the scope/case/root filtering. */
+  todoIds: z.array(asyncTodoItemId).max(500).optional(),
+  /** S1: depth cap of a root expansion; only effective together with `rootTodoId`. */
+  maxDepth: z.number().int().min(0).max(64).optional(),
   limit: z.number().int().min(1).max(100).default(50),
   offset: z.number().int().min(0).default(0),
 }).strict();
-const asyncTodoGetSchema = z.object({ ...originFields, todoId: asyncTodoItemId }).strict();
+const asyncTodoGetSchema = z.object({ ...originFields, todoId: asyncTodoItemId,
+  /** S1: the case scope of the derived projection. */
+  caseId: asyncTodoItemId.optional(),
+  /** S1: expand one root's derived component only (read-only, never authoritative). */
+  rootTodoId: asyncTodoItemId.optional(),
+  /** S1: depth cap of a root expansion; only effective together with `rootTodoId`. */
+  maxDepth: z.number().int().min(0).max(64).optional(),
+}).strict();
 const asyncTodoDeleteSchema = z.object({ ...originFields, todoId: asyncTodoItemId,
   expectedBoardRevision: z.number().int().min(0).optional() }).strict();
 /**
@@ -1018,6 +1089,28 @@ const sessionAliasResolveSchema = z.object({
   sessionId: string,
 }).strict();
 
+/**
+ * Compatibility alias used by the unified coordinator MCP and the DSH coordinator:
+ * `approval(action="decide_proposal")` / `coordinator-tools.ts` send `decidedBy`, not the canonical
+ * `by`. The gateway owns the alias so both callers share the same fail-closed actor check instead
+ * of each transport silently translating an agent claim into a person decision.
+ */
+const ticketProposalDecideActorSchema = z.object({
+  kind: z.enum(['coach', 'person']), agent: string.optional(), sessionId: string.optional(),
+  via: z.enum(['page', 'relay']).optional(),
+}).strict();
+const ticketProposalDecideSchema = z.object({
+  originSessionId: string, jobId: string, proposalId: string,
+  state: z.enum(['accepted', 'rejected', 'done']),
+  note: z.string().trim().max(2000).optional(),
+  decidedBy: ticketProposalDecideActorSchema,
+  expectedAttemptId: string.optional(),
+  // The MCP/coordinator tool schemas allow 0. Accept it here too and reject it as a stale round
+  // in the domain check below, so a tool/schema mismatch never becomes a Zod 400 with a different
+  // contract than the agent-facing tool advertised.
+  expectedRound: z.number().int().min(0).optional(),
+}).strict();
+
 const EXECUTION_METHODS = attachMethodReturns({
   ...TARGET_METHODS,
   ...DISCOVERY_METHODS,
@@ -1050,6 +1143,7 @@ const EXECUTION_METHODS = attachMethodReturns({
   case_node_append: { description: 'Append node or route proposal.', parameters: caseMethodParameters(caseNodeAppendSchema), returns: CASE_RETURNS.case_node_append },
   case_route_propose: { description: 'Propose a route.', parameters: caseMethodParameters(caseRouteProposeSchema), returns: CASE_RETURNS.case_route_propose },
   case_route_decide: { description: 'Coach route decision; people use the workbench.', parameters: caseMethodParameters(caseRouteDecideSchema), returns: CASE_RETURNS.case_route_decide },
+  ticket_proposal_decide: { description: '教练：coordinator MCP/DSH 的 ticket_proposal 兼容别名；decidedBy 必须是 coach，可用 expectedAttemptId/expectedRound 做乐观锁；person 身份只能走工作台页面。', parameters: z.toJSONSchema(ticketProposalDecideSchema) },
   ...TICKET_METHODS,
   ...HANDOFF_METHODS,
 });
@@ -1152,7 +1246,7 @@ interface State { version: 1 | 2; jobs: Job[]; notices: NoticeRecord[]; ledger?:
 }
 interface SessionAliasRecord { originSessionId: string; agent?: string; updatedAt: string }
 interface SessionOptionPreference { kind: 'standard' | 'acp'; selectedOptions: A2ASelectedOptions; updatedAt: string }
-const terminal = new Set(['TASK_STATE_COMPLETED', 'TASK_STATE_FAILED', 'TASK_STATE_CANCELED', 'TASK_STATE_REJECTED']);
+const terminal = CONTEXT_TERMINAL_STATES;
 /**
  * The ledger word for one wire task state. `wakePolicy` (§4.2) is expressed in ledger terms
  * (`failed` / `canceled` / `unknown`), so a notice path that only holds the wire state must translate
@@ -1326,6 +1420,8 @@ export class RemoteAgentGateway {
   readonly exemplars: ExemplarStore;
   readonly ledger: JobLedger;
   private readonly lease: FileA2AStore;
+  /** In-memory set of `${originSessionId}\0${noticeId}` already synced to `sessions.acknowledgeNotice` in this process. */
+  private readonly syncedAcknowledgedNotices = new Set<string>();
   private readonly stateFile: string;
   private readonly archiveFile: string;
   /** The small companion to the (potentially tens-of-MB) cold archive: just archived idempotency keys. */
@@ -1344,6 +1440,10 @@ export class RemoteAgentGateway {
   private readonly clients = new Map<string, Promise<Client>>();
   private readonly probeCards = new Map<string, { until: number; result: Promise<unknown> }>();
   private readonly probeFailures = new Map<string, number>();
+  /** Rate limit for dispatch-time forced re-probes of cached-unavailable targets (see `probeRecovery`). */
+  private readonly probeRecoveryLastAt = new Map<string, number>();
+  /** Single-flight: concurrent dispatches against one cached-failure target share one re-probe. */
+  private readonly probeRecoveryInFlight = new Map<string, Promise<void>>();
   /** In-memory exponential backoff for non-terminal jobs that keep failing or stay stuck without progress. */
   private readonly refreshBackoff = new Map<string, { failures: number; nextAt: number; stuckSince?: number }>();
   /** Last external `/invoke` read time per caller+job; bounds the courtesy polling window only. */
@@ -1365,11 +1465,31 @@ export class RemoteAgentGateway {
   readonly onInvokeRejected?: (audit: {
     status: 400; method: string; originSessionId?: string; kind: string;
     issues?: { path: string; code: string }[];
+    summary?: string;
   }) => void;
   private idleScannedAt = Number.NEGATIVE_INFINITY;
   /** taskId and status timestamp of INPUT_REQUIRED turns already warned about. */
   private readonly inputRequiredAlerts = new Map<string, { sessionId?: string; contextId: string; since: string }>();
+  /** Attempt ids whose "step passed but no terminal notice" warning has already been logged (noise suppression). */
+  private readonly stepNoticeMissingAlerts = new Set<string>();
   private closeFailures = 0;
+  /**
+   * Automatic-close bookkeeping per context: the job-state signature, the last warn time, and the
+   * per-reason backoff and failure count.
+   *
+   * In-memory on purpose, like {@link refreshBackoff}: it is transient retry state, not a ledger fact.
+   * A context whose job states change gets a fresh signature, so the next round re-evaluates instead
+   * of waiting out a backoff that belonged to the old situation.
+   */
+  private readonly contextCloseState = new Map<string, {
+    signature: string;
+    lastWarnAt: number;
+    reasons: Map<CloseReason, { attempts: number; nextAt: number; counted: boolean }>;
+  }>();
+  /** Closes deferred because the context still had a live job. Visible instead of silently swallowed. */
+  private busyCloseDefers = 0;
+  /** At most one close warning per context per minute: a stuck context cannot flood the log. */
+  private readonly closeWarnIntervalMs = 60_000;
   private reconciling?: Promise<void>;
   /** Watchdog bookkeeping for the background main loop; all times are `this.now()` milliseconds. */
   private reconcileStartedAt?: number;
@@ -1430,7 +1550,7 @@ export class RemoteAgentGateway {
     workbenchEvents?: { bufferSize?: number; maxStreams?: number; heartbeatMs?: number };
     /** Step 2 room debounce; tests set 0, production uses 2,000 ms. */
     roomDebounceMs?: number;
-    onInvokeRejected?: (audit: { status: 400; method: string; originSessionId?: string; kind: string; issues?: { path: string; code: string }[] }) => void } = {}) {
+    onInvokeRejected?: (audit: { status: 400; method: string; originSessionId?: string; kind: string; issues?: { path: string; code: string }[]; summary?: string }) => void } = {}) {
     this.config = configSchema.parse(input);
     this.now = options.now ?? Date.now;
     this.workbenchEvents = new WorkbenchEventHub({ ...(options.workbenchEvents ?? {}), now: this.now });
@@ -2619,12 +2739,12 @@ export class RemoteAgentGateway {
    * Cycle-safe (`seen`) and depth-capped (`PROCESS_REQUEST_MAX_DELEGATION_HOPS`): a corrupt or
    * adversarial loop can never hang a request, and a missing parent ends the walk.
    */
-  private ancestorJobsOf(jobId: string): LedgerJob[] {
+  private ancestorJobsOf(jobId: string, prebuiltRuns?: Map<string, { jobId: string; attemptId: string; createdAt: string }[]>): LedgerJob[] {
     let state: LedgerState;
     try { state = this.ledger.readonlyState(); } catch { return []; }
     const first = state.jobs[jobId];
     if (!first) return [];
-    const runs = this.sessionRunsBySession(state);
+    const runs = prebuiltRuns ?? this.sessionRunsBySession(state);
     const chain: LedgerJob[] = [], seen = new Set<string>([jobId]);
     let current: LedgerJob | undefined = first;
     while (chain.length < PROCESS_REQUEST_MAX_DELEGATION_HOPS) {
@@ -3362,7 +3482,8 @@ export class RemoteAgentGateway {
    * The plan never restates execution state: `executionStatus`, the steps and the acceptance records are
    * read live from the ledger, so a client cannot mistake `TodoItem.lifecycle` for a Job status.
    */
-  private asyncTodoProjection(originSessionId: string, todo: TodoItemView): Record<string, unknown> {
+  private asyncTodoProjection(originSessionId: string, todo: TodoItemView,
+    derivedRelations?: TodoDerivedRelationRow): Record<string, unknown> {
     const jobs = todo.jobs.map(link => {
       let view: LedgerJobView | undefined;
       try { view = this.ledger.get(originSessionId, link.jobId); } catch { view = undefined; }
@@ -3382,7 +3503,10 @@ export class RemoteAgentGateway {
         ...(history.length ? { latestAcceptance: history[history.length - 1] } : {}),
       };
     });
-    return { ...todo, jobs };
+    // S1: the derived relation projection is APPENDED to the existing `{...todo, jobs}` shape. It adds
+    // fields only — it never rewrites one — and it is dropped entirely when the derivation has no row
+    // for this todo, so the old projection stays byte-compatible for every existing consumer.
+    return { ...todo, jobs, ...(derivedRelations ? { derivedRelations } : {}) };
   }
 
   /** `async_todo_list`: one page of the origin's todo summaries plus the board revision and total. */
@@ -3391,17 +3515,69 @@ export class RemoteAgentGateway {
       ...(input.lifecycle !== undefined ? { lifecycle: input.lifecycle } : {}),
       ...(input.caseId !== undefined ? { caseId: input.caseId } : {}),
     };
-    const total = this.ledger.countAsyncTodos(input.originSessionId, filter);
     const page = this.ledger.listAsyncTodos(input.originSessionId, { ...filter, limit: input.limit, offset: input.offset });
-    const items = page.map(todo => this.asyncTodoProjection(input.originSessionId, todo));
-    return { boardRevision: this.asyncTodoBoardRevision(input.originSessionId), total, offset: input.offset, limit: input.limit, items };
+    // S1: ONE derivation for this request, computed from the CURRENT ledger bytes and then reused by
+    // every row of the page. The scope is the caller's own origin, so a list can never read another
+    // origin's board.
+    const state = this.ledger.readonlyState();
+    const board = state.asyncTodos?.[input.originSessionId];
+    const scopedIds = board
+      ? Object.values(board.items)
+        .filter(todo => (input.lifecycle === undefined || todo.lifecycle === input.lifecycle)
+          && (input.caseId === undefined || todo.caseId === input.caseId))
+        .map(todo => todo.todoId)
+      : [];
+    const wanted = input.todoIds !== undefined ? new Set(input.todoIds) : undefined;
+    const scopedTodoIds = wanted ? scopedIds.filter(todoId => wanted.has(todoId)) : scopedIds;
+    const derived = deriveTodoRelationProjection(state, {
+      originSessionId: input.originSessionId,
+      ...(input.caseId !== undefined ? { caseId: input.caseId } : {}),
+      ...(input.rootTodoId !== undefined ? { rootTodoId: input.rootTodoId } : {}),
+      ...(input.maxDepth !== undefined ? { maxDepth: input.maxDepth } : {}),
+      todoIds: scopedTodoIds,
+      limit: input.limit,
+      offset: input.offset,
+    });
+    // A root expansion OR an explicit todoIds filter is resolved BY the derivation, so the page is
+    // then exactly the derived slice — otherwise `total` (derived) and `items` (unfiltered) disagree.
+    const expanded = input.rootTodoId !== undefined || input.maxDepth !== undefined || input.todoIds !== undefined;
+    const items = expanded
+      ? derived.scope.items
+        .map(row => page.find(todo => derivedRowKey(todo) === derivedRowKey(row))
+          ?? this.ledger.getAsyncTodo(input.originSessionId, row.todoId))
+        .filter((todo): todo is TodoItemView => todo !== undefined)
+        .map(todo => this.asyncTodoProjection(input.originSessionId, todo, derived.rows.get(derivedRowKey(todo))))
+      : page.map(todo => this.asyncTodoProjection(input.originSessionId, todo, derived.rows.get(derivedRowKey(todo))));
+    return {
+      boardRevision: this.asyncTodoBoardRevision(input.originSessionId),
+      total: expanded ? derived.scope.pagination.total : scopedTodoIds.length,
+      offset: input.offset,
+      limit: input.limit,
+      items,
+      derivedRelationsScope: derived.scope,
+    };
   }
 
   /** `async_todo_get`: one todo (native Job/Step state and acceptance history included) or 404. */
-  private asyncTodoGet(originSessionId: string, todoId: string): Record<string, unknown> {
+  private asyncTodoGet(originSessionId: string, todoId: string,
+    options: { caseId?: string; rootTodoId?: string; maxDepth?: number } = {}): Record<string, unknown> {
     const todo = this.ledger.getAsyncTodo(originSessionId, todoId);
     if (!todo) throw new AsyncTodoError('not_found', `No async todo ${todoId} in origin scope`);
-    return { boardRevision: this.asyncTodoBoardRevision(originSessionId), item: this.asyncTodoProjection(originSessionId, todo) };
+    // S1: the scope is the todo's OWN origin — a detail can never widen the allow-list.
+    const derived = deriveTodoRelationProjection(this.ledger.readonlyState(), {
+      originSessionId,
+      ...((options.caseId ?? todo.caseId) !== undefined ? { caseId: options.caseId ?? todo.caseId } : {}),
+      ...(options.rootTodoId !== undefined ? { rootTodoId: options.rootTodoId } : {}),
+      ...(options.maxDepth !== undefined ? { maxDepth: options.maxDepth } : {}),
+      todoIds: [todoId],
+      limit: 1,
+      offset: 0,
+    });
+    return {
+      boardRevision: this.asyncTodoBoardRevision(originSessionId),
+      item: this.asyncTodoProjection(originSessionId, todo, derived.rows.get(derivedRowKey(todo))),
+      derivedRelationsScope: derived.scope,
+    };
   }
 
   /**
@@ -4010,6 +4186,9 @@ export class RemoteAgentGateway {
       return { ...this.ledgerView(input.originSessionId, replay.job.jobId), attemptId: replay.attempt.attemptId, requestedAttempt: replay.attempt };
     }
     this.assertDispatchOpen(input.originSessionId, options.jobId ?? input.parentJobRef?.jobId);
+    // A cached read-only probe failure must not blind-block every dispatch for the failure TTL.
+    // Try one rate-limited, single-flight forced re-probe first (no-op for healthy/unknown targets).
+    await this.reprobeBeforeDispatch(input.targetId);
     let resolved = this.targets.resolve(input.targetId, input.input);
     const continuingJob = options.jobId ? this.ledger.get(input.originSessionId, options.jobId) : undefined;
     const existingIsolation = options.jobId ? this.isolationRecordForJob(options.jobId) : undefined;
@@ -5617,6 +5796,7 @@ export class RemoteAgentGateway {
     const timeoutMs = connection.probePolicy?.timeoutMs ?? 5_000;
     const checkedScope = ['agent_card']; let connectionStatus: 'reachable' | 'unreachable' = 'reachable';
     let targetStatus: 'ready' | 'misconfigured' | 'unavailable' = 'ready'; let reasonCode: string | undefined;
+    let diagnostic: ReturnType<typeof classifyProbeError> | undefined;
     try {
       const key = `${connection.connectionId}:${connection.connectionVersion}`;
       let probe = options.force ? undefined : this.probeCards.get(key);
@@ -5635,17 +5815,50 @@ export class RemoteAgentGateway {
         checkedScope.push('cwd_realpath_permissions', ...(target.binding.allowedDirectories ? ['directory_scope'] : []));
         if (!report.ok) { targetStatus = 'misconfigured'; reasonCode = 'remote_preflight_failed'; }
       }
-    } catch { connectionStatus = 'unreachable'; targetStatus = 'unavailable'; reasonCode = 'read_only_probe_failed'; }
+    } catch (error) {
+      connectionStatus = 'unreachable'; targetStatus = 'unavailable'; reasonCode = 'read_only_probe_failed';
+      // Keep the original cause as a bounded, redacted diagnostic instead of collapsing every
+      // failure (5s timeout, ECONNREFUSED, DNS, HTTP status) into one indistinguishable code.
+      diagnostic = classifyProbeError(error);
+      checkedScope.push(`probe_failure:${diagnostic.kind}`);
+      if (diagnostic.httpStatus !== undefined) checkedScope.push(`probe_http_status:${diagnostic.httpStatus}`);
+      if (diagnostic.code) checkedScope.push(`probe_error_code:${diagnostic.code}`);
+      console.error(`[a2a-gateway] probeTarget failed ${JSON.stringify({ targetId, connectionId: target.connectionId,
+        reasonCode, kind: diagnostic.kind, ...(diagnostic.httpStatus !== undefined ? { httpStatus: diagnostic.httpStatus } : {}),
+        ...(diagnostic.code ? { code: diagnostic.code } : {}), detail: diagnostic.detail })}`);
+    }
     const failureKey = `${targetId}:${target.configVersion}:${connection.connectionVersion}`;
     const failureCount = targetStatus === 'ready' ? 0 : (this.probeFailures.get(failureKey) ?? 0) + 1;
     this.probeFailures.set(failureKey, failureCount);
-    const ttl = targetStatus === 'ready' ? baseTtl : Math.min(600_000, baseTtl * 2 ** Math.min(failureCount, 6));
+    const ttl = targetStatus === 'ready' ? baseTtl : Math.min(this.config.probeRecovery.maxFailureTtlMs, baseTtl * 2 ** Math.min(failureCount, 6));
     const health = { targetId, configVersion: target.configVersion, connectionId: target.connectionId,
       connectionVersion: connection.connectionVersion, checkedAt, validUntil: new Date(Date.now() + ttl).toISOString(), checkedScope,
       connectionStatus, targetStatus, failureCount, ...(reasonCode ? { reasonCode } : {}) };
     this.targets.recordProbe(health);
     return { ...this.targets.invoke('execution_target_probe', { targetId }) as any, performed: true, health,
+      ...(diagnostic ? { diagnostic } : {}),
       unverified: ['arbitrary_task_success', 'model_quota', ...(target.binding.agentPreset ? ['preset_existence'] : [])] };
+  }
+  /**
+   * Cached-unavailable targets fail every dispatch for the whole exponential TTL window (up to 10
+   * minutes). A single transient 5s timeout should not cause minutes of blind collisions: attempt
+   * ONE forced re-probe before dispatch, rate limited and single-flight so a storm of callers can
+   * never hammer a dead host. If the host recovered, `recordProbe` flips health to ready and the
+   * caller's `resolve()` succeeds; if not, the cached failure (with its fresh diagnostic) stands.
+   */
+  private async reprobeBeforeDispatch(targetId: string): Promise<void> {
+    const policy = this.config.probeRecovery;
+    if (!policy.enabled || this.closed) return;
+    const health = this.targets.getHealth(targetId);
+    if (!health || health.reasonCode !== 'read_only_probe_failed') return;
+    const inFlight = this.probeRecoveryInFlight.get(targetId);
+    if (inFlight) { await inFlight; return; }
+    const last = this.probeRecoveryLastAt.get(targetId) ?? Number.NEGATIVE_INFINITY;
+    if (this.now() - last < policy.minIntervalMs) return;
+    this.probeRecoveryLastAt.set(targetId, this.now());
+    const attempt = (async () => { try { await this.probeTarget(targetId, { force: true }); } catch { /* diagnostics are logged inside probeTarget */ } })();
+    this.probeRecoveryInFlight.set(targetId, attempt);
+    try { await attempt; } finally { if (this.probeRecoveryInFlight.get(targetId) === attempt) this.probeRecoveryInFlight.delete(targetId); }
   }
   private client(remote: string, pinnedEndpoint?: string): Promise<Client> {
     const configured = this.config.remotes[remote];
@@ -5987,39 +6200,10 @@ export class RemoteAgentGateway {
     const stepIncomplete = this.stepJobIncomplete(job);
     /** A newly persisted, owner-bound notice that must be queued on the main path, not left to `reconcile()`. */
     let immediateDelivery: { notice: RemoteAgentNotice; deliveryId: string } | undefined;
-    if (actionable.has(state) && !stepIncomplete) {
-      const reason = state === 'TASK_STATE_CANCELED' && job.attemptId ? this.state.executionCancellations?.[job.attemptId]?.reason : undefined;
-      const failure = failureOf(task);
-      // An atomic task's terminal notice carries its gate verdict and gated next steps. Both come from
-      // the frozen pre-dispatch spec, never from the worker's own text.
-      const atomicOutcome = this.atomicTaskOutcomeOf(job, this.standardState(state), task);
-      const noticeId = createHash('sha256').update(JSON.stringify([job.remote, job.taskId, state, task.status?.timestamp])).digest('hex');
-      const deliveryId = `a2a-notice:${noticeId}`;
-      const ownerBound = this.sessions.hasBinding(job.originSessionId);
-      if (!this.state.notices.some(value => value.notice.noticeId === noticeId)) {
-        const singleStepSnapshot = this.asyncTodoSnapshotForJob(job.originSessionId, job.ledgerJobId, ledgerStatusOfWireState(state));
-        const notice: RemoteAgentNotice = { noticeId, originSessionId: job.originSessionId, remote: job.remote, taskId: job.taskId, contextId: job.contextId,
-          cwd: job.cwd, agentPreset: job.agentPreset, title: job.title, state, result: reason ? `${reason}\n\n${resultText(task)}`.trim() : resultText(task),
-          ...(artifactLinks(task).length ? { artifactLinks: artifactLinks(task) } : {}),
-          ...(atomicOutcome?.atomicTaskReceipt ? { atomicTaskReceipt: atomicOutcome.atomicTaskReceipt } : {}),
-          // The gate verdict is the gateway's own conclusion (execution status + frozen spec), so the
-          // notice can never render "门禁：通过" for a failed round that merely carries `ok: true` in text.
-          ...(atomicOutcome ? { atomicTaskGate: atomicOutcome.gate } : {}),
-          ...(atomicOutcome ? { suggestedNextSteps: atomicOutcome.suggestedNextSteps } : {}),
-          ...(failure ? { error: noticeErrorSummary(failure) } : {}), ...(singleStepSnapshot ? { asyncTodoSnapshot: singleStepSnapshot } : {}),
-          createdAt: new Date().toISOString() };
-        this.state.notices.push({
-          ...(ownerBound ? { sessionDeliveryId: deliveryId } : { target: job.notificationTarget }),
-          notice,
-        });
-        // P1: a terminal owner notice is a wake in its own right. Record it as a quiet anchor so the
-        // Watchdog waits a FULL quietGraceMs after the wake (not only after the Job completion).
-        if (ownerBound) this.ledger.recordAsyncTodoOwnerWake(job.originSessionId, new Date(this.now()).toISOString());
-        // Main-path decoupling: a bound owner is served here and now. `reconcile()` stays the backfill path for
-        // every other record, but a stalled background loop can no longer strand a finished single-step task.
-        if (ownerBound) immediateDelivery = { notice, deliveryId };
-        dirty = true;
-      }
+    if (!stepIncomplete) {
+      const emitted = this.emitSingleRoundTerminalNotice(job, task, state);
+      if (emitted.created) dirty = true;
+      immediateDelivery = emitted.delivery;
     }
     if (job.attemptId) {
       const observed = { ...this.resultObservation(task), stale: false, ...(job.routing ? { routing: job.routing } : {}),
@@ -6058,6 +6242,51 @@ export class RemoteAgentGateway {
     }
     if (oneShotShouldClose(job.lifecycle, state, this.taskAcknowledged(job, state))) this.releaseOneShot(job);
     try { this.notifyTaskSubscribers(job, task); } catch { /* subscriber fan-out must not block the owner */ }
+  }
+  /**
+   * Build and persist the single-round terminal notice for a wrapper Job. This is the ONE formula for
+   * the per-attempt notice: `update()` owns it on the normal path, and `emitStepJobTerminalNoticeIfReady()`
+   * calls it for a `continue` round whose step flow became terminal AFTER the wrapper task was already
+   * terminal (the 9h44m silent-emission incident). Both paths share the same deterministic noticeId, so
+   * whichever runs first wins and a later replay is deduped — exactly one notice per attempt.
+   *
+   * Returns `created: false` when the state is not actionable or an identical notice already exists;
+   * `delivery` is populated only for an owner-bound notice that the caller should enqueue immediately.
+   */
+  private emitSingleRoundTerminalNotice(job: Job, task: Task, state: string): {
+    created: boolean; delivery?: { notice: RemoteAgentNotice; deliveryId: string };
+  } {
+    if (!actionable.has(state)) return { created: false };
+    const reason = state === 'TASK_STATE_CANCELED' && job.attemptId ? this.state.executionCancellations?.[job.attemptId]?.reason : undefined;
+    const failure = failureOf(task);
+    // An atomic task's terminal notice carries its gate verdict and gated next steps. Both come from
+    // the frozen pre-dispatch spec, never from the worker's own text.
+    const atomicOutcome = this.atomicTaskOutcomeOf(job, this.standardState(state), task);
+    const noticeId = createHash('sha256').update(JSON.stringify([job.remote, job.taskId, state, task.status?.timestamp])).digest('hex');
+    const deliveryId = `a2a-notice:${noticeId}`;
+    const ownerBound = this.sessions.hasBinding(job.originSessionId);
+    if (this.state.notices.some(value => value.notice.noticeId === noticeId)) return { created: false };
+    const singleStepSnapshot = this.asyncTodoSnapshotForJob(job.originSessionId, job.ledgerJobId, ledgerStatusOfWireState(state));
+    const notice: RemoteAgentNotice = { noticeId, originSessionId: job.originSessionId, remote: job.remote, taskId: job.taskId, contextId: job.contextId,
+      cwd: job.cwd, agentPreset: job.agentPreset, title: job.title, state, result: reason ? `${reason}\n\n${resultText(task)}`.trim() : resultText(task),
+      ...(artifactLinks(task).length ? { artifactLinks: artifactLinks(task) } : {}),
+      ...(atomicOutcome?.atomicTaskReceipt ? { atomicTaskReceipt: atomicOutcome.atomicTaskReceipt } : {}),
+      // The gate verdict is the gateway's own conclusion (execution status + frozen spec), so the
+      // notice can never render "门禁：通过" for a failed round that merely carries `ok: true` in text.
+      ...(atomicOutcome ? { atomicTaskGate: atomicOutcome.gate } : {}),
+      ...(atomicOutcome ? { suggestedNextSteps: atomicOutcome.suggestedNextSteps } : {}),
+      ...(failure ? { error: noticeErrorSummary(failure) } : {}), ...(singleStepSnapshot ? { asyncTodoSnapshot: singleStepSnapshot } : {}),
+      createdAt: new Date().toISOString() };
+    this.state.notices.push({
+      ...(ownerBound ? { sessionDeliveryId: deliveryId } : { target: job.notificationTarget }),
+      notice,
+    });
+    // P1: a terminal owner notice is a wake in its own right. Record it as a quiet anchor so the
+    // Watchdog waits a FULL quietGraceMs after the wake (not only after the Job completion).
+    if (ownerBound) this.ledger.recordAsyncTodoOwnerWake(job.originSessionId, new Date(this.now()).toISOString());
+    // Main-path decoupling: a bound owner is served here and now. `reconcile()` stays the backfill path for
+    // every other record, but a stalled background loop can no longer strand a finished single-step task.
+    return { created: true, ...(ownerBound ? { delivery: { notice, deliveryId } } : {}) };
   }
   /** True when this wrapper job belongs to a multi-step ledger job that has not yet passed every step. */
   /**
@@ -6188,10 +6417,37 @@ export class RemoteAgentGateway {
     const status = view.executionStatus;
     if (!['completed', 'canceled', 'failed', 'rejected'].includes(status)) return;
     const currentAttempt = view.attempts.find(item => item.attemptId === view.currentAttemptId);
+    // Prefer the wrapper job that belongs to the current attempt: after a `continue` the same ledger
+    // job has several wrapper rows, and the old round's taskId/contextId/remote must not leak into the
+    // new terminal notice. Fall back to any wrapper for older single-attempt records.
+    const raw = this.state.jobs.find(item => item.ledgerJobId === jobId && item.attemptId === view.currentAttemptId)
+      ?? this.state.jobs.find(item => item.ledgerJobId === jobId);
     // A continue round on a terminal step flow is NOT a step-flow completion: its wrapper `update()`
-    // owns the single-round terminal notice. Emitting the generic step-job notice here would duplicate
-    // it and, for a history that contains a canceled step, would claim the wrong "全部步骤已通过" text.
-    if (currentAttempt?.operation === 'continue' && stepFlowIsTerminal(view.steps)) return;
+    // owns the single-round terminal notice (latest reply text, artifact links), never the generic
+    // all-passed text. Historically this path just returned, but the wrapper task often goes terminal
+    // BEFORE the step is marked passed: `update()` then suppressed the notice (step flow not terminal
+    // yet) and `refreshJobs` never revisits a terminal wrapper — the notice was stranded until an
+    // explicit query. Emit the SAME single-round notice here, deduped by the identical noticeId, so
+    // exactly one notice is produced whichever path gets there first.
+    if (currentAttempt?.operation === 'continue' && stepFlowIsTerminal(view.steps)) {
+      if (raw && terminal.has(taskState(raw))) {
+        const emitted = this.emitSingleRoundTerminalNotice(raw, Task.fromJSON(raw.task), taskState(raw));
+        if (emitted.created) {
+          this.save();
+          if (emitted.delivery && this.sessions.healthy && this.sessions.hasBinding(originSessionId)) {
+            try {
+              if (!this.sessions.hasDelivery(originSessionId, emitted.delivery.deliveryId)) {
+                this.sessions.enqueue({ originSessionId, messageId: emitted.delivery.deliveryId,
+                  notice: { form: 'notice', summary: formatNoticeSummary(emitted.delivery.notice) },
+                  text: formatNotice(emitted.delivery.notice) });
+              }
+            } catch { /* durable notice is already persisted; reconcile() backfills it */ }
+            void this.sessions.reconcile().catch(() => {});
+          }
+        }
+      }
+      return;
+    }
     // Async Todo v1: a vertical queue's terminal notice is bound to its AGGREGATE delivery revision, so
     // a person rollback → re-run (d1 → d2) produces a fresh notice while a traditional multi-step job
     // keeps its historical `['step-job-terminal', sourceId, jobId, status]` identity byte for byte.
@@ -6200,11 +6456,6 @@ export class RemoteAgentGateway {
       : ['step-job-terminal', this.ledger.sourceId, jobId, status];
     const noticeId = createHash('sha256').update(JSON.stringify(noticeKey)).digest('hex');
     if (this.state.notices.some(record => record.notice.noticeId === noticeId)) return;
-    // Prefer the wrapper job that belongs to the current attempt: after a `continue` the same ledger
-    // job has several wrapper rows, and the old round's taskId/contextId/remote must not leak into the
-    // new terminal notice. Fall back to any wrapper for older single-attempt records.
-    const raw = this.state.jobs.find(item => item.ledgerJobId === jobId && item.attemptId === view.currentAttemptId)
-      ?? this.state.jobs.find(item => item.ledgerJobId === jobId);
     const attempt = currentAttempt;
     const snap = attempt?.targetSnapshot as { remote?: unknown; cwd?: unknown } | undefined;
     const result = status === 'completed' ? '全部步骤已通过' : status === 'canceled' ? '任务已中止' : '任务失败';
@@ -6244,6 +6495,43 @@ export class RemoteAgentGateway {
     } catch { /* subscriber fan-out must never break the terminal emission */ }
     this.safeReconcileCaseNodeForJob(originSessionId, jobId);
     this.flush();
+  }
+  /**
+   * Minimal observability for the silent-emission class of bugs: a step flow that has fully passed,
+   * whose job folded terminal, but with NO terminal notice at all after `stepNoticeMissingAlertMs`
+   * is a defect worth surfacing (a real incident waited 9h44m for an explicit query). Warn ONCE per
+   * (job, current attempt, status) via the existing console.warn channel; the in-memory set keeps the
+   * ~3s reconcile loop from flooding the log.
+   */
+  private reconcileStepNoticeMissing(): void {
+    const threshold = this.config.stepNoticeMissingAlertMs;
+    if (!Number.isFinite(threshold) || threshold <= 0) return;
+    const nowMs = this.now();
+    for (const job of Object.values(this.ledger.readonlyState().jobs)) {
+      if (!job.steps?.length || !stepFlowIsTerminal(job.steps)) continue;
+      if (!['completed', 'canceled', 'failed', 'rejected'].includes(job.executionStatus)) continue;
+      const key = `${job.jobId}:${job.currentAttemptId}:${job.executionStatus}`;
+      if (this.stepNoticeMissingAlerts.has(key)) continue;
+      const passedAts = job.steps.filter(step => step.status === 'passed')
+        .map(step => Date.parse(step.passedAt ?? '')).filter(value => Number.isFinite(value));
+      if (!passedAts.length) continue;
+      const firstPassedAt = Math.min(...passedAts);
+      const elapsedMs = nowMs - firstPassedAt;
+      if (elapsedMs < threshold) continue;
+      const genericNoticeId = createHash('sha256').update(JSON.stringify(job.queueDelivery
+        ? ['step-job-terminal', this.ledger.sourceId, job.jobId, job.executionStatus, job.queueDelivery.resultRevision]
+        : ['step-job-terminal', this.ledger.sourceId, job.jobId, job.executionStatus])).digest('hex');
+      if (this.state.notices.some(record => record.notice.noticeId === genericNoticeId)) continue;
+      const wrapper = this.state.jobs.find(item => item.ledgerJobId === job.jobId && item.attemptId === job.currentAttemptId);
+      if (wrapper && terminal.has(taskState(wrapper))) {
+        const singleId = createHash('sha256').update(JSON.stringify([wrapper.remote, wrapper.taskId,
+          taskState(wrapper), Task.fromJSON(wrapper.task).status?.timestamp])).digest('hex');
+        if (this.state.notices.some(record => record.notice.noticeId === singleId)) continue;
+      }
+      this.stepNoticeMissingAlerts.add(key);
+      console.warn(`[a2a-gateway] step notice missing: job=${job.jobId} attempt=${job.currentAttemptId} `
+        + `status=${job.executionStatus} passedAt=${new Date(firstPassedAt).toISOString()} elapsedMs=${elapsedMs}`);
+    }
   }
   /**
    * Emit a deterministic per-step `progress` subscriber event while a multi-step job is still active.
@@ -6551,6 +6839,8 @@ export class RemoteAgentGateway {
           if (!['completed', 'canceled', 'failed', 'rejected'].includes(job.executionStatus)) continue;
           this.emitStepJobTerminalNoticeIfReady(job.originSessionId, job.jobId);
         }
+        // Silent-emission safety net: warn once when a passed step flow has no notice after the threshold.
+        this.reconcileStepNoticeMissing();
       }, phaseTimeoutMs);
       await this.runReconcilePhase('reconcileCaseNodes', () => this.reconcileCaseNodesForTerminalJobs(), phaseTimeoutMs);
       await this.runReconcilePhase('reconcileCancellations', async () => {
@@ -6595,7 +6885,14 @@ export class RemoteAgentGateway {
         // The persisted notice owns its route. Later bindings must not double-deliver old webhooks.
         for (const record of this.state.notices) {
           if (!record.sessionDeliveryId) continue;
-          if (record.acknowledged) { this.sessions.acknowledgeNotice(record.notice.originSessionId, record.notice.noticeId); continue; }
+          if (record.acknowledged) {
+            const ackKey = `${record.notice.originSessionId}\0${record.notice.noticeId}`;
+            if (!this.syncedAcknowledgedNotices.has(ackKey)) {
+              this.sessions.acknowledgeNotice(record.notice.originSessionId, record.notice.noticeId);
+              this.syncedAcknowledgedNotices.add(ackKey);
+            }
+            continue;
+          }
           const notice = record.notice;
           // Keep already-persisted queue text immutable across notification format upgrades.
           if (this.sessions.hasDelivery(notice.originSessionId, record.sessionDeliveryId)) continue;
@@ -6638,10 +6935,7 @@ export class RemoteAgentGateway {
       await this.runReconcilePhase('deliverWebhooks', () => Promise.allSettled(this.state.notices
         .filter(record => record.target && !record.delivered && !record.acknowledged).map(record => this.deliver(record))), phaseTimeoutMs);
       await this.runReconcilePhase('releaseOneShots', () => {
-        for (const job of this.state.jobs) {
-          if (this.closed) break;
-          if (oneShotShouldClose(job.lifecycle, taskState(job), this.taskAcknowledged(job, taskState(job)))) this.releaseOneShot(job);
-        }
+        this.releaseOneShots();
       }, phaseTimeoutMs);
       await this.runReconcilePhase('reconcileIdleSessions', () => this.reconcileIdleSessions(), phaseTimeoutMs);
       await this.runReconcilePhase('reconcileAutomationAcks', () => this.automation?.reconcileAcknowledgements(), phaseTimeoutMs);
@@ -7630,7 +7924,11 @@ export class RemoteAgentGateway {
     if (method === 'async_todo_list') return this.asyncTodoList(asyncTodoListSchema.parse(params));
     if (method === 'async_todo_get') {
       const input = asyncTodoGetSchema.parse(params);
-      return this.asyncTodoGet(input.originSessionId, input.todoId);
+      return this.asyncTodoGet(input.originSessionId, input.todoId, {
+        ...(input.caseId !== undefined ? { caseId: input.caseId } : {}),
+        ...(input.rootTodoId !== undefined ? { rootTodoId: input.rootTodoId } : {}),
+        ...(input.maxDepth !== undefined ? { maxDepth: input.maxDepth } : {}),
+      });
     }
     if (method === 'async_todo_delete') {
       const input = asyncTodoDeleteSchema.parse(params);
@@ -7643,6 +7941,38 @@ export class RemoteAgentGateway {
     }
     if (method === 'async_todo_dispatch') return this.dispatchAsyncTodo(asyncTodoDispatchSchema.parse(params));
     if (method === 'async_todo_review') return this.asyncTodoReview(asyncTodoReviewSchema.parse(params));
+    if (method === 'async_todo_watchdog_configure') {
+      const input = asyncTodoWatchdogConfigureSchema.parse(params);
+      this.assertAsyncTodoCoachClaim(input.decidedBy, 'async_todo_watchdog_configure');
+      const port = resolveHeartbeatPort(this.ledger);
+      if (!port) throw new AsyncTodoError('conflict', 'async_todo_watchdog_configure requires the execution heartbeat contract (39f5ef33); it is not available on this ledger');
+      const current = port.getHeartbeatState(input.originSessionId);
+      if (input.heartbeat === undefined) {
+        // READ: no board write. A never-configured origin reports the resolved opt-in default.
+        return { originSessionId: input.originSessionId, heartbeat: current.config,
+          ...(current.state ? { state: current.state } : {}) };
+      }
+      // Gateway-level CAS guards. The authoritative concurrency guard is `expectedWindowStart` on
+      // `recordHeartbeatNudge`; execution's configureHeartbeat deliberately does not move boardRevision.
+      const boardRevision = this.ledger.getAsyncTodoBoard(input.originSessionId)?.boardRevision ?? 0;
+      if (input.expectedBoardRevision !== undefined && input.expectedBoardRevision !== boardRevision) {
+        throw new AsyncTodoError('conflict', `stale boardRevision: expected ${boardRevision}`);
+      }
+      if (input.expectedWindowStart !== undefined && current.state?.windowStart !== input.expectedWindowStart) {
+        throw new AsyncTodoError('conflict', 'stale heartbeat windowStart');
+      }
+      const heartbeat: AsyncTodoHeartbeatConfig = {
+        enabled: input.heartbeat.enabled,
+        ...(input.heartbeat.quietGraceMs !== undefined ? { quietGraceMs: input.heartbeat.quietGraceMs } : {}),
+        ...(input.heartbeat.maxNudges !== undefined ? { maxNudges: input.heartbeat.maxNudges } : {}),
+        ...(input.heartbeat.intervalMs !== undefined ? { intervalMs: input.heartbeat.intervalMs } : {}),
+      };
+      const configured = port.configureHeartbeat(input.originSessionId, heartbeat, new Date(this.now()).toISOString());
+      // The config is durable before the caller sees it: a later reconcile must already read it.
+      this.flush();
+      return { originSessionId: input.originSessionId, heartbeat: configured.config,
+        ...(configured.state ? { state: configured.state } : {}) };
+    }
     if (method === 'execution_review') {
       const { originSessionId, jobId, ...review } = executionReviewSchema.parse(params);
       // §5.4 item 4 acceptance boundary: NO caller may claim to be a person over RPC — for every job,
@@ -7685,6 +8015,29 @@ export class RemoteAgentGateway {
       }
       return result;
     }
+    if (method === 'ticket_proposal_decide') {
+      const input = ticketProposalDecideSchema.parse(params);
+      if (input.decidedBy.kind !== 'coach') {
+        throw new TicketError('ticket_proposal_decide cannot claim decidedBy.kind="person"; human proposal decisions must use the workbench page or page relay', 'forbidden');
+      }
+      const job = this.ledger.get(input.originSessionId, input.jobId);
+      if (input.expectedAttemptId !== undefined && input.expectedAttemptId !== job.currentAttemptId) {
+        throw new TicketError('当前任务已进入新执行轮次，请刷新后再审批提议。', 'conflict');
+      }
+      const ticket = this.ledger.ticket(input.originSessionId, input.jobId);
+      if (input.expectedRound !== undefined && input.expectedRound !== ticket.round) {
+        throw new TicketError('当前质检单已进入新轮次，请刷新后再审批提议。', 'conflict');
+      }
+      const decidedBy = input.decidedBy;
+      const settled = invokeTicket(this.ledger, 'ticket_proposal', {
+        originSessionId: input.originSessionId, jobId: input.jobId, proposalId: input.proposalId,
+        state: input.state, ...(input.note !== undefined ? { note: input.note } : {}),
+        by: { kind: 'coach' as const, ...(decidedBy.agent !== undefined ? { agent: decidedBy.agent } : {}),
+          ...(decidedBy.sessionId !== undefined ? { sessionId: decidedBy.sessionId } : {}) },
+      }, { rejectPersonRpc: true });
+      await this.scheduleAcceptedProposal(settled, input.jobId, input.proposalId);
+      return settled;
+    }
     if (Object.hasOwn(TICKET_METHODS, method)) {
       // Fail closed: an RPC/agent caller must never settle a proposal as a person. `ticket_proposal` is the
       // one method a human decides (governance proposals are two-key, human-only), so only the workbench page
@@ -7692,7 +8045,8 @@ export class RemoteAgentGateway {
       // which calls invokeTicket directly and records via: 'page' | 'relay'. Passing rejectPersonRpc makes
       // invokeTicket parse the params first (malformed input → ZodError → HTTP 400) and then reject a schema-valid
       // by.kind === 'person' or an omitted `by` as forbidden (HTTP 403), so a real permission denial stays 403
-      // while a bad body is 400. `a2a_ticket_proposal_decide` MCP injects coachActor(), so it stays valid.
+      // while a bad body is 400. The coordinator MCP / DSH `ticket_proposal_decide` alias above maps its
+      // `decidedBy` to an explicit coach `by` before reaching this same ticket path.
       const ticket = invokeTicket(this.ledger, method, params, { rejectPersonRpc: true });
       const body = params && typeof params === 'object' ? params as { originSessionId?: string; jobId?: string; status?: string; proposalId?: string } : {};
       // Any accepted proposal (via /invoke or workbench) schedules one open backlog row when workbench.projectRoot is configured.
@@ -7907,6 +8261,7 @@ export class RemoteAgentGateway {
       if (!notice) throw new Error('Notice not found for this origin session');
       notice.acknowledged = true; this.save();
       this.sessions.acknowledgeNotice(input.originSessionId, input.noticeId);
+      this.syncedAcknowledgedNotices.add(`${input.originSessionId}\0${input.noticeId}`);
       // PR-T1: mirror the execution-notice ack into the trace clock + return window.
       this.recordNoticeAck(input.originSessionId, input.noticeId, new Date(this.now()).toISOString());
       const acked = this.state.jobs.find(item => item.originSessionId === input.originSessionId && item.taskId === notice.notice.taskId);
@@ -8054,14 +8409,28 @@ export class RemoteAgentGateway {
       }
       if (request.status === 'pending') return;
       const decidedByKind = request.answer?.decidedBy?.kind;
+      // The resolved frame carries the same read-only answer preview as the subscriber notice, so a
+      // page or a room that only listens to the event stream still shows what the person answered.
+      const answerPreview = this.processAnswerPreview(request);
       const data = { ...shared, requestId: request.requestId, kind: request.kind, status: request.status,
-        outcome: request.answer?.outcome ?? request.status, ...(decidedByKind ? { decidedByKind } : {}) };
+        outcome: request.answer?.outcome ?? request.status, ...(decidedByKind ? { decidedByKind } : {}),
+        ...(answerPreview ? { answerPreview } : {}) };
       this.rooms.relayProcess({ name: 'process_request_resolved', originSessionId: job.originSessionId, sessionId: request.sessionId, data });
       this.workbenchEvents.publish({
         name: 'process_request_resolved', jobId: request.jobId, originSessionId: job.originSessionId,
         ancestorOriginSessionIds, sourceJobId: request.jobId, data,
       });
     } catch { /* a frame is best-effort and must never change a durable decision */ }
+  }
+  /**
+   * The answer a person gave, as one bounded read-only line. It is built from the recorded answer only
+   * (never the prompt or the tool output) and is redacted exactly like the other person-facing event
+   * text, so the SSE frame and the subscriber notice can never disagree.
+   */
+  private processAnswerPreview(request: ProcessRequest): string | undefined {
+    if (request.kind !== 'question' || !request.answer) return undefined;
+    const preview = answerPreviewFromAnswer(request.answer.answers, request.answer.answerDetails, request.questions ?? []);
+    return preview ? redactEventText(preview) : undefined;
   }
   /**
    * Emit `task_updated` for the jobs a committed ledger write actually touched. Instead of scanning the
@@ -8234,71 +8603,50 @@ export class RemoteAgentGateway {
   workbenchList(query: WorkbenchListQuery & { originSessionId?: string; includeDescendants?: boolean | '1' } = {}) {
     const { originSessionId, includeDescendants, ...rest } = query;
     if (!originSessionId) return listWorkbenchTasksFromSource(this.workbenchSource(), rest);
-    // PR-Step1: an origin-scoped list still counts exactly. Each filter is paged through the same
-    // projection, then narrowed to the requested origin, so `total`/`counts` describe the SCOPED set.
+    // PR-Step1: an origin-scoped list still counts exactly, in ONE summary pass over the hot ledger
+    // (without indexing ledger.events or paginating across all 4 filters).
     // `includeDescendants` widens the scope to the delegation chain below this origin, which is the
     // SAME chain the SSE scope and the approvals use: a panel that asks for "this session's
     // subtasks" must also see the tasks its own children dispatched.
-    const filter = rest.filter ?? 'all';
-    const offset = Math.max(0, Math.trunc(rest.offset ?? 0));
-    const limit = Math.min(200, Math.max(1, Math.trunc(rest.limit ?? 50)));
-    const counts = { all: 0, pending: 0, working: 0, failed: 0 };
-    let matches: AcpTaskSummary[] = [];
-    // The delegation scope is computed ONCE per request: walking the ancestor chain of every job
-    // is expensive, and the four filter kinds must not each pay for it.
     const lineageScope = includeDescendants === true || includeDescendants === '1'
       ? this.workbenchOriginJobIds(originSessionId)
       : undefined;
-    const scoped = lineageScope
-      ? (kind: 'all' | 'pending' | 'working' | 'failed') => this.lineageWorkbenchTasks(originSessionId, kind, lineageScope)
-      : (kind: 'all' | 'pending' | 'working' | 'failed') => this.scopedWorkbenchTasks(originSessionId, kind);
-    for (const kind of ['all', 'pending', 'working', 'failed'] as const) {
-      const list = scoped(kind);
-      counts[kind] = list.length;
-      if (kind === filter) matches = list;
-    }
-    return { items: matches.slice(offset, offset + limit), total: matches.length, counts, offset, limit };
-  }
-  /** Every visible task owned by exactly this origin session, across all pages of one filter. */
-  private scopedWorkbenchTasks(originSessionId: string, filter: 'all' | 'pending' | 'working' | 'failed'): AcpTaskSummary[] {
-    const source = this.workbenchSource(), matches: AcpTaskSummary[] = [];
-    let offset = 0;
-    for (;;) {
-      const page = listWorkbenchTasksFromSource(source, { filter, limit: 200, offset });
-      for (const item of page.items) if (item.originSessionId === originSessionId) matches.push(item);
-      offset += page.items.length;
-      if (page.items.length === 0 || offset >= page.total) break;
-    }
-    return matches;
+    const predicate = lineageScope
+      ? (item: AcpTaskSummary) => lineageScope.has(item.jobId)
+      : (item: AcpTaskSummary) => item.originSessionId === originSessionId;
+    return listScopedWorkbenchTasksFromSource(this.workbenchSource(), predicate, rest);
   }
   /**
-   * Every visible task owned by this origin session OR delegated below it, across all pages of one
-   * filter. The delegation chain is the one `workbenchOriginJobIds` walks, so the rows, the SSE
-   * scope and the snapshot counts all describe the SAME set.
+   * Every visible task owned by this origin session OR delegated below it, in one pass. The
+   * delegation chain is the one `workbenchOriginJobIds` walks, so the rows, the SSE scope and the
+   * snapshot counts all describe the SAME set.
    */
-  private lineageWorkbenchTasks(originSessionId: string, filter: 'all' | 'pending' | 'working' | 'failed', scope?: Set<string>): AcpTaskSummary[] {
+  private lineageWorkbenchTasks(originSessionId: string, filter: 'all' | 'pending' | 'working' | 'failed', scope?: Set<string>, limit?: number): AcpTaskSummary[] {
     const jobScope = scope ?? this.workbenchOriginJobIds(originSessionId);
-    const source = this.workbenchSource(), matches: AcpTaskSummary[] = [];
-    let offset = 0;
-    for (;;) {
-      const page = listWorkbenchTasksFromSource(source, { filter, limit: 200, offset });
-      for (const item of page.items) if (jobScope.has(item.jobId)) matches.push(item);
-      offset += page.items.length;
-      if (page.items.length === 0 || offset >= page.total) break;
-    }
-    return matches;
+    if (jobScope.size === 0) return [];
+    return filterWorkbenchSummariesFromSource(this.workbenchSource(), item => jobScope.has(item.jobId), filter, limit);
   }
   /**
    * The job ids a coach's own origin may act on: jobs it owns, plus every job whose delegation ancestor
    * chain contains it. This is the same structural chain the process-request bubble-up walks.
+   * Builds `sessionRunsBySession` ONCE per call so the walk stays O(attempts + jobs * depth).
    */
   private workbenchOriginJobIds(originSessionId: string): Set<string> {
     let state: LedgerState;
     try { state = this.ledger.readonlyState(); } catch { return new Set(); }
+    const runs = this.sessionRunsBySession(state);
     const ids = new Set<string>();
     for (const job of Object.values(state.jobs)) {
       if (job.originSessionId === originSessionId) { ids.add(job.jobId); continue; }
-      if (this.ancestorJobsOf(job.jobId).some(ancestor => ancestor.originSessionId === originSessionId)) ids.add(job.jobId);
+      const seen = new Set<string>([job.jobId]);
+      let current: LedgerJob | undefined = job;
+      for (let hop = 0; hop < PROCESS_REQUEST_MAX_DELEGATION_HOPS; hop++) {
+        const parent: LedgerJob | undefined = current ? this.structuralParentOf(state, current, runs) : undefined;
+        if (!parent || seen.has(parent.jobId)) break;
+        if (parent.originSessionId === originSessionId) { ids.add(job.jobId); break; }
+        seen.add(parent.jobId);
+        current = parent;
+      }
     }
     return ids;
   }
@@ -8596,14 +8944,15 @@ export class RemoteAgentGateway {
     // counts, and a subscription that names a disallowed origin sees an empty stream (0/0).
     const allowed = this.workbenchAllowedOrigins();
     let jobs: LedgerJob[] = [];
+    let lineageScope: Set<string> | undefined;
     try {
       const all = Object.values(this.ledger.readonlyState().jobs);
       const visible = allowed ? all.filter(job => allowed.has(job.originSessionId)) : all;
       if (originSessionId === undefined) jobs = visible;
       else if (allowed && !allowed.has(originSessionId)) jobs = [];
       else {
-        const scope = this.workbenchOriginJobIds(originSessionId);
-        jobs = visible.filter(job => scope.has(job.jobId));
+        lineageScope = this.workbenchOriginJobIds(originSessionId);
+        jobs = visible.filter(job => lineageScope!.has(job.jobId));
       }
     } catch { jobs = []; }
     const activeTaskCount = jobs.filter(job => !ledgerTerminalStatuses.has(job.executionStatus)).length;
@@ -8621,7 +8970,7 @@ export class RemoteAgentGateway {
     let tasks: AcpTaskSummary[] = [];
     if (originSessionId !== undefined && (!allowed || allowed.has(originSessionId))) {
       try {
-        tasks = this.lineageWorkbenchTasks(originSessionId, 'all').slice(0, WORKBENCH_EVENT_SNAPSHOT_TASK_LIMIT);
+        tasks = this.lineageWorkbenchTasks(originSessionId, 'all', lineageScope, WORKBENCH_EVENT_SNAPSHOT_TASK_LIMIT);
       } catch { tasks = []; }
     }
     return { cursor: this.workbenchEvents.cursor, serverTime: new Date(now).toISOString(), activeTaskCount, pendingApprovalCount, tasks };
@@ -8650,6 +8999,11 @@ export class RemoteAgentGateway {
       catch (error) { console.error(`[a2a-gateway] async todo wave settlement failed for ${originSessionId}: ${error instanceof Error ? error.message : String(error)}`); }
       try { this.maybeNudgeAsyncTodoBoard(originSessionId); }
       catch (error) { console.error(`[a2a-gateway] async todo watchdog nudge failed for ${originSessionId}: ${error instanceof Error ? error.message : String(error)}`); }
+      // Scheme A phase 2: an INDEPENDENT heartbeat for empty-items boards. It shares only the
+      // gateway-observable facts, never the todo watchdog's counters/state; one origin's failure is
+      // contained here so it cannot stop the next origin's wake-up.
+      try { this.maybeHeartbeatAsyncTodoBoard(originSessionId); }
+      catch (error) { console.error(`[a2a-gateway] async todo heartbeat failed for ${originSessionId}: ${error instanceof Error ? error.message : String(error)}`); }
     }
   }
 
@@ -8893,6 +9247,108 @@ export class RemoteAgentGateway {
     }
     this.enqueueAsyncTodoNudge(originSessionId, slot.messageId, slot.boardRevision, text);
     return true;
+  }
+
+  // -------------------------------------------------------------------------------------------------
+  // Scheme A phase 2 — session heartbeat (gateway only; execution owns the durable contract).
+  //
+  // A separate, opt-in wake for boards that have NO actionable business todo. It reuses the SAME
+  // gateway-observable facts as the todo watchdog (healthy binding, pushable FIFO head, no running job,
+  // no in-flight/unresolved attempt, no pending human work) but NEVER touches the todo budget. Quiet,
+  // budget, dedupe, CAS and the circuit are the ledger's single source of truth: `recordHeartbeatNudge`
+  // returns seven outcomes. When the execution contract is absent the whole path is a no-op.
+  // -------------------------------------------------------------------------------------------------
+
+  /** The ONLY heartbeat body. A replayed `duplicate` claim rebuilds identical bytes. */
+  private asyncTodoHeartbeatText(boardRevision: number): string {
+    return [
+      `[Async Todo 会话心跳 · board r${boardRevision}]`,
+      '检查进度：该会话已绑定且队列空闲，当前没有运行中的任务，也没有可推进的待办。',
+      '本条只是进度检查提示，不会自动派单，也不会新增待办；如无需处理可忽略。',
+    ].join('\n');
+  }
+
+  /** Enqueue one heartbeat; a reused id with different bytes opens the ledger's heartbeat circuit. */
+  private enqueueAsyncTodoHeartbeat(originSessionId: string, messageId: string, boardRevision: number,
+    text: string, port: HeartbeatLedgerPort): void {
+    try {
+      this.sessions.enqueue({
+        originSessionId, messageId, mode: 'queue',
+        notice: { form: 'notice', summary: `Async Todo 会话心跳 · board r${boardRevision} · 检查进度`.slice(0, 240) },
+        text,
+      });
+    } catch (error) {
+      if (/already used for different content/i.test(error instanceof Error ? error.message : String(error))) {
+        port.openHeartbeatCircuit(originSessionId);
+      }
+    }
+  }
+
+  /**
+   * One origin's heartbeat decision. Gateway preconditions come first, then the authoritative ledger
+   * claim. `recorded` spends a fresh slot; `duplicate` means the slot was already claimed (e.g. a crash
+   * before enqueue) and is re-sent under the SAME deterministic messageId, which `SessionDelivery`
+   * makes idempotent. Every other outcome is a hard stop for this pass.
+   */
+  private maybeHeartbeatAsyncTodoBoard(originSessionId: string): void {
+    const port = resolveHeartbeatPort(this.ledger);
+    if (!port) return;
+    const view = port.getHeartbeatState(originSessionId);
+    if (!view.config.enabled) return; // opt-in, default off
+    if (!this.sessions.healthy || !this.sessions.hasBinding(originSessionId)) return;
+    const board = this.ledger.getAsyncTodoBoard(originSessionId);
+    if (!board) return;
+    // Suppression: a human wait of ANY todo in this origin silences the heartbeat outright, and an
+    // actionable business todo belongs to the todo watchdog — the two must never double-send.
+    // S2 (confirmed MVP semantics): the session heartbeat's ENABLE SWITCH is `heartbeat.enabled`; the
+    // ordinary wake suppression still applies. A todo's `nudgeWhenIdle:false` is a todo-watchdog knob and
+    // NEVER suppresses the session heartbeat — a todo that opted out of nudges is simply not part of the
+    // todo watchdog's candidate set, so the heartbeat still fires. The board-level suppression below only
+    // mirrors the todo watchdog's own candidates to avoid a double wake.
+    const items = Object.values(board.items);
+    if (items.length > 0) {
+      const lookup = this.ledger.asyncTodoFactsLookup(originSessionId);
+      const lifecycles = items.map(todo => todoLiveLifecycle(todo, board, lookup));
+      if (lifecycles.some(lifecycle => lifecycle === 'blocked_human')) return;
+      const actionable = items.some(todo => {
+        if (todoLiveLifecycle(todo, board, lookup) !== 'active') return false;
+        const readiness = todoSnapshotReadiness(todo, board, lookup);
+        return (readiness === 'dispatchable' || readiness === 'awaiting_acceptance')
+          && todo.wakePolicy.nudgeWhenIdle !== false;
+      });
+      if (actionable) return;
+    }
+    const nowMs = this.now();
+    // The same live-job facts the todo watchdog reads: nothing running, no attempt in flight, no
+    // awaiting-approval/blocked step, no pending process request.
+    let jobs: LedgerJob[];
+    try { jobs = Object.values(this.ledger.readonlyState().jobs).filter(job => job.originSessionId === originSessionId); } catch { return; }
+    const runningStatuses = new Set(['submitted', 'working', 'input_required', 'auth_required']);
+    if (jobs.some(job => runningStatuses.has(job.executionStatus))) return;
+    if (jobs.some(job => job.inFlightAttemptIds.length > 0 || job.unresolvedAttemptIds.length > 0)) return;
+    if (jobs.some(job => (job.steps ?? []).some(step => step.status === 'awaiting_approval' || step.status === 'blocked'))) return;
+    const jobIds = new Set(jobs.map(job => job.jobId));
+    const pendingRequest = (this.state.processRequests ?? []).some(request => {
+      if (!jobIds.has(request.jobId)) return false;
+      try { return projectProcessRequest(request, nowMs).status === 'pending'; } catch { return false; }
+    });
+    if (pendingRequest) return;
+    // The real FIFO head must be pushable.
+    if (this.sessions.ownerQueueHeadState(originSessionId, nowMs).blocked) return;
+    // Quiet, budget, dedupe, circuit and window CAS are ALL decided by the ledger, not re-implemented here.
+    const now = new Date(nowMs).toISOString();
+    const windowStart = view.state?.windowStart;
+    const dedupeKey = heartbeatWindowDedupeKey(windowStart ?? now);
+    const claim = port.recordHeartbeatNudge(originSessionId, {
+      now, dedupeKey,
+      ...(windowStart !== undefined ? { expectedWindowStart: windowStart } : {}),
+    });
+    const acceptable: ReadonlySet<HeartbeatNudgeOutcome> = new Set(['recorded', 'duplicate']);
+    if (!acceptable.has(claim.outcome)) return;
+    const messageId = heartbeatMessageId(this.ledger.sourceId, originSessionId, dedupeKey);
+    if (this.sessions.hasDelivery(originSessionId, messageId)) return;
+    const text = this.asyncTodoHeartbeatText(board.boardRevision);
+    this.enqueueAsyncTodoHeartbeat(originSessionId, messageId, board.boardRevision, text, port);
   }
 
   /**
@@ -9479,7 +9935,10 @@ export class RemoteAgentGateway {
    * `GET /workbench/todos/:todoId`: one read-only row, or `undefined` — which the route renders as 404
    * for a hidden origin, a foreign todo and an absent todo alike (no existence leak).
    */
-  workbenchTodo(todoId: string, originSessionId?: string) { return getWorkbenchTodo(this.workbenchSource(), todoId, originSessionId); }
+  workbenchTodo(todoId: string, originSessionId?: string,
+    options: { caseId?: string; rootTodoId?: string; maxDepth?: number } = {}) {
+    return getWorkbenchTodo(this.workbenchSource(), todoId, originSessionId, options);
+  }
   /**
    * PR-T1: the read-only topology projection of one trace — jobs, attempts, their immutable timing, the
    * recorded edges, the concurrency groups, the shape and each session's role profile.
@@ -10640,6 +11099,7 @@ export class RemoteAgentGateway {
         const kind = result.request.kind, outcome = result.request.answer?.outcome ?? result.request.status;
         const decidedByKind = result.request.answer?.decidedBy?.kind;
         const summary = `${kind} ${outcome}${decidedByKind ? ` (${decidedByKind})` : ''}`;
+        const answerPreview = this.processAnswerPreview(result.request);
         const targets = new Set<string>();
         const emit = (scopeOf: { originSessionId: string; jobId: string; caseId?: string; purpose?: string; targetId?: string; title?: string }) => {
           this.fanoutSubscribers({
@@ -10648,7 +11108,7 @@ export class RemoteAgentGateway {
             event: 'process_request_resolved', eventKey: `process-resolved:${requestId}`, status: result.request.status,
             ...(scopeOf.title ? { title: scopeOf.title } : {}), summary,
             processRequest: { requestId, kind, ...(result.request.answer?.outcome ? { outcome: result.request.answer.outcome } : {}),
-              ...(decidedByKind ? { decidedByKind } : {}) },
+              ...(decidedByKind ? { decidedByKind } : {}), ...(answerPreview ? { answerPreview } : {}) },
             sourceJobId: stored.jobId,
           }, targets);
         };
@@ -10706,11 +11166,22 @@ export class RemoteAgentGateway {
       if (status.attached !== true || status.activeTurn !== false) continue;
       const lastUsedAt = typeof status.lastUsedAt === 'string' ? Date.parse(status.lastUsedAt) : Number.NaN;
       if (Number.isFinite(lastUsedAt) && now - lastUsedAt < ttlMs) continue;
+      // A context that already deferred a close waits out its backoff instead of retrying every scan.
+      if (!this.contextCloseDue(job, 'idle-ttl')) continue;
       try { await this.performClose({ originSessionId: job.originSessionId, remote: job.remote, contextId: job.contextId }, 'idle-ttl'); }
       catch (error) {
-        if (error instanceof RemoteAgentError && error.code === 'SESSION_BUSY') continue;
-        this.closeFailures += 1;
-        console.warn(`A2A idle close failed session=${job.sessionId} context=${job.contextId} code=${error instanceof RemoteAgentError ? error.code : 'REMOTE_UNAVAILABLE'}`);
+        const code = error instanceof RemoteAgentError ? error.code : 'REMOTE_UNAVAILABLE';
+        // A busy context is not a close failure: the session must stay open for the live job. The
+        // close waits with a backoff and the context warns at most once a minute.
+        if (code === 'SESSION_BUSY') {
+          this.busyCloseDefers += 1;
+          this.backoffContextClose(job, 'idle-ttl');
+          this.warnContextClose(job, 'idle-ttl', code);
+          continue;
+        }
+        this.countContextCloseFailure(job, 'idle-ttl');
+        this.backoffContextClose(job, 'idle-ttl');
+        this.warnContextClose(job, 'idle-ttl', code);
       }
     }
   }
@@ -10745,34 +11216,163 @@ export class RemoteAgentGateway {
       const job = this.state.jobs.find(item => item.taskId === key.split('\0')[0]);
       return job !== undefined && taskState(job) === 'TASK_STATE_INPUT_REQUIRED' && Task.fromJSON(job.task).status?.timestamp === key.split('\0')[1];
     }).map(([, alert]) => alert);
-    return { busy, inputRequiredAlerts: current, closeReasons, resumes, closeFailures: this.closeFailures, processReleasePending };
+    return { busy, inputRequiredAlerts: current, closeReasons, resumes, closeFailures: this.closeFailures, busyCloseDefers: this.busyCloseDefers, processReleasePending };
   }
   private taskAcknowledged(job: Job, state: string): boolean {
     return this.state.notices.some(record => record.acknowledged === true && record.notice.taskId === job.taskId
       && record.notice.originSessionId === job.originSessionId && record.notice.state === state);
   }
+  /**
+   * Schedules ONE automatic close per CONTEXT, not per terminal job.
+   *
+   * A close is a context-wide decision: the session is shared by every job of the context, so it
+   * closes only when EVERY job in it reached a terminal state. One INPUT_REQUIRED job still needs
+   * the session, so the gateway must neither close it nor fight that job with a close request.
+   *
+   * Before, every terminal job of the same context queued its OWN close. Each attempt hit the
+   * context-wide busy check and failed with SESSION_BUSY, which the old error path counted and
+   * printed once per reconcile round — a fixed log line every 3s per stuck context.
+   */
+  private releaseOneShots(): void {
+    const contexts = new Map<string, Job[]>();
+    for (const job of this.state.jobs) {
+      const key = `${job.originSessionId}\0${job.remote}\0${job.contextId}`;
+      contexts.set(key, [...(contexts.get(key) ?? []), job]);
+    }
+    for (const jobs of contexts.values()) {
+      if (this.closed) return;
+      const states = jobs.map(job => taskState(job));
+      if (!contextAllowsClose(states)) continue;
+      const candidate = [...jobs].reverse().find(job => oneShotShouldClose(job.lifecycle, taskState(job), this.taskAcknowledged(job, taskState(job)), states));
+      if (candidate) this.releaseOneShot(candidate);
+    }
+    this.pruneContextCloseState();
+  }
   private releaseOneShot(job: Job): void {
     if (this.automaticCloseStopped.has(job.remote)) return;
     if (job.closeReason || job.sessionState === 'closed' || job.sessionState === 'closing' || job.sessionState === 'deleted') return;
-    const key = `${job.remote}\0${job.contextId}\0one-shot`;
+    // The context gate: one live job in the context keeps the whole session open.
+    if (!contextAllowsClose(this.contextStates(job))) return;
+    const key = `${job.originSessionId}\0${job.remote}\0${job.contextId}\0one-shot`;
     if (this.closingSessions.has(key)) return;
+    if (!this.contextCloseDue(job, 'one-shot')) return;
     const operation = this.finishClose(job).finally(() => {
       if (this.closingSessions.get(key) === operation) this.closingSessions.delete(key);
     });
     this.closingSessions.set(key, operation);
   }
+  /**
+   * The automatic one-shot close.
+   *
+   * SESSION_BUSY is NOT a close failure: the context still has a live job, so the session must stay
+   * open for it. The close is deferred with an exponential backoff and the context warns at most
+   * once a minute, instead of counting a failure and printing a line on every reconcile round.
+   */
   private async finishClose(job: Job): Promise<void> {
     try {
       await this.performClose({ originSessionId: job.originSessionId, remote: job.remote, contextId: job.contextId }, 'one-shot');
+      this.contextCloseState.delete(this.contextCloseKey(job));
     } catch (error) {
-      if (error instanceof RemoteAgentError && error.code === 'UNSUPPORTED') this.automaticCloseStopped.add(job.remote);
-      else this.closeFailures += 1;
+      const code = error instanceof RemoteAgentError ? error.code : 'REMOTE_UNAVAILABLE';
+      if (code === 'SESSION_BUSY') {
+        this.busyCloseDefers += 1;
+        this.backoffContextClose(job, 'one-shot');
+        this.warnContextClose(job, 'one-shot', code);
+        return;
+      }
+      if (code === 'UNSUPPORTED') this.automaticCloseStopped.add(job.remote);
+      else this.countContextCloseFailure(job, 'one-shot');
+      this.backoffContextClose(job, 'one-shot');
       // The host has no such session, so there is nothing left to close. Record it once; retrying every reconcile never succeeds.
-      if (error instanceof RemoteAgentError && error.code === 'SESSION_NOT_FOUND') {
+      if (code === 'SESSION_NOT_FOUND') {
         this.markClosed(this.jobsForClose({ originSessionId: job.originSessionId, remote: job.remote, contextId: job.contextId }), 'one-shot', 'pending');
       }
-      console.warn(`A2A session close failed session=${job.sessionId ?? ''} context=${job.contextId} task=${job.taskId} code=${error instanceof RemoteAgentError ? error.code : 'REMOTE_UNAVAILABLE'}`);
+      this.warnContextClose(job, 'one-shot', code);
     }
+  }
+  /** The bookkeeping key of a context. A close is a context-wide decision, so its bookkeeping is too. */
+  private contextCloseKey(job: Job): string {
+    return `${job.originSessionId}\0${job.remote}\0${job.contextId}`;
+  }
+  /** The jobs of the context of `job`. */
+  private contextJobs(job: Job): Job[] {
+    return this.jobsForClose({ originSessionId: job.originSessionId, remote: job.remote, contextId: job.contextId });
+  }
+  /** Every task state in the context of `job`. */
+  private contextStates(job: Job): string[] {
+    return this.contextJobs(job).map(item => taskState(item));
+  }
+  /** A signature of the context's job states. When it changes, the old backoff no longer applies. */
+  private contextSignature(job: Job): string {
+    return this.contextJobs(job).map(item => `${item.taskId}\0${taskState(item)}`).sort().join('|');
+  }
+  /**
+   * The bookkeeping record of a context. A changed job-state signature starts a fresh record, so the
+   * next round re-evaluates the context instead of waiting out a backoff meant for the old situation.
+   */
+  private contextCloseRecord(job: Job): { signature: string; lastWarnAt: number; reasons: Map<CloseReason, { attempts: number; nextAt: number; counted: boolean }> } {
+    const key = this.contextCloseKey(job);
+    const signature = this.contextSignature(job);
+    const state = this.contextCloseState.get(key);
+    if (state && state.signature === signature) return state;
+    // The warn throttle is per context, so it survives a state change; the backoff does not.
+    const fresh = { signature, lastWarnAt: state?.lastWarnAt ?? Number.NEGATIVE_INFINITY, reasons: new Map<CloseReason, { attempts: number; nextAt: number; counted: boolean }>() };
+    this.contextCloseState.set(key, fresh);
+    return fresh;
+  }
+  /** The per-reason record inside a context record. */
+  private contextReasonRecord(job: Job, reason: CloseReason): { attempts: number; nextAt: number; counted: boolean } {
+    const record = this.contextCloseRecord(job);
+    let reasonState = record.reasons.get(reason);
+    if (!reasonState) {
+      reasonState = { attempts: 0, nextAt: 0, counted: false };
+      record.reasons.set(reason, reasonState);
+    }
+    return reasonState;
+  }
+  /** True when this context may try another automatic close now. */
+  private contextCloseDue(job: Job, reason: CloseReason): boolean {
+    const state = this.contextCloseState.get(this.contextCloseKey(job));
+    if (!state) return true;
+    if (state.signature !== this.contextSignature(job)) return true;
+    const reasonState = state.reasons.get(reason);
+    return !reasonState || this.now() >= reasonState.nextAt;
+  }
+  /** Waits before the next automatic close attempt of this context. */
+  private backoffContextClose(job: Job, reason: CloseReason): number {
+    const reasonState = this.contextReasonRecord(job, reason);
+    reasonState.attempts += 1;
+    reasonState.nextAt = this.now() + this.closeBackoffMs(reasonState.attempts);
+    return reasonState.attempts;
+  }
+  /**
+   * Counts a real close failure ONCE per episode. The episode ends when the context's job states
+   * change, so a permanently broken context cannot inflate the counter on every reconcile round.
+   */
+  private countContextCloseFailure(job: Job, reason: CloseReason): void {
+    const reasonState = this.contextReasonRecord(job, reason);
+    if (reasonState.counted) return;
+    reasonState.counted = true;
+    this.closeFailures += 1;
+  }
+  /** At most one line per context per minute: a stuck context cannot flood the log. */
+  private warnContextClose(job: Job, reason: CloseReason, code: string): void {
+    const record = this.contextCloseRecord(job);
+    const now = this.now();
+    if (now - record.lastWarnAt < this.closeWarnIntervalMs) return;
+    record.lastWarnAt = now;
+    const attempts = record.reasons.get(reason)?.attempts ?? 0;
+    console.warn(`A2A session close failed reason=${reason} session=${job.sessionId ?? ''} context=${job.contextId} task=${job.taskId} code=${code}${attempts > 1 ? ` attempts=${attempts}` : ''}`);
+  }
+  /** Exponential backoff for an automatic close that could not run yet. */
+  private closeBackoffMs(attempts: number): number {
+    return Math.min(30_000 * 2 ** Math.max(0, attempts - 1), 10 * 60_000);
+  }
+  /** Drops the bookkeeping of contexts that no longer have jobs, so the map cannot grow for ever. */
+  private pruneContextCloseState(): void {
+    if (this.contextCloseState.size < 256) return;
+    const live = new Set(this.state.jobs.map(job => this.contextCloseKey(job)));
+    for (const key of this.contextCloseState.keys()) if (!live.has(key)) this.contextCloseState.delete(key);
   }
   private jobsForClose(input: { originSessionId: string; remote: string; taskId?: string; contextId?: string; sessionId?: string }): Job[] {
     const owned = this.state.jobs.filter(job => job.originSessionId === input.originSessionId && job.remote === input.remote);
@@ -10809,6 +11409,10 @@ export class RemoteAgentGateway {
     }
     const busy = jobs.filter(job => !terminal.has(taskState(job)));
     const canceledTaskIds: string[] = [];
+    // SESSION_BUSY is a normal outcome, not a failure: the context still has a live job that needs
+    // the session. An explicit close reports it to the caller; the automatic paths (one-shot, idle)
+    // treat it as a deferral — no failure count, no per-round log, an exponential backoff — and the
+    // close is retried once the context's job states change.
     if (busy.length && !input.force) throw new RemoteAgentError('SESSION_BUSY', 'Session is busy');
     if (busy.length && input.force) {
       for (const job of busy) {
@@ -11288,12 +11892,129 @@ export function buildGatewayServiceManifest(port: number): GatewayServiceManifes
   };
 }
 
+/**
+ * Human-readable, redacted description of Zod issues for the `/invoke` 400 response.
+ *
+ * The issue shape follows Zod v4 (the pinned dependency), NOT the v3 shape:
+ *   - `invalid_type` carries `expected` only; a MISSING required field is only visible in `message`
+ *     ("...received undefined"), because v4 dropped `issue.received`.
+ *   - an enum failure is `invalid_value` with the allowed `values` (v3 used `invalid_enum_value`
+ *     plus `issue.options`).
+ *   - a string-format failure is `invalid_format` with `format` (v3 used `invalid_string` plus
+ *     `issue.validation`).
+ *   - `too_small` / `too_big` carry `origin` plus `minimum` / `maximum` (v3 used `issue.type`).
+ *
+ * The output names the field path, whether a value is MISSING, the allowed enum values and the
+ * violated bound. It never echoes a caller-supplied VALUE: `issue.input` is never read, and any
+ * caller string value that appears inside a developer-authored custom message is masked.
+ */
+interface InvokeIssueLike {
+  path: readonly PropertyKey[];
+  code: string;
+  message?: string;
+  expected?: unknown; values?: unknown; format?: unknown;
+  origin?: unknown; minimum?: unknown; maximum?: unknown; keys?: unknown; divisor?: unknown;
+}
+/** The noun a bound violation talks about, per Zod v4 `origin`. */
+function boundNoun(origin: unknown): string {
+  switch (String(origin)) {
+    case 'string': return 'string length';
+    case 'array': return 'array length';
+    case 'set': return 'set size';
+    case 'number': case 'int': return 'number';
+    case 'bigint': return 'bigint';
+    case 'date': return 'date';
+    case 'file': return 'file size';
+    default: return String(origin);
+  }
+}
+/**
+ * Mask EVERY caller-provided string that appears in a diagnostic before it is returned. Values are
+ * applied longest-first so a long value is fully masked before any of its substrings is considered.
+ */
+function maskCallerValues(text: string, callerValues: readonly string[]): string {
+  let masked = text;
+  for (const value of callerValues) {
+    if (value.length >= 4 && masked.includes(value)) masked = masked.split(value).join('[redacted]');
+  }
+  return masked;
+}
+/**
+ * Render all Zod v4 issues, then mask EACH detail and cap the assembled text only afterwards.
+ * Truncating before masking can leave a long caller value partially echoed, so the order is fixed:
+ * render -> mask (full text) -> truncate. This covers `custom` messages, `unrecognized_keys` names
+ * and any future code path that quotes caller input; the field path itself is kept intact.
+ */
+export function describeInvokeIssues(issues: readonly InvokeIssueLike[], callerValues: readonly string[] = [], limit = 6, maxChars = 1200): string {
+  const describe = (issue: InvokeIssueLike): [string, string] => {
+    const path = issue.path.length ? issue.path.map(key => String(key)).join('.') : '<root>';
+    switch (issue.code) {
+      case 'invalid_type': {
+        // Zod v4 has no `received`; a missing required field only shows up in the message.
+        const missing = typeof issue.message === 'string' && /received undefined/i.test(issue.message);
+        return [path, `expected ${String(issue.expected)}${missing ? ' (missing)' : ''}`];
+      }
+      case 'invalid_value':
+        return [path, `expected one of ${Array.isArray(issue.values) ? issue.values.map(value => JSON.stringify(value) ?? String(value)).join(' | ') : ''}`];
+      case 'invalid_format':
+        return [path, `invalid format (${String(issue.format)})`];
+      case 'too_small':
+        return [path, `${boundNoun(issue.origin)} below minimum ${String(issue.minimum)}`];
+      case 'too_big':
+        return [path, `${boundNoun(issue.origin)} above maximum ${String(issue.maximum)}`];
+      case 'unrecognized_keys':
+        // Do NOT truncate the key here: masking must see the full caller-provided value first.
+        return [path, `unexpected field(s) ${Array.isArray(issue.keys) ? issue.keys.slice(0, 8).map(key => String(key)).join(', ') : ''}`];
+      case 'not_multiple_of':
+        return [path, `not a multiple of ${String(issue.divisor)}`];
+      case 'invalid_union':
+        return [path, 'no union member matched'];
+      case 'custom':
+        return [path, typeof issue.message === 'string' ? issue.message : 'custom validation failed'];
+      default:
+        return [path, issue.code];
+    }
+  };
+  const rendered = issues.slice(0, limit)
+    .map(issue => {
+      const [path, detail] = describe(issue);
+      return `${path}: ${maskCallerValues(detail, callerValues)}`;
+    })
+    .join('；');
+  const suffix = issues.length > limit ? `；另有 ${issues.length - limit} 项` : '';
+  return `${rendered}${suffix}`.slice(0, maxChars);
+}
+
+/**
+ * Collect caller-supplied STRING values AND OBJECT KEYS from one request so no echoed detail can
+ * leak a prompt, a token or a hostile key name. Strategy: recurse through arrays and objects to
+ * depth 16, collect up to 256 distinct strings of length >= 4 (shorter strings cannot carry a
+ * prompt/token and would corrupt schema diagnostics), and return them longest-first so a long value
+ * is masked before any of its substrings. Nothing here is logged or returned verbatim.
+ */
+export function collectCallerStrings(params: unknown, limit = 256, maxDepth = 16): string[] {
+  const found = new Set<string>();
+  const visit = (value: unknown, depth: number): void => {
+    if (depth > maxDepth || found.size >= limit) return;
+    if (typeof value === 'string') { if (value.length >= 4) found.add(value); return; }
+    if (Array.isArray(value)) { for (const item of value) visit(item, depth + 1); return; }
+    if (value && typeof value === 'object') {
+      for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+        if (key.length >= 4) found.add(key);
+        visit(item, depth + 1);
+      }
+    }
+  };
+  visit(params, 0);
+  return [...found].sort((a, b) => b.length - a.length);
+}
+
 export async function serveA2AGateway(input: A2AGatewayConfig, options: { report?: boolean; now?: () => number;
   /** SSE hub tuning for `GET /workbench/events`; tests pin a small budget, production keeps the defaults. */
   workbenchEvents?: { bufferSize?: number; maxStreams?: number; heartbeatMs?: number };
   /** Step 2 room debounce; tests set 0, production uses 2,000 ms. */
   roomDebounceMs?: number;
-  onInvokeRejected?: (audit: { status: 400; method: string; originSessionId?: string; kind: string; issues?: { path: string; code: string }[] }) => void } = {}) {
+  onInvokeRejected?: (audit: { status: 400; method: string; originSessionId?: string; kind: string; issues?: { path: string; code: string }[]; summary?: string }) => void } = {}) {
   const gateway = new RemoteAgentGateway(input, { ...(options.now ? { now: options.now } : {}),
     ...(options.workbenchEvents ? { workbenchEvents: options.workbenchEvents } : {}),
     ...(options.roomDebounceMs !== undefined ? { roomDebounceMs: options.roomDebounceMs } : {}),
@@ -11307,6 +12028,9 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
     // a prompt. Only the method string and a derived originSessionId are captured for the redacted audit.
     let rejectedMethod: string | undefined;
     let rejectedOriginSessionId: string | undefined;
+    // Caller string values kept ONLY to mask a value that a developer-authored custom message may
+    // quote. They are never logged and never returned in the body.
+    let rejectedCallerStrings: string[] = [];
     try {
       if (req.method === 'GET' && req.url === '/health') {
         const slots = await gateway.capacityReport();
@@ -11384,19 +12108,39 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
                 originSessionId: z.string().min(1).max(512).optional(),
                 lifecycle: todoLifecycleSchema.optional(),
                 caseId: z.string().min(1).max(512).optional(),
+                // S1: the read-only derived relation projection. `rootTodoId` expands one component,
+                // `maxDepth` caps that expansion (it only applies with a root) and `todoIds` is an
+                // explicit id filter. None of them may widen the origin allow-list.
+                rootTodoId: z.string().min(1).max(512).optional(),
+                todoIds: z.string().max(20000).optional(),
+                maxDepth: z.coerce.number().int().min(0).max(64).optional(),
                 limit: z.coerce.number().int().min(1).max(WORKBENCH_TODO_LIMIT_MAX).optional(),
                 offset: z.coerce.number().int().min(0).optional(),
               }).strict().parse(Object.fromEntries(url.searchParams));
-              return reply(200, await gateway.workbenchTodoListEnriched(query));
+              const { todoIds: rawTodoIds, ...rest } = query;
+              const todoIds = parseTodoIdList(rawTodoIds);
+              return reply(200, await gateway.workbenchTodoListEnriched({
+                ...rest,
+                ...(todoIds !== undefined ? { todoIds } : {}),
+              }));
             }
-            const query = z.object({ originSessionId: z.string().min(1).max(512).optional() })
+            const query = z.object({
+              originSessionId: z.string().min(1).max(512).optional(),
+              caseId: z.string().min(1).max(512).optional(),
+              rootTodoId: z.string().min(1).max(512).optional(),
+              maxDepth: z.coerce.number().int().min(0).max(64).optional(),
+            })
               .strict().parse(Object.fromEntries(url.searchParams));
             let todoId: string;
             try { todoId = decodeURIComponent(pathname.slice('/workbench/todos/'.length)); }
             catch { return json(res, 400, { error: 'invalid_todo_id', message: 'todoId is not valid percent-encoding' }); }
             // A hidden origin, a todo owned by another origin and a todo that never existed are ONE
             // answer: 404. The route must not be usable to probe what lives outside the allow-list.
-            const view = gateway.workbenchTodo(todoId, query.originSessionId);
+            const view = gateway.workbenchTodo(todoId, query.originSessionId, {
+              ...(query.caseId !== undefined ? { caseId: query.caseId } : {}),
+              ...(query.rootTodoId !== undefined ? { rootTodoId: query.rootTodoId } : {}),
+              ...(query.maxDepth !== undefined ? { maxDepth: query.maxDepth } : {}),
+            });
             if (!view) return json(res, 404, { error: 'not_found', message: 'No async todo in the authorized scope' });
             return reply(200, view);
           } catch (error) {
@@ -11920,6 +12664,7 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
       rejectedOriginSessionId = params && typeof params === 'object' && !Array.isArray(params)
         && typeof (params as { originSessionId?: unknown }).originSessionId === 'string'
         ? (params as { originSessionId: string }).originSessionId : undefined;
+      rejectedCallerStrings = collectCallerStrings(params);
       // `/invoke` is the agent-facing query boundary: repeated single-job reads are short-circuited
       // for 30 seconds with a friendly reminder. In-process `gateway.invoke(...)` callers do not opt
       // into it. The RSI CLI and the task tools' internal batch/review reads send the explicit
@@ -11956,18 +12701,22 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
         ? error.issues.map(issue => ({ path: issue.path.join('.') || '<root>', code: String(issue.code) }))
         : undefined;
       const kind = isZod ? 'schema' : error instanceof Error ? error.name : 'unknown';
+      // S8: a non-Zod Error previously logged only `kind:"Error"`, which cannot distinguish an
+      // unavailable target from a transport/network/auth failure. Add a redacted message summary
+      // derived from error.message only — never from params, prompt, headers or the raw body.
+      const summary = isZod ? undefined : redactForLog(error instanceof Error ? error.message : error);
       try {
         // S8: bound the audit fields so a hostile request cannot flood logs with a megabyte-long method
         // or origin id. Nothing here is derived from the prompt/params/headers.
         const audit = { status: 400 as const,
           method: (rejectedMethod ?? '<unknown>').slice(0, 128),
           ...(rejectedOriginSessionId !== undefined ? { originSessionId: rejectedOriginSessionId.slice(0, 256) } : {}),
-          kind, ...(issues ? { issues } : {}) };
+          kind, ...(issues ? { issues } : {}), ...(summary ? { summary } : {}) };
         console.error(`[a2a-gateway] invoke.rejected ${JSON.stringify(audit)}`);
         gateway.onInvokeRejected?.(audit);
       } catch { /* auditing must never change the response */ }
       return json(res, 400, isZod
-        ? { error: 'Invalid method parameters', ...(issues ? { issues } : {}) }
+        ? { error: 'Invalid method parameters', message: `参数校验失败：${describeInvokeIssues(error.issues as readonly InvokeIssueLike[], rejectedCallerStrings)}`, ...(issues ? { issues } : {}) }
         : { error: error instanceof Error ? error.message : 'Invocation failed' });
     } finally {
       // Workbench/bearer routes mutate state directly; persist any pending coalesced write once the request is done.

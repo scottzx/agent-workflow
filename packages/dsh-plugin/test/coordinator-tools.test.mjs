@@ -44,6 +44,27 @@ test('the contract names exactly 5 unified tools; every MCP schema is closed and
   }
 });
 
+test('task description front-loads optionMode/selectedOptions exclusivity and the select -> input_required -> continue path', () => {
+  const mcp = coordinatorMcpTools();
+  const task = mcp.find(tool => tool.name === 'task');
+  assert.ok(task);
+  assert.match(task.description, /optionMode="select" 与 selectedOptions 互斥/);
+  assert.match(task.description, /不得同时传/);
+  assert.match(task.description, /input_required/);
+  assert.match(task.description, /awaitingOptions=true/);
+  assert.match(task.description, /task\(action="continue", jobId=\.\.\., selectedOptions=\.\.\.\)/);
+  assert.match(task.description, /省略 selectedOptions 等价于确认当前默认配置/);
+  assert.ok(task.description.indexOf('optionMode="select"') < task.description.indexOf('action="dispatch" 派发新任务'));
+
+  const optionMode = task.inputSchema.properties.optionMode.description;
+  const selectedOptions = task.inputSchema.properties.selectedOptions.description;
+  assert.match(optionMode, /与 selectedOptions 互斥/);
+  assert.match(optionMode, /awaitingOptions=true/);
+  assert.match(optionMode, /continue \+ selectedOptions/);
+  assert.match(selectedOptions, /continue 确认选参结果/);
+  assert.match(selectedOptions, /与 dispatch 的 optionMode="select" 互斥/);
+});
+
 test('strict validator rejects originSessionId, unknown tools/keys, bare prompt dispatch and invalid goals', () => {
   assert.equal(validateCoordinatorArguments('task_dispatch', {}).ok, false);
   assert.equal(validateCoordinatorArguments('task', { action: 'query', originSessionId: 'victim' }).ok, false);
@@ -87,6 +108,16 @@ test('strict validator rejects originSessionId, unknown tools/keys, bare prompt 
   // Valid board todoId / todoIds + explicit optionMode passes.
   assert.equal(validateCoordinatorArguments('task', { action: 'dispatch', optionMode: 'last', todoId: 'todo-1' }).ok, true);
   assert.equal(validateCoordinatorArguments('task', { action: 'dispatch', optionMode: 'select', todoIds: ['todo-1', 'todo-2'] }).ok, true);
+
+  // optionMode="select" + selectedOptions is refused; the default-confirm shape still passes.
+  const selectWithOptions = validateCoordinatorArguments('task', {
+    action: 'dispatch', optionMode: 'select', todoId: 'todo-1', selectedOptions: { kind: 'standard', confirmDefault: true },
+  });
+  assert.equal(selectWithOptions.ok, false);
+  assert.match(selectWithOptions.error, /optionMode="select" cannot be combined with selectedOptions/);
+  assert.equal(validateCoordinatorArguments('task', {
+    action: 'continue', jobId: 'job-1', selectedOptions: { kind: 'standard', confirmDefault: true },
+  }).ok, true);
 });
 
 test('todo(list/update) speaks private RPCs and enforces delete-only shape', async () => {

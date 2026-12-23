@@ -17,6 +17,14 @@ import {
   clipCodePoints, projectTodoLifecycle, redactTodoText, todoJobFactsOf, todoJobIsFinished, todoLiveLifecycle, todoSnapshotReadiness,
   type AsyncTodoBoard, type TodoItem, type TodoJobFacts, type TodoJobLookup, type TodoLifecycle,
 } from './async-todo.js';
+// S1 (a2a side): the read-only derived relation projection shared by the workbench routes and the
+// A2A Todo API. It is a PURE, non-authoritative view of the current ledger bytes: it never writes and
+// never enters a contract, a gate or an acceptance decision.
+import {
+  deriveTodoRelationProjection, derivedRowKey,
+  type TodoDerivedRelationRow,
+  type TodoDerivedRelationScope,
+} from '../a2a/todo-relation-view.js';
 
 export interface WorkbenchServiceInfo {
   kind: 'a2a' | 'gateway_workflow' | 'activepieces' | 'unknown';
@@ -438,8 +446,9 @@ function pushInto<K, V>(map: Map<K, V[]>, key: K, value: V): void {
   if (list) list.push(value); else map.set(key, [value]);
 }
 /** Snapshot the ledger, runs, reviews, requests and report runs into linear indexes exactly once. */
-export function indexWorkbenchSource(source: WorkbenchSource): WorkbenchIndex {
+export function indexWorkbenchSource(source: WorkbenchSource, options: { includeEvents?: boolean } = {}): WorkbenchIndex {
   const { ledger } = source;
+  const includeEvents = options.includeEvents !== false;
   const allowed = source.allowedOrigins ? new Set(source.allowedOrigins) : undefined;
   const jobs = Object.values(ledger.jobs).filter(job => !allowed || allowed.has(job.originSessionId));
   const jobsById = new Map(jobs.map(job => [job.jobId, job]));
@@ -455,7 +464,9 @@ export function indexWorkbenchSource(source: WorkbenchSource): WorkbenchIndex {
   const attemptsByJob = new Map<string, LedgerAttempt[]>();
   for (const attempt of Object.values(ledger.attempts)) pushInto(attemptsByJob, attempt.jobId, attempt);
   const eventsByJob = new Map<string, LedgerEvent[]>();
-  for (const event of ledger.events) pushInto(eventsByJob, event.jobId, event);
+  if (includeEvents) {
+    for (const event of ledger.events) pushInto(eventsByJob, event.jobId, event);
+  }
   const childrenByParent = new Map<string, LedgerJob[]>();
   for (const job of jobs) if (job.parentJobRef?.jobId) pushInto(childrenByParent, job.parentJobRef.jobId, job);
   const handoffsByFromJob = new Map<string, Handoff[]>();
@@ -629,22 +640,29 @@ export function workbenchSnapshot(source: WorkbenchSource): WorkbenchSnapshot {
 
 /** Only the visible task summaries (bubbling + report overrides applied): no details, no events, no disk reads. */
 export function projectWorkbenchSummaries(source: WorkbenchSource): AcpTaskSummary[] {
-  return projectSummariesFromIndex(source, indexWorkbenchSource(source));
+  return projectSummariesFromIndex(source, indexWorkbenchSource(source, { includeEvents: false }));
 }
 export function projectSummariesFromIndex(source: WorkbenchSource, index: WorkbenchIndex): AcpTaskSummary[] {
   const now = source.now ?? Date.now();
   return byNewest([...projectSummaryMap(source, index, now).values()]);
 }
 
+const taskNeedsPerson = (task: AcpTaskSummary) => Boolean(task.pendingReviewId || task.pendingProcessRequestId || task.pendingHandoffId);
+const taskIsWorking = (task: AcpTaskSummary) => task.displayStatus === 'resuming'
+  || !taskNeedsPerson(task) && task.displayStatus !== 'unwatched' && ['working', 'submitted', 'not_started'].includes(task.executionStatus);
+const taskIsFailed = (task: AcpTaskSummary) => task.unresolvedAttemptIds.length > 0 || task.displayStatus === 'tool_blocked'
+  || task.displayStatus === 'unwatched' || ['failed', 'rejected', 'unknown', 'auth_required', 'input_required'].includes(task.executionStatus)
+  && !['awaiting_human', 'resuming'].includes(task.displayStatus);
+const matchesTaskFilter = (task: AcpTaskSummary, filter: 'all' | 'pending' | 'working' | 'failed') => (
+  filter === 'all' ? true : filter === 'pending' ? taskNeedsPerson(task) : filter === 'working' ? taskIsWorking(task) : taskIsFailed(task)
+);
+
 function listTasksCore(tasks: AcpTaskSummary[], visibleIds: ReadonlySet<string>, query: WorkbenchListQuery = {}) {
   const filter = query.filter ?? 'all', offset = Math.max(0, Math.trunc(query.offset ?? 0)), limit = Math.min(200, Math.max(1, Math.trunc(query.limit ?? 50)));
   const rootIds = new Set(tasks.filter(task => !task.parentJobRef || !visibleIds.has(task.parentJobRef.jobId)).map(task => task.jobId));
-  const needsPerson = (task: AcpTaskSummary) => Boolean(task.pendingReviewId || task.pendingProcessRequestId || task.pendingHandoffId);
-  const isWorking = (task: AcpTaskSummary) => task.displayStatus === 'resuming' || !needsPerson(task) && task.displayStatus !== 'unwatched' && ['working', 'submitted', 'not_started'].includes(task.executionStatus);
-  const isFailed = (task: AcpTaskSummary) => task.unresolvedAttemptIds.length > 0 || task.displayStatus === 'tool_blocked' || task.displayStatus === 'unwatched' || ['failed', 'rejected', 'unknown', 'auth_required', 'input_required'].includes(task.executionStatus) && !['awaiting_human', 'resuming'].includes(task.displayStatus);
   const roots = tasks.filter(task => rootIds.has(task.jobId));
-  const counts = { all: roots.length, pending: roots.filter(needsPerson).length, working: roots.filter(isWorking).length, failed: roots.filter(isFailed).length };
-  const matches = tasks.filter(task => filter === 'all' ? true : filter === 'pending' ? needsPerson(task) : filter === 'working' ? isWorking(task) : isFailed(task));
+  const counts = { all: roots.length, pending: roots.filter(taskNeedsPerson).length, working: roots.filter(taskIsWorking).length, failed: roots.filter(taskIsFailed).length };
+  const matches = tasks.filter(task => matchesTaskFilter(task, filter));
   return { items: structuredClone(matches.slice(offset, offset + limit)), total: matches.length, counts, offset, limit };
 }
 export function listWorkbenchTasks(snapshot: WorkbenchSnapshot, query: WorkbenchListQuery = {}) {
@@ -652,8 +670,52 @@ export function listWorkbenchTasks(snapshot: WorkbenchSnapshot, query: Workbench
 }
 /** Same output as `listWorkbenchTasks(workbenchSnapshot(source), query)` without building a snapshot. */
 export function listWorkbenchTasksFromSource(source: WorkbenchSource, query: WorkbenchListQuery = {}) {
-  const index = indexWorkbenchSource(source);
+  const index = indexWorkbenchSource(source, { includeEvents: false });
   return listTasksCore(projectSummariesFromIndex(source, index), index.visible, query);
+}
+/**
+ * Origin-scoped task list in ONE pass over summaries (without indexing `ledger.events` and without
+ * paginating `listWorkbenchTasksFromSource` 4× across every filter). `counts` and `total` describe
+ * the scoped set; `items` are cloned only for the returned page.
+ */
+export function listScopedWorkbenchTasksFromSource(
+  source: WorkbenchSource,
+  predicate: (task: AcpTaskSummary) => boolean,
+  query: WorkbenchListQuery = {},
+) {
+  const filter = query.filter ?? 'all';
+  const offset = Math.max(0, Math.trunc(query.offset ?? 0));
+  const limit = Math.min(200, Math.max(1, Math.trunc(query.limit ?? 50)));
+  const index = indexWorkbenchSource(source, { includeEvents: false });
+  const scoped = projectSummariesFromIndex(source, index).filter(predicate);
+  const counts = { all: scoped.length, pending: 0, working: 0, failed: 0 };
+  const matches: AcpTaskSummary[] = [];
+  for (const task of scoped) {
+    const pending = taskNeedsPerson(task);
+    const working = taskIsWorking(task);
+    const failed = taskIsFailed(task);
+    if (pending) counts.pending += 1;
+    if (working) counts.working += 1;
+    if (failed) counts.failed += 1;
+    if (filter === 'all' || (filter === 'pending' ? pending : filter === 'working' ? working : failed)) matches.push(task);
+  }
+  return { items: structuredClone(matches.slice(offset, offset + limit)), total: matches.length, counts, offset, limit };
+}
+/** Filter projected summaries in one pass without building event indexes. */
+export function filterWorkbenchSummariesFromSource(
+  source: WorkbenchSource,
+  predicate: (task: AcpTaskSummary) => boolean,
+  filter: 'all' | 'pending' | 'working' | 'failed' = 'all',
+  limit?: number,
+): AcpTaskSummary[] {
+  const index = indexWorkbenchSource(source, { includeEvents: false });
+  const matches: AcpTaskSummary[] = [];
+  for (const task of projectSummariesFromIndex(source, index)) {
+    if (!predicate(task) || !matchesTaskFilter(task, filter)) continue;
+    matches.push(task);
+    if (limit !== undefined && matches.length >= limit) break;
+  }
+  return structuredClone(matches);
 }
 
 export function listWorkbenchAgents(snapshot: WorkbenchSnapshot, catalog: { drafts: readonly AgentDraft[]; releases: readonly AgentRelease[] }, residents: readonly ResidentAgentRef[] = []): { developing: WorkbenchAgentRow[]; published: WorkbenchAgentRow[] } {
@@ -663,7 +725,7 @@ export function listWorkbenchAgents(snapshot: WorkbenchSnapshot, catalog: { draf
 /** Same output as `listWorkbenchAgents(workbenchSnapshot(source), ...)` without building a snapshot. */
 export function listWorkbenchAgentsFromSource(source: WorkbenchSource, catalog: { drafts: readonly AgentDraft[]; releases: readonly AgentRelease[] }, residents: readonly ResidentAgentRef[] = []): { developing: WorkbenchAgentRow[]; published: WorkbenchAgentRow[] } {
   // Build the full index exactly once and reuse it for the summaries; do not index the source twice.
-  const index = indexWorkbenchSource(source);
+  const index = indexWorkbenchSource(source, { includeEvents: false });
   return listWorkbenchAgents({ sourceId: source.ledger.sourceId, tasks: projectSummariesFromIndex(source, index), details: {} }, catalog, residents);
 }
 
@@ -733,6 +795,12 @@ export interface WorkbenchTodoQuery {
   originSessionId?: string;
   lifecycle?: TodoLifecycle;
   caseId?: string;
+  /** Expand one root's derived component only (read-only projection; never authoritative). */
+  rootTodoId?: string;
+  /** Explicit todo id filter, applied after the scope/case/root filtering. */
+  todoIds?: readonly string[];
+  /** Depth cap of a root expansion; only effective together with `rootTodoId`. */
+  maxDepth?: number;
   limit?: number;
   offset?: number;
 }
@@ -939,6 +1007,14 @@ export interface WorkbenchTodoRow {
   latestReviewStatus?: string;
   jobs: WorkbenchTodoJobRow[];
   traceStats: WorkbenchTodoTraceStats;
+  /**
+   * The read-only DERIVED relation projection of this Todo.
+   *
+   * It is reconstructed from ledger facts that already exist (`dependsOn`, `parentJobRef` +
+   * `asyncTodoId`), never written back, and never authoritative: `authoritative`, `contractEligible`
+   * and `gateEligible` are all `false`, so no contract/gate/acceptance decision may read it.
+   */
+  derivedRelations?: TodoDerivedRelationRow;
 }
 
 export interface WorkbenchOriginMeta {
@@ -955,12 +1031,21 @@ export interface WorkbenchTodoList {
   counts: Record<TodoLifecycle, number>;
   items: WorkbenchTodoRow[];
   summary: WorkbenchTodoSummary;
+  /**
+   * The SCOPE-level derived relation summary of this request.
+   *
+   * `aggregate` describes the whole scope (origin allow-list + case), never the current page — so
+   * `aggregate.relationCount` is a scope fact while `pagination` describes the page slice.
+   */
+  derivedRelationsScope: TodoDerivedRelationScope;
   /** Optional readable labels for originSessionIds (populated by gateway fail-open session metadata lookup). */
   originMeta?: Record<string, WorkbenchOriginMeta>;
 }
 
 export interface WorkbenchTodoDetail extends WorkbenchTodoRow {
   boardRevision: number;
+  /** The scope-level derived relation summary of this request (see {@link WorkbenchTodoList}). */
+  derivedRelationsScope: TodoDerivedRelationScope;
 }
 
 /** The `jobId` → facts lookup the pure Todo projections need, consulting cold archive when wired. */
@@ -1173,7 +1258,8 @@ export function workbenchTodoReadiness(todo: TodoItem, board: AsyncTodoBoard, lo
 function projectWorkbenchTodoRow(source: WorkbenchSource, board: AsyncTodoBoard, todo: TodoItem,
   lookup: TodoJobLookup = workbenchTodoJobLookup(source, board.originSessionId),
   lifecycle: TodoLifecycle = todoLiveLifecycle(todo, board, lookup),
-  traceStats?: WorkbenchTodoTraceStats): WorkbenchTodoRow {
+  traceStats?: WorkbenchTodoTraceStats,
+  derivedRelations?: TodoDerivedRelationRow): WorkbenchTodoRow {
   return {
     todoId: todo.todoId,
     originSessionId: todo.originSessionId,
@@ -1199,6 +1285,7 @@ function projectWorkbenchTodoRow(source: WorkbenchSource, board: AsyncTodoBoard,
     ...(todo.reviews.length ? { latestReviewStatus: todo.reviews[todo.reviews.length - 1]!.reviewStatus } : {}),
     jobs: todo.jobs.map(link => todoJobRow(source.ledger, board.originSessionId, link)),
     traceStats: traceStats ?? todoTraceStats(source.ledger, todo, todoAttemptIndex(source.ledger), source.now ?? Date.now()),
+    ...(derivedRelations ? { derivedRelations } : {}),
   };
 }
 
@@ -1761,15 +1848,43 @@ export function listWorkbenchTodos(source: WorkbenchSource, query: WorkbenchTodo
     : (a.todo.originSessionId < b.todo.originSessionId ? -1 : 1)));
   const boardRevision = origins.reduce((max, origin) => Math.max(max, boards[origin]?.boardRevision ?? 0), 0);
   const summary = buildWorkbenchTodoSummary(source, origins, allScoped, query.caseId);
+  // S1: the derived relation scope. ONE derivation per request, computed from the CURRENT ledger
+  // bytes and then reused by every row of this page — the rows and the scope summary therefore can
+  // never disagree, and nothing is cached between requests.
+  const wanted = query.todoIds !== undefined ? new Set(query.todoIds) : undefined;
+  const scopedIds = filtered
+    .map(entry => entry.todo.todoId)
+    .filter(todoId => wanted === undefined || wanted.has(todoId));
+  const derived = deriveTodoRelationProjection(source.ledger, {
+    ...(query.originSessionId !== undefined ? { originSessionId: query.originSessionId } : {}),
+    ...(source.allowedOrigins !== undefined ? { allowedOrigins: source.allowedOrigins } : {}),
+    ...(query.caseId !== undefined ? { caseId: query.caseId } : {}),
+    ...(query.rootTodoId !== undefined ? { rootTodoId: query.rootTodoId } : {}),
+    ...(query.maxDepth !== undefined ? { maxDepth: query.maxDepth } : {}),
+    todoIds: scopedIds,
+    limit,
+    offset,
+  });
+  const byTodoId = new Map(filtered.map(entry => [derivedRowKey(entry.todo), entry]));
+  // A root expansion OR an explicit todoIds filter is resolved BY the derivation, so the page is then
+  // exactly the derived slice — otherwise `total` (derived) and `items` (unfiltered) would contradict.
+  const expanded = query.rootTodoId !== undefined || query.maxDepth !== undefined || wanted !== undefined;
+  const page = expanded
+    ? derived.scope.items
+      .map(row => byTodoId.get(derivedRowKey(row)))
+      .filter((entry): entry is (typeof filtered)[number] => entry !== undefined)
+    : filtered.slice(offset, offset + limit);
   return {
     ...(query.originSessionId !== undefined ? { originSessionId: query.originSessionId } : {}),
     boardRevision,
-    total: filtered.length,
+    total: expanded ? derived.scope.pagination.total : scopedIds.length,
     offset,
     limit,
     counts,
-    items: filtered.slice(offset, offset + limit).map(entry => projectWorkbenchTodoRow(source, entry.board, entry.todo, entry.lookup, entry.lifecycle, entry.traceStats)),
+    items: page.map(entry => projectWorkbenchTodoRow(source, entry.board, entry.todo, entry.lookup, entry.lifecycle,
+      entry.traceStats, derived.rows.get(derivedRowKey(entry.todo)))),
     summary,
+    derivedRelationsScope: derived.scope,
   };
 }
 
@@ -1779,14 +1894,30 @@ export function listWorkbenchTodos(source: WorkbenchSource, query: WorkbenchTodo
  * A hidden origin, a todo that lives in another origin and a todo that does not exist are deliberately
  * indistinguishable (404), so the route cannot be used to probe what exists elsewhere (§6.5).
  */
-export function getWorkbenchTodo(source: WorkbenchSource, todoId: string, originSessionId?: string): WorkbenchTodoDetail | undefined {
+export function getWorkbenchTodo(source: WorkbenchSource, todoId: string, originSessionId?: string,
+  options: { caseId?: string; rootTodoId?: string; maxDepth?: number } = {}): WorkbenchTodoDetail | undefined {
   const boards = source.ledger.asyncTodos ?? {};
   for (const origin of visibleTodoOrigins(source, originSessionId)) {
     const board = boards[origin];
     if (!board || !Object.hasOwn(board.items, todoId)) continue;
     const todo = board.items[todoId];
     if (!todo) continue;
-    return { ...projectWorkbenchTodoRow(source, board, todo), boardRevision: board.boardRevision };
+    // The scope is the todo's OWN origin, so a detail can never widen the allow-list.
+    const derived = deriveTodoRelationProjection(source.ledger, {
+      originSessionId: origin,
+      ...(source.allowedOrigins !== undefined ? { allowedOrigins: source.allowedOrigins } : {}),
+      ...((options.caseId ?? todo.caseId) !== undefined ? { caseId: options.caseId ?? todo.caseId } : {}),
+      ...(options.rootTodoId !== undefined ? { rootTodoId: options.rootTodoId } : {}),
+      ...(options.maxDepth !== undefined ? { maxDepth: options.maxDepth } : {}),
+      todoIds: [todoId],
+      limit: 1,
+      offset: 0,
+    });
+    return {
+      ...projectWorkbenchTodoRow(source, board, todo, undefined, undefined, undefined, derived.rows.get(derivedRowKey(todo))),
+      boardRevision: board.boardRevision,
+      derivedRelationsScope: derived.scope,
+    };
   }
   return undefined;
 }

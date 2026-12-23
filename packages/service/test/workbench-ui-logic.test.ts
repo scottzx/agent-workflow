@@ -3,6 +3,7 @@
  * lights. None of it needs a DOM, so the same functions the page imports stay checkable in node.
  */
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
     approvalsEmptyText,
@@ -26,6 +27,15 @@ import {
     mergeDswTokenOverrides,
 } from '../workbench-ui/src/dsw-theme-sync.js';
 import { CANVAS_PAN_INTERACTIVE, CANVAS_PAN_THRESHOLD } from '../workbench-ui/src/canvas-pan.js';
+import {
+    answerPreviewFromAnswer,
+    buildAnswerPayload,
+    formatAnswerForDisplay,
+    inferOtherOptionLabel,
+    isQuestionAnswered,
+    isOtherOptionText,
+    legacyAnswerForDetail,
+} from '../src/execution/process-answer-view.js';
 
 interface QueueItem extends ApprovalQueueEntry {
     id: string;
@@ -722,4 +732,95 @@ test('approval badge counts separate urgent execution/business decisions from go
     assert.equal(countUrgentApprovals({ process_request: 0, step_gate: 0, review: 0, handoff: 0, proposal: 5 }), 0);
     assert.equal(countUrgentApprovals(undefined), 0);
     assert.equal(countGovernanceApprovals(null), 0);
+});
+
+test('the other option is inferred from a strict label rule, and ordinary options never match', () => {
+    // The plugin keeps a byte-identical copy of this rule; both surfaces are checked against one table.
+    const table = JSON.parse(readFileSync(new URL('../../dsh-plugin/test/helpers/other-option-cases.json', import.meta.url), 'utf8')) as { label: string; other: boolean }[];
+    for (const item of table) assert.equal(isOtherOptionText(item.label), item.other, `shared case ${item.label}`);
+    const other = { question: 'Pick one', options: [{ label: 'A' }, { label: 'C（其他，请说明）' }] };
+    assert.equal(inferOtherOptionLabel(other), 'C（其他，请说明）');
+    assert.equal(inferOtherOptionLabel({ question: 'Pick one', options: [{ label: '其他' }] }), '其他');
+    assert.equal(inferOtherOptionLabel({ question: 'Pick one', options: [{ label: 'Other' }] }), 'Other');
+    assert.equal(inferOtherOptionLabel({ question: 'Pick one', options: [{ label: '请说明' }] }), '请说明');
+    assert.equal(inferOtherOptionLabel({ question: 'Pick one', options: [{ label: 'C（其他/请说明）' }] }), 'C（其他/请说明）');
+    // A word that merely CONTAINS the marker is an ordinary option, never the "other" choice.
+    assert.equal(inferOtherOptionLabel({ question: 'Pick one', options: [{ label: 'Customer data' }] }), undefined);
+    assert.equal(inferOtherOptionLabel({ question: 'Pick one', options: [{ label: 'Use another branch' }] }), undefined);
+    assert.equal(inferOtherOptionLabel({ question: 'Pick one', options: [{ label: 'Another option' }] }), undefined);
+    // A real "other" option is found even when an ordinary option sits in front of it.
+    assert.equal(inferOtherOptionLabel({ question: 'Pick one',
+        options: [{ label: 'Customer data' }, { label: 'C（其他/请说明）' }] }), 'C（其他/请说明）');
+    // A short description is a hint; a long sentence that merely mentions the word is not.
+    assert.equal(inferOtherOptionLabel({ question: 'Pick one', options: [{ label: 'C', description: 'Other — please specify' }] }), 'C');
+    assert.equal(inferOtherOptionLabel({ question: 'Pick one',
+        options: [{ label: 'D', description: 'Please specify the number of targets' }] }), undefined);
+    // An explicit label from the upstream always wins.
+    assert.equal(inferOtherOptionLabel({ ...other, otherOptionLabel: 'A' }), 'A');
+});
+
+test('selecting the other option keeps the submit disabled until non-blank text is entered', () => {
+    const question = { question: 'Pick one', options: [{ label: 'A' }, { label: 'C（其他，请说明）' }] };
+    assert.equal(isQuestionAnswered(question, undefined, undefined), false);
+    assert.equal(isQuestionAnswered(question, 'A', undefined), true);
+    assert.equal(isQuestionAnswered(question, 'C（其他，请说明）', undefined), false);
+    assert.equal(isQuestionAnswered(question, 'C（其他，请说明）', '   '), false);
+    assert.equal(isQuestionAnswered(question, 'C（其他，请说明）', '  想看测试报告  '), true);
+    // Multi-select keeps its old rule unless the other option is among the choices.
+    assert.equal(isQuestionAnswered({ ...question, multiSelect: true }, ['A'], undefined), true);
+    assert.equal(isQuestionAnswered({ ...question, multiSelect: true }, ['C（其他，请说明）'], ''), false);
+    // A free-text question answers nothing when the box only holds whitespace.
+    const free = { question: 'Free text' };
+    assert.equal(isQuestionAnswered(free, '   ', undefined), false);
+    assert.equal(isQuestionAnswered(free, '', undefined), false);
+    assert.equal(isQuestionAnswered(free, ' 答复 ', undefined), true);
+    // A padded option value still counts as the option it names.
+    assert.equal(isQuestionAnswered(question, '  A  ', undefined), true);
+});
+
+test('a page answer submits both the legacy value and the structured detail', () => {
+    const questions = [
+        { question: 'Pick one', options: [{ label: 'A' }, { label: 'C（其他，请说明）' }] },
+        { question: 'Free text' },
+    ];
+    const payload = buildAnswerPayload(questions,
+        { 'Pick one': 'C（其他，请说明）', 'Free text': '  自定义答复  ' },
+        { 'Pick one': '  想看测试报告  ' });
+    assert.deepEqual(payload.answerDetails, {
+        'Pick one': { value: 'C（其他，请说明）', otherText: '想看测试报告' },
+        'Free text': { value: '自定义答复' },
+    });
+    // The legacy array is what DSH's selected + custom mapper already understands: no plugin byte change.
+    assert.deepEqual(payload.answers, {
+        'Pick one': ['C（其他，请说明）', '想看测试报告'],
+        'Free text': '自定义答复',
+    });
+    assert.deepEqual(legacyAnswerForDetail({ value: ['A', 'B'] }), ['A', 'B']);
+    assert.deepEqual(legacyAnswerForDetail({ value: 'A', otherText: '  x  ' }), ['A', 'x']);
+});
+
+test('answered cards and resolved notices show the explanatory text, not just the option label', () => {
+    const question = { question: 'Pick one', options: [{ label: 'A' }, { label: 'C（其他，请说明）' }] };
+    const detail = { value: 'C（其他，请说明）', otherText: '想看测试报告' };
+    assert.equal(formatAnswerForDisplay(detail, { otherOptionLabel: 'C（其他，请说明）' }), 'C（其他，请说明） · 补充说明：想看测试报告');
+    assert.equal(formatAnswerForDisplay(detail), 'C（其他，请说明） · 想看测试报告');
+    // Legacy answers stay readable: option label followed by free text.
+    assert.equal(formatAnswerForDisplay(['A', 'C（其他，请说明）', '旧答案'], { otherOptionLabel: 'C（其他，请说明）' }), 'A、C（其他，请说明） · 补充说明：旧答案');
+    assert.equal(formatAnswerForDisplay('A'), 'A');
+    const preview = answerPreviewFromAnswer(
+        { 'Pick one': ['C（其他，请说明）', '想看测试报告'] }, { 'Pick one': detail }, [question]);
+    assert.equal(preview, 'C（其他，请说明） · 补充说明：想看测试报告');
+    assert.equal(answerPreviewFromAnswer({ 'Pick one': 'A' }, undefined, [question]), 'A');
+});
+
+test('a legacy multi-select answer keeps every chosen option and separates the free text', () => {
+    const question = { question: 'Pick many', options: [{ label: 'A' }, { label: 'C（其他，请说明）' }], multiSelect: true };
+    // The offered options tell the choices from the explanation: 'A' is a choice, not part of the text.
+    assert.equal(formatAnswerForDisplay(['C（其他，请说明）', 'A', '我的说明'],
+        { otherOptionLabel: 'C（其他，请说明）', options: question.options }), 'C（其他，请说明）、A · 补充说明：我的说明');
+    assert.equal(answerPreviewFromAnswer({ 'Pick many': ['C（其他，请说明）', 'A', '我的说明'] }, undefined, [question]),
+        'C（其他，请说明）、A · 补充说明：我的说明');
+    // Without the option list the legacy "marker then text" convention still applies.
+    assert.equal(formatAnswerForDisplay(['C（其他，请说明）', 'A', '我的说明'], { otherOptionLabel: 'C（其他，请说明）' }),
+        'C（其他，请说明） · 补充说明：A 我的说明');
 });
