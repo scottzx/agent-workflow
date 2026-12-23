@@ -4,11 +4,14 @@
  * notification_subscribe for reviewer authorization + delivery.
  */
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { createServer, type Server } from 'node:http';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { serveA2AGateway } from '../src/a2a/gateway.js';
 import { createA2AServer } from '../src/a2a/server.js';
 import {
@@ -258,6 +261,40 @@ test('V4/V5: gateway RPC consumes execution single-A submissions, idempotency, f
   const proj3 = await rpc(f.base, 'ticket_submission_get', { originSessionId: f.origin, jobId });
   assert.equal(proj3.body.history.length, 2);
   assert.equal(proj3.body.latest.submissionId, sub2.submissionId);
+});
+
+test('CLI ticket_submit over gateway HTTP resolves {jobId, via: "cli"} to the current attempt', async t => {
+  const f = await fixture(t);
+  await f.bindPm();
+  const submitJob = await rpc(f.base, 'execution_submit', {
+    originSessionId: f.origin, targetId: 'host:local', title: 'cli-ticket-submit',
+    input: { cwd: f.projectRoot, prompt: 'fixture', agentPreset: 'standard' }, clientRequestId: 'fixture-job-cli',
+  });
+  assert.equal(submitJob.status, 200);
+  const jobId = submitJob.body.jobId as string;
+  const opened = await rpc(f.base, 'ticket_open', {
+    originSessionId: f.origin, jobId, roleId: 'worker', caseId: 'case-1',
+  });
+  assert.equal(opened.status, 200);
+
+  const cwd = fileURLToPath(new URL('..', import.meta.url));
+  const cli = await promisify(execFile)(process.execPath, [
+    '--import', 'tsx', 'bin/acp-service.ts', 'ticket', 'submit', '--job', jobId, '--url', f.base,
+  ], { cwd, timeout: 60_000 });
+  assert.match(cli.stdout, /任务单已提交（第 1 轮），等待宿主检查。/);
+  assert.match(cli.stdout, /source=worker/);
+
+  const ticket = await rpc(f.base, 'ticket_get', { originSessionId: f.origin, jobId });
+  assert.equal(ticket.status, 200);
+  assert.equal(ticket.body.status, 'ready_for_review');
+  assert.equal(ticket.body.submissions?.length, 1);
+  assert.equal(ticket.body.submissions[0].source, 'worker');
+  const events = await rpc(f.base, 'execution_events', { originSessionId: f.origin, jobId });
+  const submitted = events.body.events.find((entry: { type: string }) => entry.type === 'ticket.submitted');
+  assert.equal(submitted?.data?.attemptId, submitJob.body.attemptId);
+  assert.equal(submitted?.data?.via, 'cli');
+  assert.equal(submitted?.data?.callerUnverified, true);
+  assert.equal(submitted?.data?.sessionId, undefined);
 });
 
 test('terminal or closed ticket blocks ticket_submit', async t => {
