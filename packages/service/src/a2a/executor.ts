@@ -15,6 +15,7 @@ import { a2aResultContractSchema, A2AResultValidationError, createA2AResultMetad
   type A2AHostUsage, type A2AResultContract, type A2AResultMetadata } from './result-metadata.js';
 import { CapacityGovernor, CapacityError, type CapacityOptions, type CapacityLease } from '../capacity.js';
 import { CapacityQueue } from '../capacity-queue.js';
+import { safeErrorCode, safeErrorText } from '../safe-error-summary.js';
 
 const FAILURE_MESSAGES: Record<NonNullable<A2ARunResult['failureReason']>, string> = {
   'missing-final-answer': 'DSH completed the task without a final answer; ACP final-answer metadata contained no final output',
@@ -66,16 +67,20 @@ class RoleSkillLoadingError extends Error {
 
 const sessionFailureCodes = new Set(['SESSION_NOT_FOUND', 'SESSION_DELETED', 'SESSION_CLOSED', 'SESSION_CONFLICT', 'SESSION_ATTACH_IN_PROGRESS', 'MODEL_UNAVAILABLE', 'MODEL_SELECTION_UNSUPPORTED', 'PRESET_UNSUPPORTED', 'UNKNOWN_MODEL_OR_GROUP', 'OPTION_UNAVAILABLE', 'OPTION_KIND_MISMATCH']);
 /** Host-authored model/preset failure text only. A mismatch keeps the static sentence and drops whatever else the error carried. */
-const MODEL_FAILURE_MESSAGE = /^(?:Unknown model or routing group: [A-Za-z0-9][A-Za-z0-9._:/@+-]*(?:\. Available: [A-Za-z0-9][A-Za-z0-9._:/@+-]*(?:, [A-Za-z0-9][A-Za-z0-9._:/@+-]*)*)?|The requested model is not in the DSH model catalog\.|DSH did not select [A-Za-z0-9][A-Za-z0-9._:/@+-]*|Configure the model on the DSH headless profile|provider and model apply only to standard presets|acpOptions apply only to oneagents-acp-\* presets|Only the configured DSH headless composition is supported)$/;
+const MODEL_FAILURE_MESSAGE = /^(?:Unknown model or routing group: [\p{L}\p{N}][\p{L}\p{N}._:/@+-]{0,127}(?:\. Available: [\p{L}\p{N}][\p{L}\p{N}._:/@+-]{0,127}(?:, [\p{L}\p{N}][\p{L}\p{N}._:/@+-]{0,127})*)?|The requested model is not in the DSH model catalog\.|DSH did not select [\p{L}\p{N}][\p{L}\p{N}._:/@+-]{0,127}|Configure the model on the DSH headless profile|provider and model apply only to standard presets|acpOptions apply only to oneagents-acp-\* presets|Only the configured DSH headless composition is supported)$/u;
 
 function modelFailureMessage(error: unknown, code: string | undefined): string | undefined {
   if (code !== 'UNKNOWN_MODEL_OR_GROUP' && code !== 'MODEL_UNAVAILABLE' && code !== 'MODEL_SELECTION_UNSUPPORTED' && code !== 'PRESET_UNSUPPORTED' && code !== 'OPTION_UNAVAILABLE' && code !== 'OPTION_KIND_MISMATCH') return undefined;
   const message = error && typeof error === 'object' && typeof (error as { message?: unknown }).message === 'string'
     ? (error as { message: string }).message : '';
   if (code === 'OPTION_UNAVAILABLE' || code === 'OPTION_KIND_MISMATCH') {
-    return message && !/\p{Cc}/u.test(message) && message.length <= 512 ? message : 'The requested ACP option is not advertised by this agent.';
+    const sanitized = message && !/\p{Cc}/u.test(message) && message.length <= 512 ? safeErrorText(message, 512) : '';
+    return sanitized || 'The requested ACP option is not advertised by this agent.';
   }
-  if (MODEL_FAILURE_MESSAGE.test(message)) return message;
+  if (MODEL_FAILURE_MESSAGE.test(message)) {
+    const sanitized = safeErrorText(message, 512);
+    if (sanitized) return sanitized;
+  }
   if (code === 'UNKNOWN_MODEL_OR_GROUP') return 'Unknown model or routing group.';
   if (code === 'MODEL_SELECTION_UNSUPPORTED') return 'provider and model apply only to standard presets';
   if (code === 'PRESET_UNSUPPORTED') return 'The requested agent preset is not supported by this host.';
@@ -538,9 +543,11 @@ export class A2ASessionExecutor implements AgentExecutor {
       const safe = toSafeError(cancellationOnly ? new DOMException('A2A task canceled', 'AbortError') : projected, {
         origin: 'a2a', operationId: requestId, outcomeUnknown: projected.outcomeUnknown,
       });
+      const modelCode = sessionFailureCode(error);
+      const validationCode = capacityFailure?.code ?? modelCode ?? (error instanceof A2AResultValidationError ? error.code : error instanceof RoleSkillLoadingError ? 'role-skills-unavailable' : undefined);
       resultMetadata = await createA2AResultMetadata({ taskId: context.taskId, contextId: context.contextId,
         requestId, startedAt, outcome: controller.signal.aborted ? 'canceled' : 'failed', target, contract: resultContract,
-        validationCode: capacityFailure?.code ?? sessionFailureCode(error) ?? (error instanceof A2AResultValidationError ? error.code : error instanceof RoleSkillLoadingError ? 'role-skills-unavailable' : undefined),
+        validationCode,
         ...(error instanceof A2APreflightError ? { preflight: error.report } : {}),
         // S4: the success path already consumed the host's usage sample. Rebuilding metadata here must
         // pass it back explicitly — the slot is empty by now, so omitting it would silently drop a
@@ -548,8 +555,21 @@ export class A2ASessionExecutor implements AgentExecutor {
         ...(hostUsage ? { usage: hostUsage } : {}) });
       try { await saveA2AResultMetadata(resultMetadata, target); }
       catch { resultMetadata.validation = { status: 'failed', code: 'result-record-write-failed' }; delete resultMetadata.recordPath; }
-      const modelCode = sessionFailureCode(error);
-      status(controller.signal.aborted ? TaskState.TASK_STATE_CANCELED : TaskState.TASK_STATE_FAILED, capacityFailure?.message ?? modelFailureMessage(error, modelCode) ?? returnedFailureMessage ?? safe.message, safe);
+      const failureMessage = cancellationOnly
+        ? undefined
+        : (capacityFailure?.message ?? modelFailureMessage(error, modelCode) ?? returnedFailureMessage);
+      const publishedCode = !cancellationOnly && !safe.code ? safeErrorCode(validationCode) : undefined;
+      const publishedMessage = failureMessage ? safeErrorText(failureMessage, 512) : undefined;
+      const publishedError: SafeError = {
+        ...safe,
+        ...(publishedCode ? { code: publishedCode } : {}),
+        ...(publishedMessage && (!safe.message || safe.message === 'ACP execution failed.') ? { message: publishedMessage } : {}),
+      };
+      status(
+        controller.signal.aborted ? TaskState.TASK_STATE_CANCELED : TaskState.TASK_STATE_FAILED,
+        publishedMessage ?? safe.message,
+        publishedError,
+      );
     } finally {
       settled = true;
       // Release failures retain the durable reservation and cannot strand close().

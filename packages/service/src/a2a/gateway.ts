@@ -33,7 +33,7 @@ import { ARTIFACT_CONTENT_LIMIT } from './artifact-content.js';
 import { deliveryInstructions, deliveryModeSchema, resolveDefaultJobDirectory, snapshotInstructions, spaceInstructions, type DeliveryMode } from './job-directory.js';
 import { WORKBENCH_UI_PATH, WorkbenchUi } from './workbench-ui.js';
 import { notifyDesktop } from './desktop-notify.js';
-import { noticeErrorSummary, readableErrorDigest, safeErrorSummary, safeErrorText, type SafeErrorSummary } from '../safe-error-summary.js';
+import { noticeErrorSummary, readableErrorDigest, safeErrorCode, safeErrorSummary, safeErrorText, type SafeErrorSummary } from '../safe-error-summary.js';
 import { isAcpAgentPreset, legacyLifecycle, normalizeLifecycle, oneShotShouldClose, contextAllowsClose, CONTEXT_TERMINAL_STATES, type CloseReason, type SessionLifecycle, sessionLifecycleSchema } from './session-lifecycle.js';
 import { CapacityGovernor, type CapacityInspection } from '../capacity.js';
 import { CapacityQueue } from '../capacity-queue.js';
@@ -1330,12 +1330,25 @@ const failedStates = new Set(['TASK_STATE_FAILED', 'TASK_STATE_CANCELED', 'TASK_
  */
 function failureOf(task: Task): SafeErrorSummary | undefined {
   if (!failedStates.has(wire(task).status?.state ?? '')) return undefined;
-  const structured = safeErrorSummary((task.metadata?.['1agents'] as { error?: unknown } | undefined)?.error);
-  if (structured) return structured;
+  const meta = task.metadata?.['1agents'] as { error?: unknown; result?: { validation?: { status?: unknown; code?: unknown } } } | undefined;
+  const validationCode = meta?.result?.validation?.status === 'failed'
+    ? safeErrorCode(meta.result.validation.code) : undefined;
+  const structured = safeErrorSummary(meta?.error);
+  if (structured) {
+    if (!structured.code && validationCode) {
+      return safeErrorSummary({ ...structured, code: validationCode }) ?? structured;
+    }
+    return structured;
+  }
   const text = safeErrorText(task.status?.message?.parts.filter(part => part.content?.$case === 'text')
     .map(part => part.content!.value).join(' '));
-  if (!text) return undefined;
-  return { category: 'unknown', message: text, retryable: false };
+  if (!text && !validationCode) return undefined;
+  return safeErrorSummary({
+    category: 'unknown',
+    message: text,
+    retryable: false,
+    ...(validationCode ? { code: validationCode } : {}),
+  });
 }
 
 /**

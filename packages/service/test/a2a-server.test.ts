@@ -887,6 +887,8 @@ test('PRESET_UNSUPPORTED and headless MODEL_SELECTION_UNSUPPORTED surface host-a
   const presetTask = await submit(f.client, message('run acp', { metadata: { agentPreset: 'oneagents-acp-grok-build' } }));
   const presetFailed = await waitForTask(f.client, presetTask.id, TaskState.TASK_STATE_FAILED);
   assert.equal((presetFailed.metadata?.['1agents'] as { result: { validation: { code: string } } }).result.validation.code, 'PRESET_UNSUPPORTED');
+  assert.equal((presetFailed.metadata?.['1agents'] as { error: SafeError }).error.code, 'PRESET_UNSUPPORTED');
+  assert.equal((presetFailed.metadata?.['1agents'] as { error: SafeError }).error.message, 'Only the configured DSH headless composition is supported');
   const presetMsg = presetFailed.status?.message?.parts?.[0]?.content?.$case === 'text' ? presetFailed.status.message.parts[0].content.value : '';
   assert.equal(presetMsg, 'Only the configured DSH headless composition is supported');
   const presetHistory = (presetFailed.history ?? []).flatMap(item => item.parts.map(part => part.content?.$case === 'text' ? part.content.value : ''));
@@ -896,6 +898,8 @@ test('PRESET_UNSUPPORTED and headless MODEL_SELECTION_UNSUPPORTED surface host-a
   const scrubbedTask = await submit(f.client, message('run untrusted', { metadata: { agentPreset: 'oneagents-acp-codex' } }));
   const scrubbedFailed = await waitForTask(f.client, scrubbedTask.id, TaskState.TASK_STATE_FAILED);
   assert.equal((scrubbedFailed.metadata?.['1agents'] as { result: { validation: { code: string } } }).result.validation.code, 'PRESET_UNSUPPORTED');
+  assert.equal((scrubbedFailed.metadata?.['1agents'] as { error: SafeError }).error.code, 'PRESET_UNSUPPORTED');
+  assert.equal((scrubbedFailed.metadata?.['1agents'] as { error: SafeError }).error.message, 'The requested agent preset is not supported by this host.');
   const scrubbedMsg = scrubbedFailed.status?.message?.parts?.[0]?.content?.$case === 'text' ? scrubbedFailed.status.message.parts[0].content.value : '';
   assert.equal(scrubbedMsg, 'The requested agent preset is not supported by this host.');
   assert.ok(!scrubbedMsg.includes('secret'));
@@ -904,8 +908,52 @@ test('PRESET_UNSUPPORTED and headless MODEL_SELECTION_UNSUPPORTED surface host-a
   const modelTask = await submit(f.client, message('pick model', { metadata: { agentPreset: 'standard', provider: 'deepseek', model: 'deepseek-v4' } }));
   const modelFailed = await waitForTask(f.client, modelTask.id, TaskState.TASK_STATE_FAILED);
   assert.equal((modelFailed.metadata?.['1agents'] as { result: { validation: { code: string } } }).result.validation.code, 'MODEL_SELECTION_UNSUPPORTED');
+  assert.equal((modelFailed.metadata?.['1agents'] as { error: SafeError }).error.code, 'MODEL_SELECTION_UNSUPPORTED');
+  assert.equal((modelFailed.metadata?.['1agents'] as { error: SafeError }).error.message, 'Configure the model on the DSH headless profile');
   const modelMsg = modelFailed.status?.message?.parts?.[0]?.content?.$case === 'text' ? modelFailed.status.message.parts[0].content.value : '';
   assert.equal(modelMsg, 'Configure the model on the DSH headless profile');
+});
+
+test('UNKNOWN_MODEL_OR_GROUP preserves Unicode model names in structured error and scrubs untrusted text', { timeout: 10000 }, async t => {
+  class ModelRejectingBackend extends DeferredBackend {
+    mode: 'unicode' | 'untrusted' = 'unicode';
+    override async prepare(): Promise<A2ATarget> {
+      if (this.mode === 'unicode') {
+        throw Object.assign(
+          new Error('Unknown model or routing group: magpie/免费低能. Available: deepseek/deepseek-v4, group/daily-choice'),
+          { code: 'UNKNOWN_MODEL_OR_GROUP' },
+        );
+      }
+      throw Object.assign(
+        new Error('Unknown model or routing group: leaked secret token=SYNTHETIC_SECRET_CANARY'),
+        { code: 'UNKNOWN_MODEL_OR_GROUP' },
+      );
+    }
+  }
+  const backend = new ModelRejectingBackend();
+  const f = await fixture(t, { defaultAgentPreset: 'standard' }, backend);
+
+  const unicodeTask = await submit(f.client, message('run unicode model', {
+    metadata: { agentPreset: 'standard', provider: 'magpie', model: '免费低能' },
+  }));
+  const unicodeFailed = await waitForTask(f.client, unicodeTask.id, TaskState.TASK_STATE_FAILED);
+  const unicodeMeta = unicodeFailed.metadata?.['1agents'] as { error: SafeError; result: { validation: { code: string } } };
+  assert.equal(unicodeMeta.result.validation.code, 'UNKNOWN_MODEL_OR_GROUP');
+  assert.equal(unicodeMeta.error.code, 'UNKNOWN_MODEL_OR_GROUP');
+  assert.equal(unicodeMeta.error.message, 'Unknown model or routing group: magpie/免费低能. Available: deepseek/deepseek-v4, group/daily-choice');
+  const unicodeMsg = unicodeFailed.status?.message?.parts?.[0]?.content?.$case === 'text' ? unicodeFailed.status.message.parts[0].content.value : '';
+  assert.equal(unicodeMsg, unicodeMeta.error.message);
+
+  backend.mode = 'untrusted';
+  const untrustedTask = await submit(f.client, message('run untrusted model', {
+    metadata: { agentPreset: 'standard', provider: 'magpie', model: 'bad' },
+  }));
+  const untrustedFailed = await waitForTask(f.client, untrustedTask.id, TaskState.TASK_STATE_FAILED);
+  const untrustedMeta = untrustedFailed.metadata?.['1agents'] as { error: SafeError; result: { validation: { code: string } } };
+  assert.equal(untrustedMeta.result.validation.code, 'UNKNOWN_MODEL_OR_GROUP');
+  assert.equal(untrustedMeta.error.code, 'UNKNOWN_MODEL_OR_GROUP');
+  assert.equal(untrustedMeta.error.message, 'Unknown model or routing group.');
+  assert.ok(!JSON.stringify(untrustedFailed).includes('SYNTHETIC_SECRET_CANARY'));
 });
 
 test('late onCapacity slotView settlement never reverts a settled task back to working or submitted', { timeout: 10000 }, async t => {
