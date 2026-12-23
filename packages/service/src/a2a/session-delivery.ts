@@ -962,8 +962,10 @@ export class SessionDelivery {
       }
       return receipt(previous);
     }
-    const binding = this.store.findBinding(input.originSessionId);
-    if (!binding) throw new Error('Origin session is not bound');
+    const stored = this.store.findBinding(input.originSessionId);
+    if (!stored) throw new Error('Origin session is not bound');
+    // Strip binding-only private fields (e.g. `capabilities`) so persisted Delivery rows pass strict reload validation.
+    const { capabilities: _capabilities, ...binding } = stored;
     const now = new Date().toISOString();
     const delivery: Delivery = {
       ...binding,

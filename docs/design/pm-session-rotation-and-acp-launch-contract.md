@@ -44,6 +44,7 @@
 
 - 保持原 `HOME`（复用 `agy2` 登录态与 keychain）+ `--app-data-dir <isolatedName>` 可使 AGY 在 `~/.gemini/<isolatedName>/` 下独立读取 `settings.json`（如 `permissions.deny: ["command(*)", "write_file(*)"]`、`permissions.allow: ["mcp(dsh-superagent/*)", "mcp(oneagents-conversation/*)"]`），已由 `agy 1.6.3` 实测通过（登录态正常复用，allow 列表 HTTP MCP 0 审批弹窗）。
 - **关键契约细节**：`excludeDefaultComponents: true` 会连带剥离 AGY 默认提示词中“MCP schema 文件位于 `~/.gemini/<appDataDir>/mcp/<server>/<tool>.json`”的引导语。`dsh-pm.md` 或 `systemPrompt.append` 必须显式补充该路径说明，以便模型使用只读 `read_file` 读取 lazy MCP schema。
+- **Phase 2 实测补充（`agy 1.6.3`）**：`read_file` 不接受字面量 `~/` 路径（会报 `path is not absolute`）；`dsh-pm.md` 或 `systemPrompt.append` 应提示模型使用展开后的绝对路径（`<home>/.gemini/<appDataDir>/mcp/<server>/<tool>.json`）。
 
 ## 2. PM 会话 `timeline_*` 裁剪与初始化时序
 
