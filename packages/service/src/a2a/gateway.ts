@@ -4639,9 +4639,6 @@ export class RemoteAgentGateway {
         resolved.input.provider = validated.normalizedProvider;
         resolved.input.model = validated.normalizedModel;
         if (validated.normalizedReasoning !== undefined) resolved.input.reasoning = validated.normalizedReasoning;
-        else if (effectiveSelectedOptions?.kind === 'standard' && effectiveSelectedOptions.provider !== undefined) {
-          delete resolved.input.reasoning;
-        }
       }
       if (validated.normalizedAcpOptions !== undefined) {
         selectedAcpOptions = validated.normalizedAcpOptions;
@@ -4663,7 +4660,6 @@ export class RemoteAgentGateway {
             resolved.input.provider = effectiveSelectedOptions.provider;
             resolved.input.model = effectiveSelectedOptions.model;
             if (effectiveSelectedOptions.reasoning !== undefined) resolved.input.reasoning = effectiveSelectedOptions.reasoning;
-            else delete resolved.input.reasoning;
           }
         } else if (effectiveSelectedOptions.kind === 'acp' && !effectiveSelectedOptions.confirmDefault) {
           selectedAcpOptions = {

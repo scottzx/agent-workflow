@@ -9,6 +9,7 @@ import { RemoteAgentGateway, serveA2AGateway } from '../src/a2a/gateway.js';
 import {
   DispatchPreflightError,
   OptionCatalogCache,
+  resolveAcpOptionChoice,
   validateDispatchOptionsAgainstCatalog,
 } from '../src/a2a/dispatch-preflight.js';
 import type {
@@ -857,4 +858,252 @@ test('unit: OptionCatalogCache does not cache unavailable/unknown_preset and coa
     }),
     (err: unknown) => err instanceof DispatchPreflightError && err.code === 'UNKNOWN_AGENT_PRESET',
   );
+
+  // S4: unknown_preset must NOT be cached
+  const callsBeforeUnknown = calls;
+  const unknown1 = await cache.getOrFetch('k-unknown', async () => {
+    calls += 1;
+    return { status: 'unknown_preset', preset: 'ghost' };
+  });
+  const unknown2 = await cache.getOrFetch('k-unknown', async () => {
+    calls += 1;
+    return { status: 'unknown_preset', preset: 'ghost' };
+  });
+  assert.equal(unknown1.status, 'unknown_preset');
+  assert.equal(unknown2.status, 'unknown_preset');
+  assert.equal(calls - callsBeforeUnknown, 2, 'unknown_preset must never be cached');
+  assert.equal(cache.get('k-unknown'), undefined);
+
+  // S5: clear() during in-flight fetch prevents stale write-back and forces a fresh fetch
+  let resolveStale!: () => void;
+  const staleGate = new Promise<void>(resolve => { resolveStale = resolve; });
+  let fetchCount = 0;
+  const stalePromise = cache.getOrFetch('k-race', async () => {
+    fetchCount += 1;
+    await staleGate;
+    return { status: 'ok', catalog: { ...STANDARD_OPTION_CATALOG, preset: 'stale-version' } };
+  });
+  cache.clear();
+  const freshPromise = cache.getOrFetch('k-race', async () => {
+    fetchCount += 1;
+    return { status: 'ok', catalog: { ...STANDARD_OPTION_CATALOG, preset: 'fresh-version' } };
+  });
+  const freshRes = await freshPromise;
+  assert.equal(freshRes.status, 'ok');
+  assert.equal(freshRes.catalog.preset, 'fresh-version');
+  resolveStale();
+  await stalePromise;
+  assert.equal(fetchCount, 2, 'clear() must evict in-flight entry so post-clear caller fetches fresh');
+  assert.equal(cache.get('k-race')?.preset, 'fresh-version', 'stale pre-clear fetch must not overwrite fresh cache entry');
+});
+
+test('S1: top-level input.reasoning is preserved and validated when selectedOptions.standard omits reasoning', async t => {
+  const { dir, backend, gateway } = await setup(t);
+  const origin = 'origin-s1-reasoning';
+  const targetId = 'host:local';
+
+  // Valid top-level reasoning combined with selectedOptions.standard (no reasoning inside selectedOptions)
+  const ok = await gateway.invoke('execution_submit', {
+    originSessionId: origin,
+    targetId,
+    input: {
+      cwd: dir,
+      prompt: '保留顶层 reasoning 并在前置校验中验证',
+      reasoning: 'high',
+      selectedOptions: { kind: 'standard', provider: 'magpie', model: 'deepseek-v4' },
+    },
+  }) as Record<string, unknown>;
+  assert.equal(ok.started, true);
+  assert.equal(backend.prepares.at(-1)?.model, 'deepseek-v4');
+  assert.equal(backend.prepares.at(-1)?.reasoning, 'high');
+
+  const preparesBefore = backend.prepares.length;
+
+  // Invalid top-level reasoning combined with selectedOptions.standard must fail fast with UNKNOWN_REASONING_EFFORT
+  await assert.rejects(
+    gateway.invoke('execution_submit', {
+      originSessionId: origin,
+      targetId,
+      input: {
+        cwd: dir,
+        prompt: '非法顶层 reasoning 不得被静默丢弃',
+        reasoning: 'ultra',
+        selectedOptions: { kind: 'standard', provider: 'magpie', model: 'deepseek-v4' },
+      },
+    }),
+    (err: unknown) => err instanceof DispatchPreflightError && err.code === 'UNKNOWN_REASONING_EFFORT',
+  );
+  assert.equal(backend.prepares.length, preparesBefore);
+});
+
+test('S2 & S3: empty/missing catalog.modes rejects modeId, details lists are sanitized & capped at 12, and ambiguous alias suffix is refused', () => {
+  const noModesCatalog: A2AOptionCatalog = {
+    ...ACP_OPTION_CATALOG,
+    modes: [],
+  };
+  assert.throws(
+    () => validateDispatchOptionsAgainstCatalog({
+      remote: 'local',
+      agentPreset: 'oneagents-acp-antigravity',
+      selectedOptions: { kind: 'acp', modeId: 'plan' },
+      lookup: { status: 'ok', catalog: noModesCatalog },
+    }),
+    (err: unknown) => {
+      assert.ok(err instanceof DispatchPreflightError);
+      assert.equal(err.code, 'INVALID_ACP_MODE');
+      assert.deepEqual(err.details?.availableModes, []);
+      return true;
+    },
+  );
+
+  const undefinedModesCatalog: A2AOptionCatalog = {
+    kind: 'acp',
+    preset: 'oneagents-acp-antigravity',
+    agent: 'antigravity',
+    current: { options: [] },
+    configOptions: [],
+  };
+  assert.throws(
+    () => validateDispatchOptionsAgainstCatalog({
+      remote: 'local',
+      agentPreset: 'oneagents-acp-antigravity',
+      selectedOptions: { kind: 'acp', modeId: 'default' },
+      lookup: { status: 'ok', catalog: undefinedModesCatalog },
+    }),
+    (err: unknown) => err instanceof DispatchPreflightError && err.code === 'INVALID_ACP_MODE',
+  );
+
+  // S3: details arrays sanitized (control chars stripped) and capped at 12
+  const manyOptions = Array.from({ length: 20 }, (_, i) => ({ value: `val\n${i}`, name: `Val ${i}` }));
+  const manyModes = Array.from({ length: 20 }, (_, i) => ({ id: `mode\t${i}` }));
+  const manyEfforts = Array.from({ length: 20 }, (_, i) => ({ id: `eff\r${i}`, name: `Effort ${i}` }));
+  const hugeAcpCatalog: A2AOptionCatalog = {
+    kind: 'acp',
+    preset: 'oneagents-acp-antigravity',
+    agent: 'antigravity',
+    current: { options: [] },
+    modes: manyModes,
+    configOptions: [{ id: 'opt', options: manyOptions }],
+  };
+  assert.throws(
+    () => validateDispatchOptionsAgainstCatalog({
+      remote: 'local',
+      agentPreset: 'oneagents-acp-antigravity',
+      selectedOptions: { kind: 'acp', modeId: 'bad-mode' },
+      lookup: { status: 'ok', catalog: hugeAcpCatalog },
+    }),
+    (err: unknown) => {
+      assert.ok(err instanceof DispatchPreflightError);
+      const modes = err.details?.availableModes as string[];
+      assert.equal(modes.length, 12);
+      assert.ok(modes.every(m => !/[\r\n\t]/.test(m)));
+      return true;
+    },
+  );
+  assert.throws(
+    () => validateDispatchOptionsAgainstCatalog({
+      remote: 'local',
+      agentPreset: 'oneagents-acp-antigravity',
+      selectedOptions: { kind: 'acp', options: [{ id: 'opt', value: 'bad-val' }] },
+      lookup: { status: 'ok', catalog: hugeAcpCatalog },
+    }),
+    (err: unknown) => {
+      assert.ok(err instanceof DispatchPreflightError);
+      const vals = err.details?.availableValues as string[];
+      assert.equal(vals.length, 12);
+      assert.ok(vals.every(v => !/[\r\n\t]/.test(v)));
+      return true;
+    },
+  );
+  const hugeStandardCatalog: A2AOptionCatalog = {
+    kind: 'standard',
+    preset: 'standard',
+    default: { provider: 'magpie', model: 'm1' },
+    groups: [{ id: 'magpie', name: 'Magpie', models: [{ id: 'm1', name: 'M1', reasoning: { efforts: manyEfforts } }] }],
+  };
+  assert.throws(
+    () => validateDispatchOptionsAgainstCatalog({
+      remote: 'local',
+      agentPreset: 'standard',
+      selectedOptions: { kind: 'standard', provider: 'magpie', model: 'm1', reasoning: 'bad' },
+      lookup: { status: 'ok', catalog: hugeStandardCatalog },
+    }),
+    (err: unknown) => {
+      assert.ok(err instanceof DispatchPreflightError);
+      const effs = err.details?.availableEfforts as string[];
+      assert.equal(effs.length, 12);
+      assert.ok(effs.every(e => !/[\r\n\t]/.test(e)));
+      return true;
+    },
+  );
+
+  // S3: resolveAcpOptionChoice refuses ambiguous multi-suffix alias match, accepts unique suffix match
+  const ambiguousOption = {
+    id: 'model',
+    category: 'model',
+    options: [
+      { value: 'provider-a/gemini-helium' },
+      { value: 'provider-b/gemini-helium' },
+    ],
+  };
+  assert.equal(resolveAcpOptionChoice(ambiguousOption, 'gemini'), undefined);
+  const uniqueSuffixOption = {
+    id: 'model',
+    category: 'model',
+    options: [
+      { value: 'provider-a/gemini-helium' },
+      { value: 'provider-a/gemini-neon' },
+    ],
+  };
+  assert.equal(resolveAcpOptionChoice(uniqueSuffixOption, 'gemini')?.value, 'provider-a/gemini-helium');
+});
+
+test('S4: execution_continue falls back to previousCatalog on legacy host when /option-catalog is unsupported and cache is empty', async t => {
+  const { dir, gateway } = await setup(t, { backendMode: 'unsupported' });
+  const origin = 'origin-prev-catalog';
+  const targetId = 'host:local';
+  const preset = 'oneagents-acp-antigravity';
+
+  const paused = await gateway.invoke('async_todo_dispatch', {
+    originSessionId: origin,
+    targetId,
+    cwd: dir,
+    agentPreset: preset,
+    optionMode: 'select',
+    todo: { todoId: 'prev-cat-1', title: 'Prev Catalog Fallback', goal: '验证旧宿主无 /option-catalog 时 continue 回退到 previousCatalog 校验' },
+  }) as Record<string, any>;
+  assert.equal(paused.awaitingOptions, true);
+  assert.equal(paused.optionSelection?.kind, 'acp');
+
+  // Clear cache explicitly so remote /option-catalog returns 501 and fallback MUST read previousCatalog
+  gateway.clearOptionCatalogCache();
+
+  await assert.rejects(
+    gateway.invoke('execution_continue', {
+      originSessionId: origin,
+      jobId: paused.jobId,
+      input: {
+        selectedOptions: {
+          kind: 'acp',
+          options: [{ id: 'thought_level', value: 'invalid-level' }],
+        },
+      },
+    }),
+    (err: unknown) => err instanceof DispatchPreflightError && err.code === 'INVALID_ACP_OPTION',
+  );
+  assert.equal(gateway.ledger.get(origin, paused.jobId).attempts.length, 1, 'must not create dirty attempt on previousCatalog failure');
+
+  // Valid continue with alias succeeds via previousCatalog
+  const resumed = await gateway.invoke('execution_continue', {
+    originSessionId: origin,
+    jobId: paused.jobId,
+    input: {
+      selectedOptions: {
+        kind: 'acp',
+        options: [{ id: 'model', value: 'helium' }],
+      },
+    },
+  }) as Record<string, any>;
+  assert.equal(resumed.started, true);
+  assert.equal(gateway.ledger.get(origin, paused.jobId).attempts.length, 2);
 });

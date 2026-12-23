@@ -47,6 +47,7 @@ export const a2aOptionCatalogSchema: z.ZodType<A2AOptionCatalog> = z.discriminat
     preset: boundedId,
     default: a2aModelCatalogSchema.shape.default,
     groups: a2aModelCatalogSchema.shape.groups,
+    failures: a2aModelCatalogSchema.shape.failures.optional(),
   }),
   z.object({
     kind: z.literal('acp'),
@@ -145,13 +146,16 @@ export function resolveAcpOptionChoice(
   const lower = trimmed.toLowerCase();
   const aliasTarget = MODEL_ALIAS_CANONICAL[lower];
   if (aliasTarget) {
-    const aliasMatch = option.options.find(choice => {
+    const directMatches = option.options.filter(choice => {
       const candidate = choice.value.toLowerCase();
-      return candidate === aliasTarget
-        || candidate === `group/${aliasTarget}`
-        || candidate.endsWith(`/${aliasTarget}`);
+      return candidate === aliasTarget || candidate === `group/${aliasTarget}`;
     });
-    if (aliasMatch) return aliasMatch;
+    if (directMatches.length === 1) return directMatches[0];
+    if (directMatches.length > 1) return undefined;
+    const suffixMatches = option.options.filter(choice =>
+      choice.value.toLowerCase().endsWith(`/${aliasTarget}`));
+    if (suffixMatches.length === 1) return suffixMatches[0];
+    if (suffixMatches.length > 1) return undefined;
   }
   const byFoldedValue = option.options.filter(choice => {
     const candidate = choice.value.toLowerCase();
@@ -216,6 +220,7 @@ interface CacheEntry {
 export class OptionCatalogCache {
   private readonly entries = new Map<string, CacheEntry>();
   private readonly inFlight = new Map<string, Promise<OptionCatalogLookupResult>>();
+  private generation = 0;
   private readonly ttlMs: number;
   private readonly maxEntries: number;
   private readonly now: () => number;
@@ -256,9 +261,10 @@ export class OptionCatalogCache {
     if (cached) return { status: 'ok', catalog: cached, fromCache: true };
     const pending = this.inFlight.get(key);
     if (pending) return pending;
+    const gen = this.generation;
     const promise = (async () => {
       const result = await fetcher();
-      if (result.status === 'ok') this.set(key, result.catalog);
+      if (result.status === 'ok' && this.generation === gen) this.set(key, result.catalog);
       return result;
     })();
     this.inFlight.set(key, promise);
@@ -270,7 +276,9 @@ export class OptionCatalogCache {
   }
 
   clear(): void {
+    this.generation += 1;
     this.entries.clear();
+    this.inFlight.clear();
   }
 
   size(): number {
@@ -308,17 +316,21 @@ export function validateDispatchOptionsAgainstCatalog(
   const presetLabel = agentPreset ?? 'standard';
 
   if (lookup.status === 'unknown_preset') {
-    const presets = lookup.availablePresets?.length
-      ? `. Available presets: ${lookup.availablePresets.slice(0, MAX_SUMMARY_ITEMS).join(', ')}`
+    const shownPresets = lookup.availablePresets
+      ?.map(p => cleanDisplayToken(p))
+      .filter(Boolean)
+      .slice(0, MAX_SUMMARY_ITEMS);
+    const presets = shownPresets?.length
+      ? `. Available presets: ${shownPresets.join(', ')}`
       : '';
-    const detail = !presets && lookup.message ? ` (${lookup.message})` : '';
+    const detail = !presets && lookup.message ? ` (${cleanDisplayToken(lookup.message, 300)})` : '';
     throw new DispatchPreflightError(
       'UNKNOWN_AGENT_PRESET',
-      `Unknown agent preset "${lookup.preset || presetLabel}" on remote "${remote}"${detail}${presets}`,
+      `Unknown agent preset "${cleanDisplayToken(lookup.preset || presetLabel)}" on remote "${cleanDisplayToken(remote)}"${detail}${presets}`,
       {
         remote,
         agentPreset: lookup.preset || presetLabel,
-        ...(lookup.availablePresets?.length ? { availablePresets: lookup.availablePresets } : {}),
+        ...(shownPresets?.length ? { availablePresets: shownPresets } : {}),
       },
     );
   }
@@ -345,11 +357,9 @@ export function validateDispatchOptionsAgainstCatalog(
     const degradedModel = selectedOptions?.kind === 'standard' && !selectedOptions.confirmDefault && selectedOptions.model !== undefined
       ? selectedOptions.model
       : model;
-    const degradedReasoning = selectedOptions?.kind === 'standard' && !selectedOptions.confirmDefault && selectedOptions.provider !== undefined
-      ? selectedOptions.reasoning
-      : (selectedOptions?.kind === 'standard' && !selectedOptions.confirmDefault && selectedOptions.reasoning !== undefined
-        ? selectedOptions.reasoning
-        : reasoning);
+    const degradedReasoning = selectedOptions?.kind === 'standard' && !selectedOptions.confirmDefault
+      ? (selectedOptions.reasoning ?? reasoning)
+      : reasoning;
     return {
       ...(degradedProvider !== undefined ? { normalizedProvider: degradedProvider } : {}),
       ...(degradedModel !== undefined ? { normalizedModel: degradedModel } : {}),
@@ -393,11 +403,9 @@ export function validateDispatchOptionsAgainstCatalog(
     const effModel = selectedOptions?.kind === 'standard' && selectedOptions.model !== undefined
       ? selectedOptions.model
       : model;
-    const effReasoning = selectedOptions?.kind === 'standard' && selectedOptions.provider !== undefined
-      ? selectedOptions.reasoning
-      : (selectedOptions?.kind === 'standard' && selectedOptions.reasoning !== undefined
-        ? selectedOptions.reasoning
-        : reasoning);
+    const effReasoning = selectedOptions?.kind === 'standard'
+      ? (selectedOptions.reasoning ?? reasoning)
+      : reasoning;
 
     if (effProvider === undefined || effModel === undefined) {
       return {
@@ -436,7 +444,7 @@ export function validateDispatchOptionsAgainstCatalog(
     if (effReasoning !== undefined && matchedModel?.reasoning?.efforts?.length) {
       const efforts = matchedModel.reasoning.efforts.map(e => e.id);
       if (!efforts.includes(effReasoning)) {
-        const shownEfforts = efforts.map(e => cleanDisplayToken(e)).slice(0, MAX_SUMMARY_ITEMS);
+        const shownEfforts = efforts.map(e => cleanDisplayToken(e)).filter(Boolean).slice(0, MAX_SUMMARY_ITEMS);
         throw new DispatchPreflightError(
           'UNKNOWN_REASONING_EFFORT',
           `Unknown reasoning effort "${cleanDisplayToken(effReasoning)}" for ${cleanDisplayToken(effProvider)}/${cleanDisplayToken(resolvedModel)}. Available efforts: ${shownEfforts.join(', ')}`,
@@ -444,7 +452,7 @@ export function validateDispatchOptionsAgainstCatalog(
             provider: effProvider,
             model: resolvedModel,
             reasoning: effReasoning,
-            availableEfforts: efforts,
+            availableEfforts: shownEfforts,
           },
         );
       }
@@ -473,13 +481,20 @@ export function validateDispatchOptionsAgainstCatalog(
     return { catalog };
   }
 
-  if (selectedOptions.modeId !== undefined && catalog.modes && catalog.modes.length > 0) {
-    const modeMatch = catalog.modes.find(m => m.id === selectedOptions.modeId);
+  if (selectedOptions.modeId !== undefined) {
+    const advertisedModes = catalog.modes ?? [];
+    const modeMatch = advertisedModes.find(m => m.id === selectedOptions.modeId);
     if (!modeMatch) {
-      const availableModes = catalog.modes.map(m => cleanDisplayToken(m.id)).filter(Boolean);
+      const availableModes = advertisedModes
+        .map(m => cleanDisplayToken(m.id))
+        .filter(Boolean)
+        .slice(0, MAX_SUMMARY_ITEMS);
+      const suffix = availableModes.length
+        ? `. Available modes: ${availableModes.join(', ')}`
+        : '. This agent advertises no selectable modes';
       throw new DispatchPreflightError(
         'INVALID_ACP_MODE',
-        `Invalid ACP mode "${cleanDisplayToken(selectedOptions.modeId)}" for preset "${cleanDisplayToken(catalog.preset)}". Available modes: ${availableModes.slice(0, MAX_SUMMARY_ITEMS).join(', ')}`,
+        `Invalid ACP mode "${cleanDisplayToken(selectedOptions.modeId)}" for preset "${cleanDisplayToken(catalog.preset)}"${suffix}`,
         {
           preset: catalog.preset,
           modeId: selectedOptions.modeId,
@@ -494,9 +509,12 @@ export function validateDispatchOptionsAgainstCatalog(
     const migratedId = migrateAcpOptionId(catalog.agent, item.id);
     const configOpt = catalog.configOptions.find(opt => opt.id === migratedId);
     if (!configOpt) {
-      const availableOptionIds = catalog.configOptions.map(opt => cleanDisplayToken(opt.id)).filter(Boolean);
+      const availableOptionIds = catalog.configOptions
+        .map(opt => cleanDisplayToken(opt.id))
+        .filter(Boolean)
+        .slice(0, MAX_SUMMARY_ITEMS);
       const suffix = availableOptionIds.length
-        ? `. Available options: ${availableOptionIds.slice(0, MAX_SUMMARY_ITEMS).join(', ')}`
+        ? `. Available options: ${availableOptionIds.join(', ')}`
         : '. This agent advertises no configurable options';
       throw new DispatchPreflightError(
         'INVALID_ACP_OPTION',
@@ -511,10 +529,13 @@ export function validateDispatchOptionsAgainstCatalog(
     if (configOpt.options.length > 0) {
       const choice = resolveAcpOptionChoice(configOpt, item.value);
       if (!choice) {
-        const availableValues = configOpt.options.map(c => cleanDisplayToken(c.value)).filter(Boolean);
+        const availableValues = configOpt.options
+          .map(c => cleanDisplayToken(c.value))
+          .filter(Boolean)
+          .slice(0, MAX_SUMMARY_ITEMS);
         throw new DispatchPreflightError(
           'INVALID_ACP_OPTION',
-          `Invalid value "${cleanDisplayToken(item.value)}" for ACP option "${cleanDisplayToken(configOpt.id)}" on preset "${cleanDisplayToken(catalog.preset)}". Available values for ${cleanDisplayToken(configOpt.id)}: ${availableValues.slice(0, MAX_SUMMARY_ITEMS).join(', ')}`,
+          `Invalid value "${cleanDisplayToken(item.value)}" for ACP option "${cleanDisplayToken(configOpt.id)}" on preset "${cleanDisplayToken(catalog.preset)}". Available values for ${cleanDisplayToken(configOpt.id)}: ${availableValues.join(', ')}`,
           {
             preset: catalog.preset,
             optionId: configOpt.id,

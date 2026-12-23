@@ -83,6 +83,7 @@ export type A2AOptionCatalog =
       preset: string;
       default: A2AModelCatalog['default'];
       groups: A2AModelCatalog['groups'];
+      failures?: A2AModelCatalog['failures'];
     }
   | {
       kind: 'acp';
