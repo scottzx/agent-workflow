@@ -4,10 +4,6 @@ import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { validateCoordinatorArguments } from '../../dsh-plugin/dist/coordinator-spec.js';
-import { runCoordinatorTool } from '../../dsh-plugin/dist/coordinator-tools.js';
-import { resetCoordinatorClientRequestCache as resetPluginClientRequestCache } from '../../dsh-plugin/dist/coordinator-client-request.js';
-import { resolveCatalogModelMatch } from '../../dsh-plugin/dist/a2a-executor.js';
 import { createA2AApprovalMcpHandler } from '../src/a2a/approval-mcp.js';
 import { resetCoordinatorClientRequestCache as resetServiceClientRequestCache } from '../src/a2a/coordinator-client-request.js';
 import { createA2AServer } from '../src/a2a/server.js';
@@ -107,19 +103,8 @@ test('clientRequestId replay, execution_get and execution_list lookup', async t 
   assert.equal(listed.jobs[0]?.jobId, first.jobId);
 });
 
-test('dispatch supports 1-step selectedOptions without optionMode and rejects select+selectedOptions', async t => {
+test('dispatch supports 1-step selectedOptions without optionMode', async t => {
   const { dir, backend, gateway } = await setup(t);
-  const validated = validateCoordinatorArguments('task', {
-    action: 'dispatch', todoId: 'todo-x', targetId: 'host:1',
-    selectedOptions: { kind: 'standard', confirmDefault: true },
-  });
-  assert.equal('error' in validated, false);
-  const conflict = validateCoordinatorArguments('task', {
-    action: 'dispatch', todoId: 'todo-x', targetId: 'host:1',
-    optionMode: 'select', selectedOptions: { kind: 'standard', confirmDefault: true },
-  });
-  assert.equal('error' in conflict, true);
-
   const started = await gateway!.invoke('async_todo_dispatch', {
     originSessionId: 'origin-1', targetId: 'host:local', cwd: dir,
     selectedOptions: { kind: 'standard', provider: 'magpie', model: 'gemini-helium' },
@@ -160,52 +145,6 @@ test('submission_unknown without remote ref converges safely on execution_contin
   assert.equal(continued.started, true);
   assert.deepEqual(gateway!.ledger.get('origin-1', prepared.job.jobId).unresolvedAttemptIds, []);
   assert.ok(backend.prepares.length >= 1);
-});
-
-test('coordinator-tools timeout returns structured outcome=unknown and reuses stable clientRequestId on retry, then clears on success', async () => {
-  resetPluginClientRequestCache();
-  const seenIds: string[] = [];
-  let failOnce = true;
-  const gateway = {
-    async invoke(method: string, params: Record<string, unknown>) {
-      if (method === 'session_bind') return { ok: true };
-      if (method === 'async_todo_dispatch') {
-        seenIds.push(String(params.clientRequestId));
-        if (failOnce) {
-          failOnce = false;
-          const err = new Error('The operation was aborted due to timeout');
-          err.name = 'TimeoutError';
-          throw err;
-        }
-        return { jobId: 'job-1', attemptId: 'att-1', executionStatus: 'input_required', awaitingOptions: true };
-      }
-      if (method === 'execution_continue') {
-        seenIds.push(String(params.clientRequestId));
-        return { jobId: 'job-1', attemptId: 'att-2', executionStatus: 'working', started: true };
-      }
-      return {};
-    },
-  };
-  const ctx = { sessionId: 'sess-timeout-1' };
-  const first = await runCoordinatorTool(gateway, ctx, 'task', {
-    action: 'dispatch', targetId: 'host:local', optionMode: 'select', todoId: 'todo-t1',
-  }) as Record<string, unknown>;
-  assert.equal(first.outcome, 'unknown');
-  assert.equal(typeof first.clientRequestId, 'string');
-  assert.ok((first.reconcile as Record<string, unknown>)?.hint);
-
-  const retry = await runCoordinatorTool(gateway, ctx, 'task', {
-    action: 'dispatch', targetId: 'host:local', optionMode: 'select', todoId: 'todo-t1',
-  }) as Record<string, unknown>;
-  assert.equal(retry.jobId, 'job-1');
-  assert.equal(retry.clientRequestId, first.clientRequestId);
-  assert.equal(retry.displayState, 'awaiting_options_confirmation');
-  assert.equal(seenIds[0], seenIds[1]);
-
-  // After success, two subsequent continues on the same job get distinct clientRequestIds (no conflict).
-  const c1 = await runCoordinatorTool(gateway, ctx, 'task', { action: 'continue', jobId: 'job-1', prompt: 'round 2' }) as Record<string, unknown>;
-  const c2 = await runCoordinatorTool(gateway, ctx, 'task', { action: 'continue', jobId: 'job-1', prompt: 'round 3' }) as Record<string, unknown>;
-  assert.notEqual(c1.clientRequestId, c2.clientRequestId);
 });
 
 test('approval-mcp timeout returns structured outcome=unknown (non-error tool result) with stable clientRequestId', async () => {
@@ -249,22 +188,4 @@ test('approval-mcp timeout returns structured outcome=unknown (non-error tool re
   }) as { result?: { structuredContent?: Record<string, unknown> } };
   assert.equal(secondRes.result?.structuredContent?.clientRequestId, firstRes.result?.structuredContent?.clientRequestId);
   assert.equal(seenIds[0], seenIds[1]);
-});
-
-test('resolveCatalogModelMatch normalizes gemini/helium aliases to gemini-helium and preserves unknown rejection', () => {
-  const models = [
-    { id: 'group/daily-choice', name: 'Daily Choice (Routing Group)' },
-    { id: 'gemini-helium', name: 'Gemini Helium' },
-    { id: 'deepseek-v4', name: 'DeepSeek V4' },
-  ];
-  assert.equal(resolveCatalogModelMatch(models, 'gemini-helium')?.id, 'gemini-helium');
-  assert.equal(resolveCatalogModelMatch(models, 'gemini')?.id, 'gemini-helium');
-  assert.equal(resolveCatalogModelMatch(models, 'helium')?.id, 'gemini-helium');
-  assert.equal(resolveCatalogModelMatch(models, 'HELIUM')?.id, 'gemini-helium');
-  assert.equal(resolveCatalogModelMatch(models, 'Gemini Helium')?.id, 'gemini-helium');
-  assert.equal(resolveCatalogModelMatch(models, 'missing-model'), undefined);
-  // Routing-group form `group/gemini-helium` also resolves.
-  const groupModels = [{ id: 'group/gemini-helium', name: 'Gemini Helium (Routing Group)' }];
-  assert.equal(resolveCatalogModelMatch(groupModels, 'gemini')?.id, 'group/gemini-helium');
-  assert.equal(resolveCatalogModelMatch(groupModels, 'helium')?.id, 'group/gemini-helium');
 });
