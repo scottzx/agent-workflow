@@ -146,14 +146,24 @@ export function ticketMcpTools(): Array<{ name: string; description: string; inp
   }));
 }
 
+export type TicketDshParameter =
+  | { type: 'string'; description: string; enum?: string[]; required?: true }
+  | { type: 'boolean'; description: string; required?: true };
+
 /** DSH native `@deepseek-ai/dsh-tools` parameter DSL; see `coordinatorDshParameters()`. */
-export function ticketDshParameters(spec: TicketToolSpec): Record<string, unknown> {
-  const scalar = new Set<TicketProperty['type']>(['string', 'boolean']);
-  const convert = (property: TicketProperty, isRequired: boolean): Record<string, unknown> => {
-    const node: Record<string, unknown> = { type: property.type, description: property.description };
-    if (property.enum && scalar.has(property.type)) node.enum = [...property.enum];
-    if (isRequired) node.required = true;
-    return node;
+export function ticketDshParameters(spec: TicketToolSpec): Record<string, TicketDshParameter> {
+  const convert = (property: TicketProperty, isRequired: boolean): TicketDshParameter => {
+    if (property.type === 'boolean') {
+      return isRequired
+        ? { type: 'boolean', description: property.description, required: true }
+        : { type: 'boolean', description: property.description };
+    }
+    return {
+      type: 'string',
+      description: property.description,
+      ...(property.enum ? { enum: [...property.enum] } : {}),
+      ...(isRequired ? { required: true as const } : {}),
+    };
   };
   return Object.fromEntries(
     Object.entries(spec.parameters).map(([key, value]) => [key, convert(value, spec.required.includes(key))]),
