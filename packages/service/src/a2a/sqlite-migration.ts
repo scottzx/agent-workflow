@@ -293,6 +293,7 @@ function importLedger(db: GatewaySqliteDatabase, ledger: Record<string, any>, ar
   if (!collections) return;
   insertAcceptances(db, ledger.acceptances, archivedAt);
   if (ledger.tickets) insertMap(db, 'ledger_tickets', ledger.tickets, archivedAt);
+  if (ledger.ticketSubmitRequests) insertMap(db, 'ledger_ticket_submit_requests', ledger.ticketSubmitRequests, archivedAt);
   if (ledger.handoffs) insertArray(db, 'ledger_handoffs', ledger.handoffs, archivedAt);
   if (ledger.conventions) insertArray(db, 'ledger_conventions', ledger.conventions, archivedAt);
   if (ledger.artifactSpaces) insertArray(db, 'ledger_artifact_spaces', ledger.artifactSpaces, archivedAt);
@@ -462,6 +463,7 @@ function expectedTableCounts(source: SourceData): Record<string, number> {
     ledger_requests: distinctKeys(ledger?.requests, archive?.ledgerRequests, source.archivedRequests?.requests),
     ledger_acceptances: acceptanceCount(ledger?.acceptances),
     ledger_tickets: keys(ledger?.tickets),
+    ledger_ticket_submit_requests: keys(ledger?.ticketSubmitRequests),
     ledger_handoffs: len(ledger?.handoffs),
     ledger_conventions: len(ledger?.conventions),
     ledger_artifact_spaces: len(ledger?.artifactSpaces),
@@ -970,6 +972,7 @@ const LEDGER_OPTIONAL_TABLES: Array<[string, string]> = [
   ['tickets', 'ledger_tickets'], ['handoffs', 'ledger_handoffs'], ['conventions', 'ledger_conventions'],
   ['artifactSpaces', 'ledger_artifact_spaces'], ['cases', 'ledger_cases'], ['receipts', 'ledger_receipts'], ['facts', 'ledger_facts'],
   ['asyncTodos', 'ledger_async_todos'],
+  ['ticketSubmitRequests', 'ledger_ticket_submit_requests'],
 ];
 
 function buildLedgerHot(db: GatewaySqliteDatabase, requests: RequestBuckets, live: boolean): Record<string, unknown> {
@@ -987,6 +990,7 @@ function buildLedgerHot(db: GatewaySqliteDatabase, requests: RequestBuckets, liv
     nextSequence: () => Number(getMeta(db, 'ledger_next_sequence') ?? 1),
     acceptances: () => readMapOfArrays(db, 'ledger_acceptances'),
     tickets: () => readMapRecords(db, 'ledger_tickets'),
+    ticketSubmitRequests: () => readMapRecords(db, 'ledger_ticket_submit_requests'),
     handoffs: () => readArrayRecords(db, 'ledger_handoffs'),
     conventions: () => readArrayRecords(db, 'ledger_conventions'),
     artifactSpaces: () => readArrayRecords(db, 'ledger_artifact_spaces'),
