@@ -26,6 +26,7 @@ export * from './session-state.js';
 export * from './sandbox-provider.js';
 export * from './tool-fence.js';
 export * from './directory-tool.js';
+export * from './readonly-shell.js';
 
 /**
  * Cordis plugin identity. Declared as top-level named exports so the Cordis

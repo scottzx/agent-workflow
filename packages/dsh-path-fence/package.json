@@ -16,6 +16,7 @@
     "./session-state": "./dist/session-state.js",
     "./tool-fence": "./dist/tool-fence.js",
     "./directory-tool": "./dist/directory-tool.js",
+    "./readonly-shell": "./dist/readonly-shell.js",
     "./package.json": "./package.json"
   },
   "files": [
