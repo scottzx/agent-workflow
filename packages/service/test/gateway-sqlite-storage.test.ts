@@ -758,3 +758,89 @@ test('12: rehydrating a cold job never creates a duplicate event row for an even
   const jobPartition = readPartitions(stateDbPath(f.root + '/client'), 'ledger_jobs').find(row => row.id === coldJob.job.jobId)?.partition;
   assert.equal(jobPartition, 'hot', 'the job itself was rehomed to hot');
 });
+
+// =================================================================================================
+// 13. P1 regression: hot/cold array delta persistence avoids full-table DELETE+reinsert on 1-row edit
+// =================================================================================================
+test('13: hot/cold array delta persistence updates only changed rows, handles truncation, and preserves cold rows', async t => {
+  const f = await hostFixture(t);
+  const { SqliteGatewayStorage } = await import('../src/a2a/gateway-storage-sqlite.js');
+  const stateDir = join(f.root, 'delta-state');
+  const storage = new SqliteGatewayStorage(stateDir);
+  t.after(() => { try { storage.close(); } catch { /* already closed */ } });
+
+  const makeJob = (index: number, note = 'initial') => ({
+    originSessionId: 'origin-delta',
+    remote: 'local',
+    taskId: `task-${index}`,
+    contextId: `ctx-${index}`,
+    createdAt: '2026-12-23T00:00:00.000Z',
+    updatedAt: '2026-12-23T00:00:00.000Z',
+    task: { id: `task-${index}`, contextId: `ctx-${index}`, status: { state: 'TASK_STATE_WORKING', message: { parts: [{ text: note }] } } },
+  });
+  const baseState = (jobs: Array<Record<string, unknown>>) => ({
+    version: 2 as const,
+    jobs,
+    notices: [],
+    executionNotices: [],
+    executionCancellations: {},
+    pptDeliveries: { version: 1 as const, runs: {} },
+    reportReviews: {},
+    processRequests: [],
+    subscriptions: [],
+    artifactSpaceRefusals: {},
+    worktreeIsolations: {},
+    sessionAliases: {},
+  });
+
+  // Seed 20 hot jobs and archive 1 cold job so cold partition safety is verified throughout.
+  const jobs = Array.from({ length: 20 }, (_, index) => makeJob(index));
+  storage.persistGatewayState(baseState(jobs));
+  storage.archiveColdBatch({
+    nowIso: '2026-12-23T00:01:00.000Z',
+    jobs: [makeJob(999, 'cold-only')],
+    notices: [], executionNotices: [], processRequests: [],
+    cancellations: {}, pptRuns: {}, reportRuns: {}, ledgerJobIds: [],
+  });
+  // Re-establish contiguous hot digests after archiveColdBatch invalidated the cache.
+  storage.persistGatewayState(baseState(jobs));
+
+  const totalChanges = (): number => Number((storage.db.get('SELECT total_changes() AS c') as { c: number }).c);
+
+  // (a) Single-row update must NOT wipe and reinsert all 20 hot rows (DELETE 20 + INSERT 20 = 40).
+  const beforeOneEdit = totalChanges();
+  jobs[7] = makeJob(7, 'updated-once');
+  storage.persistGatewayState(baseState(jobs));
+  const deltaOneEdit = totalChanges() - beforeOneEdit;
+  assert.ok(deltaOneEdit < 10, `expected single-row delta (<10 row changes), got ${deltaOneEdit}`);
+
+  // (b) No-op flush must write zero a2a_jobs rows.
+  const beforeNoop = totalChanges();
+  storage.persistGatewayState(baseState(jobs));
+  const deltaNoop = totalChanges() - beforeNoop;
+  assert.ok(deltaNoop < 6, `expected no-op flush to skip a2a_jobs rewrite, got ${deltaNoop} row changes`);
+
+  // (c) Append 1 row + truncate 3 rows.
+  jobs.push(makeJob(20, 'appended'));
+  storage.persistGatewayState(baseState(jobs));
+  jobs.splice(17);
+  storage.persistGatewayState(baseState(jobs));
+
+  const hotCount = Number((storage.db.get("SELECT COUNT(*) AS c FROM a2a_jobs WHERE partition = 'hot'") as { c: number }).c);
+  const coldCount = Number((storage.db.get("SELECT COUNT(*) AS c FROM a2a_jobs WHERE partition = 'cold'") as { c: number }).c);
+  assert.equal(hotCount, 17, 'hot partition reflects truncated length');
+  assert.equal(coldCount, 1, 'cold partition is untouched by hot-array delta writes');
+  storage.close();
+
+  // (d) Reload from disk: all 17 hot rows match and a subsequent 1-row edit still uses delta path.
+  const reopened = new SqliteGatewayStorage(stateDir);
+  t.after(() => { try { reopened.close(); } catch { /* already closed */ } });
+  const loaded = reopened.loadHotState().state.jobs as Array<{ taskId: string; task: { status: { message: { parts: Array<{ text: string }> } } } }>;
+  assert.equal(loaded.length, 17);
+  assert.equal(loaded[7]!.task.status.message.parts[0]!.text, 'updated-once');
+  const beforeReopenEdit = Number((reopened.db.get('SELECT total_changes() AS c') as { c: number }).c);
+  loaded[3]!.task.status.message.parts[0]!.text = 'after-reopen';
+  reopened.persistGatewayState(baseState(loaded as unknown as Array<Record<string, unknown>>));
+  const deltaReopenEdit = Number((reopened.db.get('SELECT total_changes() AS c') as { c: number }).c) - beforeReopenEdit;
+  assert.ok(deltaReopenEdit < 10, `expected post-reopen single-row delta (<10 row changes), got ${deltaReopenEdit}`);
+});

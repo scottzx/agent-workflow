@@ -90,7 +90,7 @@ import { decideHumanReview, HumanReviewError, humanReviewDecisionSchema } from '
 import { answerProcessRequest, createProcessRequest, expireProcessRequest, processRequestAnswerSchema, processRequestCreateSchema, processRequestSchema, ProcessRequestError, projectProcessRequest, QUESTION_REQUIRES_PERSON, sameProcessRequest, type ProcessRequest } from '../execution/process-request.js';
 import { answerPreviewFromAnswer } from '../execution/process-answer-view.js';
 import { chatItems, pageChat } from '../execution/workbench-chat.js';
-import { listWorkbenchTasksFromSource, listWorkbenchAgentsFromSource, projectWorkbenchTask, resolveActiveStepIndex, listWorkbenchTodos, getWorkbenchTodo,
+import { listWorkbenchTasksFromSource, listScopedWorkbenchTasksFromSource, filterWorkbenchSummariesFromSource, listWorkbenchAgentsFromSource, projectWorkbenchTask, resolveActiveStepIndex, listWorkbenchTodos, getWorkbenchTodo,
   WORKBENCH_TODO_LIMIT_MAX, type AcpTaskSummary, type WorkbenchListQuery, type WorkbenchTodoQuery } from '../execution/workbench.js';
 // S1 (a2a side): the read-only derived Todo relation projection. ONE derivation per request, shared by
 // the A2A Todo API and the workbench routes; it is never authoritative and never gate eligible.
@@ -1418,6 +1418,8 @@ export class RemoteAgentGateway {
   readonly exemplars: ExemplarStore;
   readonly ledger: JobLedger;
   private readonly lease: FileA2AStore;
+  /** In-memory set of `${originSessionId}\0${noticeId}` already synced to `sessions.acknowledgeNotice` in this process. */
+  private readonly syncedAcknowledgedNotices = new Set<string>();
   private readonly stateFile: string;
   private readonly archiveFile: string;
   /** The small companion to the (potentially tens-of-MB) cold archive: just archived idempotency keys. */
@@ -2735,12 +2737,12 @@ export class RemoteAgentGateway {
    * Cycle-safe (`seen`) and depth-capped (`PROCESS_REQUEST_MAX_DELEGATION_HOPS`): a corrupt or
    * adversarial loop can never hang a request, and a missing parent ends the walk.
    */
-  private ancestorJobsOf(jobId: string): LedgerJob[] {
+  private ancestorJobsOf(jobId: string, prebuiltRuns?: Map<string, { jobId: string; attemptId: string; createdAt: string }[]>): LedgerJob[] {
     let state: LedgerState;
     try { state = this.ledger.readonlyState(); } catch { return []; }
     const first = state.jobs[jobId];
     if (!first) return [];
-    const runs = this.sessionRunsBySession(state);
+    const runs = prebuiltRuns ?? this.sessionRunsBySession(state);
     const chain: LedgerJob[] = [], seen = new Set<string>([jobId]);
     let current: LedgerJob | undefined = first;
     while (chain.length < PROCESS_REQUEST_MAX_DELEGATION_HOPS) {
@@ -6772,7 +6774,14 @@ export class RemoteAgentGateway {
         // The persisted notice owns its route. Later bindings must not double-deliver old webhooks.
         for (const record of this.state.notices) {
           if (!record.sessionDeliveryId) continue;
-          if (record.acknowledged) { this.sessions.acknowledgeNotice(record.notice.originSessionId, record.notice.noticeId); continue; }
+          if (record.acknowledged) {
+            const ackKey = `${record.notice.originSessionId}\0${record.notice.noticeId}`;
+            if (!this.syncedAcknowledgedNotices.has(ackKey)) {
+              this.sessions.acknowledgeNotice(record.notice.originSessionId, record.notice.noticeId);
+              this.syncedAcknowledgedNotices.add(ackKey);
+            }
+            continue;
+          }
           const notice = record.notice;
           // Keep already-persisted queue text immutable across notification format upgrades.
           if (this.sessions.hasDelivery(notice.originSessionId, record.sessionDeliveryId)) continue;
@@ -8141,6 +8150,7 @@ export class RemoteAgentGateway {
       if (!notice) throw new Error('Notice not found for this origin session');
       notice.acknowledged = true; this.save();
       this.sessions.acknowledgeNotice(input.originSessionId, input.noticeId);
+      this.syncedAcknowledgedNotices.add(`${input.originSessionId}\0${input.noticeId}`);
       // PR-T1: mirror the execution-notice ack into the trace clock + return window.
       this.recordNoticeAck(input.originSessionId, input.noticeId, new Date(this.now()).toISOString());
       const acked = this.state.jobs.find(item => item.originSessionId === input.originSessionId && item.taskId === notice.notice.taskId);
@@ -8482,71 +8492,50 @@ export class RemoteAgentGateway {
   workbenchList(query: WorkbenchListQuery & { originSessionId?: string; includeDescendants?: boolean | '1' } = {}) {
     const { originSessionId, includeDescendants, ...rest } = query;
     if (!originSessionId) return listWorkbenchTasksFromSource(this.workbenchSource(), rest);
-    // PR-Step1: an origin-scoped list still counts exactly. Each filter is paged through the same
-    // projection, then narrowed to the requested origin, so `total`/`counts` describe the SCOPED set.
+    // PR-Step1: an origin-scoped list still counts exactly, in ONE summary pass over the hot ledger
+    // (without indexing ledger.events or paginating across all 4 filters).
     // `includeDescendants` widens the scope to the delegation chain below this origin, which is the
     // SAME chain the SSE scope and the approvals use: a panel that asks for "this session's
     // subtasks" must also see the tasks its own children dispatched.
-    const filter = rest.filter ?? 'all';
-    const offset = Math.max(0, Math.trunc(rest.offset ?? 0));
-    const limit = Math.min(200, Math.max(1, Math.trunc(rest.limit ?? 50)));
-    const counts = { all: 0, pending: 0, working: 0, failed: 0 };
-    let matches: AcpTaskSummary[] = [];
-    // The delegation scope is computed ONCE per request: walking the ancestor chain of every job
-    // is expensive, and the four filter kinds must not each pay for it.
     const lineageScope = includeDescendants === true || includeDescendants === '1'
       ? this.workbenchOriginJobIds(originSessionId)
       : undefined;
-    const scoped = lineageScope
-      ? (kind: 'all' | 'pending' | 'working' | 'failed') => this.lineageWorkbenchTasks(originSessionId, kind, lineageScope)
-      : (kind: 'all' | 'pending' | 'working' | 'failed') => this.scopedWorkbenchTasks(originSessionId, kind);
-    for (const kind of ['all', 'pending', 'working', 'failed'] as const) {
-      const list = scoped(kind);
-      counts[kind] = list.length;
-      if (kind === filter) matches = list;
-    }
-    return { items: matches.slice(offset, offset + limit), total: matches.length, counts, offset, limit };
-  }
-  /** Every visible task owned by exactly this origin session, across all pages of one filter. */
-  private scopedWorkbenchTasks(originSessionId: string, filter: 'all' | 'pending' | 'working' | 'failed'): AcpTaskSummary[] {
-    const source = this.workbenchSource(), matches: AcpTaskSummary[] = [];
-    let offset = 0;
-    for (;;) {
-      const page = listWorkbenchTasksFromSource(source, { filter, limit: 200, offset });
-      for (const item of page.items) if (item.originSessionId === originSessionId) matches.push(item);
-      offset += page.items.length;
-      if (page.items.length === 0 || offset >= page.total) break;
-    }
-    return matches;
+    const predicate = lineageScope
+      ? (item: AcpTaskSummary) => lineageScope.has(item.jobId)
+      : (item: AcpTaskSummary) => item.originSessionId === originSessionId;
+    return listScopedWorkbenchTasksFromSource(this.workbenchSource(), predicate, rest);
   }
   /**
-   * Every visible task owned by this origin session OR delegated below it, across all pages of one
-   * filter. The delegation chain is the one `workbenchOriginJobIds` walks, so the rows, the SSE
-   * scope and the snapshot counts all describe the SAME set.
+   * Every visible task owned by this origin session OR delegated below it, in one pass. The
+   * delegation chain is the one `workbenchOriginJobIds` walks, so the rows, the SSE scope and the
+   * snapshot counts all describe the SAME set.
    */
-  private lineageWorkbenchTasks(originSessionId: string, filter: 'all' | 'pending' | 'working' | 'failed', scope?: Set<string>): AcpTaskSummary[] {
+  private lineageWorkbenchTasks(originSessionId: string, filter: 'all' | 'pending' | 'working' | 'failed', scope?: Set<string>, limit?: number): AcpTaskSummary[] {
     const jobScope = scope ?? this.workbenchOriginJobIds(originSessionId);
-    const source = this.workbenchSource(), matches: AcpTaskSummary[] = [];
-    let offset = 0;
-    for (;;) {
-      const page = listWorkbenchTasksFromSource(source, { filter, limit: 200, offset });
-      for (const item of page.items) if (jobScope.has(item.jobId)) matches.push(item);
-      offset += page.items.length;
-      if (page.items.length === 0 || offset >= page.total) break;
-    }
-    return matches;
+    if (jobScope.size === 0) return [];
+    return filterWorkbenchSummariesFromSource(this.workbenchSource(), item => jobScope.has(item.jobId), filter, limit);
   }
   /**
    * The job ids a coach's own origin may act on: jobs it owns, plus every job whose delegation ancestor
    * chain contains it. This is the same structural chain the process-request bubble-up walks.
+   * Builds `sessionRunsBySession` ONCE per call so the walk stays O(attempts + jobs * depth).
    */
   private workbenchOriginJobIds(originSessionId: string): Set<string> {
     let state: LedgerState;
     try { state = this.ledger.readonlyState(); } catch { return new Set(); }
+    const runs = this.sessionRunsBySession(state);
     const ids = new Set<string>();
     for (const job of Object.values(state.jobs)) {
       if (job.originSessionId === originSessionId) { ids.add(job.jobId); continue; }
-      if (this.ancestorJobsOf(job.jobId).some(ancestor => ancestor.originSessionId === originSessionId)) ids.add(job.jobId);
+      const seen = new Set<string>([job.jobId]);
+      let current: LedgerJob | undefined = job;
+      for (let hop = 0; hop < PROCESS_REQUEST_MAX_DELEGATION_HOPS; hop++) {
+        const parent: LedgerJob | undefined = current ? this.structuralParentOf(state, current, runs) : undefined;
+        if (!parent || seen.has(parent.jobId)) break;
+        if (parent.originSessionId === originSessionId) { ids.add(job.jobId); break; }
+        seen.add(parent.jobId);
+        current = parent;
+      }
     }
     return ids;
   }
@@ -8844,14 +8833,15 @@ export class RemoteAgentGateway {
     // counts, and a subscription that names a disallowed origin sees an empty stream (0/0).
     const allowed = this.workbenchAllowedOrigins();
     let jobs: LedgerJob[] = [];
+    let lineageScope: Set<string> | undefined;
     try {
       const all = Object.values(this.ledger.readonlyState().jobs);
       const visible = allowed ? all.filter(job => allowed.has(job.originSessionId)) : all;
       if (originSessionId === undefined) jobs = visible;
       else if (allowed && !allowed.has(originSessionId)) jobs = [];
       else {
-        const scope = this.workbenchOriginJobIds(originSessionId);
-        jobs = visible.filter(job => scope.has(job.jobId));
+        lineageScope = this.workbenchOriginJobIds(originSessionId);
+        jobs = visible.filter(job => lineageScope!.has(job.jobId));
       }
     } catch { jobs = []; }
     const activeTaskCount = jobs.filter(job => !ledgerTerminalStatuses.has(job.executionStatus)).length;
@@ -8869,7 +8859,7 @@ export class RemoteAgentGateway {
     let tasks: AcpTaskSummary[] = [];
     if (originSessionId !== undefined && (!allowed || allowed.has(originSessionId))) {
       try {
-        tasks = this.lineageWorkbenchTasks(originSessionId, 'all').slice(0, WORKBENCH_EVENT_SNAPSHOT_TASK_LIMIT);
+        tasks = this.lineageWorkbenchTasks(originSessionId, 'all', lineageScope, WORKBENCH_EVENT_SNAPSHOT_TASK_LIMIT);
       } catch { tasks = []; }
     }
     return { cursor: this.workbenchEvents.cursor, serverTime: new Date(now).toISOString(), activeTaskCount, pendingApprovalCount, tasks };
