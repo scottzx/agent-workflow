@@ -6,7 +6,7 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
-import { CancelTaskRequest, GetTaskRequest, SendMessageRequest, Task } from '@a2a-js/sdk';
+import { CancelTaskRequest, GetTaskRequest, Role, SendMessageRequest, Task } from '@a2a-js/sdk';
 import { ClientFactory, DefaultAgentCardResolver, JsonRpcTransportFactory, type Client } from '@a2a-js/sdk/client';
 import { reportAndHoldRegistration, reportToAgent } from '@1agents/dreammate-node/client';
 import { z } from 'zod';
@@ -6107,6 +6107,47 @@ export class RemoteAgentGateway {
     url.pathname = `${url.pathname.replace(/\/$/, '')}${suffix}`; url.search = ''; url.hash = '';
     return url;
   }
+  /**
+   * Read-only lookup for an A2A task by gateway attemptId (with jobId guard). Used to recover
+   * `submission_unknown` attempts whose sendMessage timed out after the remote host had already
+   * accepted the Task. Returns `undefined` on 404/405 (older hosts), `{ found: false }`, or any
+   * mismatch so callers stay strictly fail-closed.
+   */
+  private async lookupRemoteTaskByAttempt(remote: string, attemptId: string, jobId: string, pinnedEndpoint?: string): Promise<Task | undefined> {
+    const configured = this.config.remotes[remote];
+    const config = configured ? { ...configured, url: pinnedEndpoint ?? configured.url } : undefined;
+    if (!config) return undefined;
+    const url = await this.hostRoute(remote, config.url, '/tasks/lookup');
+    url.searchParams.set('attemptId', attemptId);
+    url.searchParams.set('jobId', jobId);
+    const controller = new AbortController(); this.controllers.add(controller);
+    try {
+      const response = await fetch(url, {
+        method: 'GET',
+        redirect: 'error',
+        headers: { Authorization: `Bearer ${config.token}` },
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5_000)]),
+      });
+      if (!response.ok) { await response.body?.cancel(); return undefined; }
+      const payload = await response.json() as { found?: unknown; task?: unknown };
+      if (payload?.found !== true || !payload.task || typeof payload.task !== 'object') return undefined;
+      const task = Task.fromJSON(payload.task);
+      if (typeof task.id !== 'string' || !task.id.trim() || typeof task.contextId !== 'string' || !task.contextId.trim()) return undefined;
+      const meta = task.metadata?.['1agents'] as {
+        attemptId?: unknown;
+        execution?: { attemptId?: unknown; jobId?: unknown };
+      } | undefined;
+      if (typeof meta?.execution?.jobId === 'string' && meta.execution.jobId !== jobId) return undefined;
+      if (typeof meta?.execution?.attemptId === 'string' && meta.execution.attemptId !== attemptId) return undefined;
+      const byMeta = meta?.execution?.attemptId === attemptId || meta?.attemptId === attemptId;
+      const byHistory = task.history.some(
+        message => message.role === Role.ROLE_USER
+          && (message.messageId === attemptId || message.messageId.startsWith(`${attemptId}-fb`)),
+      );
+      if (!byMeta && !byHistory) return undefined;
+      return task;
+    } finally { this.controllers.delete(controller); }
+  }
   /** One verified artifact, read from the host that produced it and checked against the recorded receipt again here. */
   /** The execution host replaced a finished task's result (manual takeover): read it now rather than wait for a webhook. */
   async refreshWorkbenchTask(jobId: string) {
@@ -6954,6 +6995,114 @@ export class RemoteAgentGateway {
    * attempt becomes `known_not_submitted`/`failed`, an auditable `attempt.submission_failed` event is
    * written, and `job.unresolvedAttemptIds` is cleared. Idempotent: a second call converges nothing.
    */
+  /**
+   * Backfill `submission_unknown` A2A attempts that lack a `backendRunRef` by querying the remote
+   * host's read-only `/tasks/lookup` endpoint. Only an explicit remote match for `(attemptId, jobId)`
+   * claims the Task, binds `backendRunRef` (including `sessionId`), attaches the wrapper `Job`, and
+   * drives `update()` to sync terminal status, result summary, artifacts, and parent notices.
+   *
+   * Strictly fail-closed: `{ found: false }`, 404/405 from older hosts, network errors, or duplicate
+   * `taskId` conflicts leave the attempt in `submission_unknown`.
+   */
+  async reconcileSubmissionUnknownAttempts(): Promise<{ recovered: number; attemptIds: string[] }> {
+    const state = this.ledger.readonlyState();
+    let hasUnresolved = false;
+    for (const jobId in state.jobs) {
+      if ((state.jobs[jobId]?.unresolvedAttemptIds?.length ?? 0) > 0) { hasUnresolved = true; break; }
+    }
+    if (!hasUnresolved) return { recovered: 0, attemptIds: [] };
+    const wrapperAttemptIds = new Set(this.state.jobs.map(job => job.attemptId).filter((id): id is string => typeof id === 'string'));
+    const candidates: Array<{ attempt: LedgerAttempt; ledgerJob: LedgerJob; remote: string; remoteEndpoint?: string }> = [];
+    for (const attempt of Object.values(state.attempts)) {
+      if (attempt.submissionStatus !== 'submission_unknown') continue;
+      const ref = attempt.backendRunRef;
+      if (ref && [ref.taskId, ref.flowRunId, ref.runId].some(value => typeof value === 'string' && value.trim())) continue;
+      if (wrapperAttemptIds.has(attempt.attemptId)) continue;
+      const snap = attempt.targetSnapshot as Record<string, unknown> | undefined;
+      const provider = typeof snap?.provider === 'string' ? snap.provider : attempt.provider;
+      if (provider !== 'a2a') continue;
+      const remote = typeof snap?.remote === 'string' && snap.remote.trim() ? snap.remote.trim() : undefined;
+      if (!remote || !Object.hasOwn(this.config.remotes, remote)) continue;
+      const ledgerJob = state.jobs[attempt.jobId];
+      if (!ledgerJob) continue;
+      const remoteEndpoint = typeof snap?.endpoint === 'string' && snap.endpoint.trim() ? snap.endpoint.trim() : undefined;
+      candidates.push({ attempt, ledgerJob, remote, remoteEndpoint });
+    }
+    if (!candidates.length) return { recovered: 0, attemptIds: [] };
+    const recovered: string[] = [];
+    await Promise.allSettled(candidates.map(async ({ attempt, ledgerJob, remote, remoteEndpoint }) => {
+      let task: Task | undefined;
+      try {
+        task = await this.lookupRemoteTaskByAttempt(remote, attempt.attemptId, attempt.jobId, remoteEndpoint);
+      } catch (error) {
+        console.warn(`[a2a-gateway] remote lookup failed for submission_unknown attempt ${attempt.attemptId}: ${redactForLog(error instanceof Error ? error.message : String(error))}`);
+        return;
+      }
+      if (!task || this.closed) return;
+      // Re-validate against live state after awaiting the remote HTTP round-trip.
+      const freshAttempt = this.ledger.findAttemptReadonly(attempt.attemptId);
+      if (!freshAttempt || freshAttempt.submissionStatus !== 'submission_unknown') return;
+      const freshRef = freshAttempt.backendRunRef;
+      if (freshRef && [freshRef.taskId, freshRef.flowRunId, freshRef.runId].some(value => typeof value === 'string' && value.trim())) return;
+      // Never bind a remote taskId that another attempt already owns on this remote.
+      const claimedByOther = Object.values(this.ledger.readonlyState().attempts).some(other =>
+        other.attemptId !== attempt.attemptId
+        && other.backendRunRef?.taskId === task!.id
+        && (!other.backendRunRef.remote || other.backendRunRef.remote === remote));
+      if (claimedByOther) return;
+      const existingByAttempt = this.state.jobs.find(item => item.attemptId === attempt.attemptId);
+      if (existingByAttempt) {
+        if (existingByAttempt.taskId === task.id && existingByAttempt.contextId === task.contextId) {
+          this.update(existingByAttempt, task);
+          this.save();
+          recovered.push(attempt.attemptId);
+        }
+        return;
+      }
+      const existingByTask = this.state.jobs.find(item => item.taskId === task!.id && item.remote === remote);
+      if (existingByTask && existingByTask.attemptId && existingByTask.attemptId !== attempt.attemptId) return;
+      const inputObj = attempt.input && typeof attempt.input === 'object' && !Array.isArray(attempt.input)
+        ? attempt.input as Record<string, unknown> : {};
+      const snap = attempt.targetSnapshot as Record<string, unknown> | undefined;
+      const taskMeta = task.metadata?.['1agents'] as { cwd?: unknown; agentPreset?: unknown } | undefined;
+      const cwd = (typeof inputObj.cwd === 'string' && inputObj.cwd.trim() ? inputObj.cwd : undefined)
+        ?? (typeof snap?.cwd === 'string' && snap.cwd.trim() ? snap.cwd : undefined)
+        ?? (typeof taskMeta?.cwd === 'string' && taskMeta.cwd.trim() ? taskMeta.cwd : '/');
+      const agentPreset = (typeof inputObj.agentPreset === 'string' && inputObj.agentPreset.trim() ? inputObj.agentPreset : undefined)
+        ?? (typeof snap?.agentPreset === 'string' && snap.agentPreset.trim() ? snap.agentPreset : undefined)
+        ?? (typeof taskMeta?.agentPreset === 'string' && taskMeta.agentPreset.trim() ? taskMeta.agentPreset : undefined);
+      const title = ledgerJob.title ?? (typeof inputObj.title === 'string' ? inputObj.title : undefined);
+      const notificationTarget = typeof inputObj.notificationTarget === 'string' ? inputObj.notificationTarget : undefined;
+      const parsedLifecycle = inputObj.lifecycle !== undefined ? sessionLifecycleSchema.safeParse(inputObj.lifecycle).data : undefined;
+      const lifecycle = parsedLifecycle ? this.jobLifecycle(parsedLifecycle) : undefined;
+      const deliveryMode = inputObj.deliveryMode !== undefined ? deliveryModeSchema.safeParse(inputObj.deliveryMode).data : undefined;
+      const awaitingOptions = inputObj.awaitOptions === true ? true : undefined;
+      try {
+        this.accept(task, {
+          remote,
+          ...(remoteEndpoint ? { remoteEndpoint } : {}),
+          originSessionId: ledgerJob.originSessionId,
+          cwd,
+          ...(agentPreset ? { agentPreset } : {}),
+          ...(title ? { title } : {}),
+          ...(notificationTarget ? { notificationTarget } : {}),
+          ledgerJobId: ledgerJob.jobId,
+          attemptId: attempt.attemptId,
+          ...(lifecycle ? { lifecycle } : {}),
+          ...(deliveryMode ? { deliveryMode } : {}),
+          ...(awaitingOptions ? { awaitingOptions } : {}),
+        });
+        recovered.push(attempt.attemptId);
+      } catch (error) {
+        console.warn(`[a2a-gateway] failed to claim recovered task ${task.id} for attempt ${attempt.attemptId}: ${redactForLog(error instanceof Error ? error.message : String(error))}`);
+      }
+    }));
+    if (recovered.length) {
+      try { this.flush(); } catch { /* storage unavailable: durable write retries on next tick */ }
+    }
+    return { recovered: recovered.length, attemptIds: recovered };
+  }
+
   convergeZombieUnknownAttempts(): { converged: number; attemptIds: string[] } {
     const state = this.ledger.readonlyState();
     // Fast path: `reconcile()` runs this sweep on every tick (~3s). With no hot job holding an unresolved
@@ -7029,6 +7178,11 @@ export class RemoteAgentGateway {
       await this.runReconcilePhase('refreshJobs', async () => {
         await Promise.allSettled(this.state.jobs.filter(job => !terminal.has(taskState(job))).map(job => this.refreshWithBackoff(job)));
         this.pruneRefreshBackoff();
+      }, phaseTimeoutMs);
+      // Reconcile `submission_unknown` A2A attempts that lack a remote reference by querying the remote host
+      // BEFORE zombie convergence can fail them out. Only an explicit remote match claims the Task.
+      await this.runReconcilePhase('reconcileSubmissionUnknown', async () => {
+        if (this.storage.healthy) await this.reconcileSubmissionUnknownAttempts();
       }, phaseTimeoutMs);
       // Converge zombie `submission_unknown` attempts that provably never reached a remote Task before any
       // consumer drives the job again, so the active view and the later session-archive scan see a terminal job.

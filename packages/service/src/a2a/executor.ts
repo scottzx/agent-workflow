@@ -300,6 +300,7 @@ export class A2ASessionExecutor implements AgentExecutor {
     const startedAt = new Date().toISOString();
     let resultContract: A2AResultContract | undefined;
     let resultMetadata: A2AResultMetadata | undefined;
+    let executionMeta: { jobId: string; attemptId: string; originSessionId?: string; traceId?: string } | undefined;
     /**
      * The host's authoritative usage for this turn, once resolved (PR-T2 S4, hardened in PR-T4 M2).
      *
@@ -325,8 +326,9 @@ export class A2ASessionExecutor implements AgentExecutor {
       bus.publish(AgentEvent.statusUpdate({ taskId: context.taskId, contextId: context.contextId,
         status: { state, timestamp: new Date().toISOString(), message: text ? Message.fromJSON({
           messageId: randomUUID(), role: 'ROLE_AGENT', contextId: context.contextId, taskId: context.taskId, parts: [{ text }],
-        }) : undefined }, metadata: target || error || resultMetadata || capacity || slots ? { '1agents': {
-          ...target, ...(resultMetadata ? { result: resultMetadata } : {}), ...(error ? { error } : {}),
+        }) : undefined }, metadata: target || error || resultMetadata || capacity || slots || executionMeta ? { '1agents': {
+          ...target, ...(executionMeta ? { execution: executionMeta } : {}),
+          ...(resultMetadata ? { result: resultMetadata } : {}), ...(error ? { error } : {}),
           ...(capacity ? { capacity } : {}),
           ...(slots ? { taskSlot: slots.taskSlot, processSlot: slots.processSlot } : {}),
         } } : undefined }));
@@ -337,7 +339,7 @@ export class A2ASessionExecutor implements AgentExecutor {
         status: { state: 'TASK_STATE_SUBMITTED', timestamp: new Date().toISOString(),
           ...(text ? { message: { messageId: randomUUID(), role: 'ROLE_AGENT', contextId: context.contextId,
             taskId: context.taskId, parts: [{ text }] } } : {}) },
-        metadata: { ...context.task?.metadata, '1agents': target ?? {} } });
+        metadata: { ...context.task?.metadata, '1agents': { ...(target ?? {}), ...(executionMeta ? { execution: executionMeta } : {}) } } });
       bus.publish(AgentEvent.task(task));
       published = true;
     };
@@ -369,6 +371,7 @@ export class A2ASessionExecutor implements AgentExecutor {
     try {
       const parsed = parseA2AInput(context.request, this.options);
       const { prompt, input } = parsed;
+      executionMeta = parsed.execution;
       resultContract = parsed.resultContract;
       // Only role loading needs early admission for potentially cold packages.
       // Ordinary clients retain the first Task's prepared session metadata.
@@ -528,7 +531,8 @@ export class A2ASessionExecutor implements AgentExecutor {
       settled = true;
       if (error instanceof CapacityError) capacityFailure = error;
       if (!published) bus.publish(AgentEvent.task(Task.fromJSON({ id: context.taskId, contextId: context.contextId,
-        status: { state: 'TASK_STATE_SUBMITTED', timestamp: new Date().toISOString() } })));
+        status: { state: 'TASK_STATE_SUBMITTED', timestamp: new Date().toISOString() },
+        ...(executionMeta ? { metadata: { '1agents': { execution: executionMeta } } } : {}) })));
       const projected = controller.signal.aborted && returnedError ? returnedError : toSafeError(error, { origin: 'a2a', operationId: requestId });
       const cancellationOnly = controller.signal.aborted && !returnedError && error === controller.signal.reason;
       const safe = toSafeError(cancellationOnly ? new DOMException('A2A task canceled', 'AbortError') : projected, {
@@ -567,7 +571,7 @@ export class A2ASessionExecutor implements AgentExecutor {
       catch { result.validation = { status: 'failed', code: 'result-record-write-failed' }; delete result.recordPath; }
       bus.publish(AgentEvent.statusUpdate({ taskId, contextId: pending.contextId,
         status: { state: TaskState.TASK_STATE_CANCELED, timestamp: result.finishedAt, message: undefined },
-        metadata: { '1agents': { ...pending.target, result } } }));
+        metadata: { '1agents': { ...pending.target, ...(pending.execution ? { execution: pending.execution } : {}), result } } }));
       if (pending.execution?.jobId) {
         try { await this.backend.onJobTerminal?.(pending.execution.jobId, 'canceled', 'a2a_awaiting_input_canceled'); }
         catch { /* fail-open: cancellation already settled */ }
