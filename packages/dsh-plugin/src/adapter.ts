@@ -35,7 +35,8 @@ import { AcpSubagentMirror } from './subagent-mirror.js';
 import { currentA2AExecution } from '@1agents/acp-service/a2a';
 import { toSafeError } from '@1agents/acp-service/runtime';
 import { capacityPendingOf, noteProcessCapacity, noteProcessReady, noteSessionRestore, requestWhenAdmitted } from './process-admission.js';
-import { acpFromProcessView, type ProcessQuestionInput, type ProcessRequestClient } from './process-requests.js';
+import { acpFromProcessView, buildLocalAnswerPayload, LocalAnswerError, type ProcessAnswerDetail,
+  type ProcessQuestionInput, type ProcessRequestClient } from './process-requests.js';
 import { steerApprovalRejectionNote } from './native-approvals.js';
 import type { A2AAcpConfigOption, A2AAcpConfigOptionChoice, A2AAcpOptionItem, A2AAcpOptions, A2AOptionCatalog } from '@1agents/acp-service/a2a';
 import { AgentSessionSettings, migrateOptionId, pinnedModeError, pinnedOptionError, replayPinnedOptions } from './session-settings.js';
@@ -988,12 +989,9 @@ export class AcpAdapter implements LlmAdapter {
   private async askQuestions(agent: Agent, questions: ProcessQuestionInput[], signal: AbortSignal): Promise<JsonObject> {
     try {
       const result = await this.ctx.userQuestions.ask({ agent, questions, signal });
-      const answers = Object.fromEntries(result.answers.map(a => {
-        const matched = questions.find(q => q.id === a.id) ?? questions[Number(a.id)];
-        const key = matched?.question ?? a.id;
-        return [key, a.custom || (a.selected.length === 1 ? a.selected[0] : a.selected)];
-      }));
-      return { outcome: 'accepted', answers };
+      const { answers, answerDetails } = buildLocalAnswerPayload(questions, result.answers);
+      const hasOtherText = Object.values(answerDetails).some(detail => typeof detail.otherText === 'string');
+      return { outcome: 'accepted', answers, ...(hasOtherText ? { answerDetails } : {}) };
     } catch (error) {
       if (signal.aborted) return { outcome: 'cancelled' };
       throw error;
@@ -1005,14 +1003,14 @@ export class AcpAdapter implements LlmAdapter {
     signal: AbortSignal,
   ): Promise<
     | { outcome: 'accepted'; answerItems: QuestionAnswerItem[] }
-    | { outcome: 'cancelled'; errorCode: 'ASK_CANCELLED' | 'ASK_ABORTED' }
+    | { outcome: 'cancelled'; errorCode: 'ASK_CANCELLED' | 'ASK_ABORTED' | 'OTHER_REQUIRES_TEXT' | 'ANSWER_REJECTED' }
     | { outcome: 'unavailable' }
   > {
     const hasLocalUi = typeof this.ctx.userQuestions?.ask === 'function';
     const hasWorkbench = Boolean(this.processRequests && currentA2AExecution(agent.id));
     if (!hasLocalUi && !hasWorkbench) return { outcome: 'unavailable' };
     let capturedAnswerItems: QuestionAnswerItem[] | undefined;
-    let capturedCancelCode: 'ASK_CANCELLED' | 'ASK_ABORTED' | undefined;
+    let capturedCancelCode: 'ASK_CANCELLED' | 'ASK_ABORTED' | 'OTHER_REQUIRES_TEXT' | 'ANSWER_REJECTED' | undefined;
     try {
       const { value } = await this.withProcessRequest(agent, signal, {
         kind: 'question',
@@ -1022,28 +1020,34 @@ export class AcpAdapter implements LlmAdapter {
           if (!hasLocalUi) return { outcome: 'unavailable' };
           try {
             const result = await this.ctx.userQuestions.ask({ agent, questions, signal: askSignal });
-            const answers = Object.fromEntries(result.answers.map(a => {
-              const matched = questions.find(q => q.id === a.id) ?? questions[Number(a.id)];
-              const key = matched?.question ?? a.id;
-              return [key, a.custom || (a.selected.length === 1 ? a.selected[0] : a.selected)];
-            }));
+            const { answers, answerDetails } = buildLocalAnswerPayload(questions, result.answers);
+            const hasOtherText = Object.values(answerDetails).some(detail => typeof detail.otherText === 'string');
             capturedAnswerItems = result.answers.map(a => ({
               id: a.id,
               selected: Array.isArray(a.selected) ? a.selected.map(String) : [],
               ...(typeof a.custom === 'string' && a.custom !== '' ? { custom: a.custom } : {}),
             }));
-            return { outcome: 'accepted', answers };
+            return { outcome: 'accepted', answers, ...(hasOtherText ? { answerDetails } : {}) };
           } catch (error) {
             const code = typeof (error as { code?: unknown } | null)?.code === 'string'
               ? (error as { code: string }).code
               : undefined;
             if (askSignal.aborted || code === 'ASK_ABORTED') {
+              capturedAnswerItems = undefined;
               capturedCancelCode = 'ASK_ABORTED';
               return { outcome: 'cancelled' };
             }
             if (code === 'ASK_CANCELLED') {
+              capturedAnswerItems = undefined;
               capturedCancelCode = 'ASK_CANCELLED';
               return { outcome: 'cancelled' };
+            }
+            // A local "other" answer without text is a validation error, not an accepted answer. Clear any
+            // captured items and let it surface so the card fails closed instead of reaching the agent.
+            if (error instanceof LocalAnswerError || code === 'OTHER_REQUIRES_TEXT' || code === 'ANSWER_REJECTED') {
+              capturedAnswerItems = undefined;
+              capturedCancelCode = error instanceof LocalAnswerError ? error.code : code as 'OTHER_REQUIRES_TEXT' | 'ANSWER_REJECTED';
+              throw error;
             }
             throw error;
           }
@@ -1076,6 +1080,7 @@ export class AcpAdapter implements LlmAdapter {
         : undefined;
       if (signal.aborted || code === 'ASK_ABORTED') return { outcome: 'cancelled', errorCode: 'ASK_ABORTED' };
       if (code === 'ASK_CANCELLED') return { outcome: 'cancelled', errorCode: 'ASK_CANCELLED' };
+      if (code === 'OTHER_REQUIRES_TEXT' || code === 'ANSWER_REJECTED') return { outcome: 'cancelled', errorCode: code };
       if (code === 'NO_PROVIDER' || code === 'CALLER_NOT_LIVE' || code === 'DELEGATED_CALLER') {
         return { outcome: 'unavailable' };
       }
@@ -1114,7 +1119,8 @@ export class AcpAdapter implements LlmAdapter {
       ...(spec.toolTitle ? { toolTitle: spec.toolTitle, toolDetail: spec.toolDetail } : {}) }); }
     catch { return { value: await spec.local(signal) }; }
     if (signal.aborted) {
-      void this.reportProcess(binding.jobId, opened.requestId, fallback, undefined, `dsh-cancel:${opened.requestId}`);
+      try { await this.reportProcess(binding.jobId, opened.requestId, fallback, undefined, `dsh-cancel:${opened.requestId}`); }
+      catch { /* cleanup only: an unreachable gateway leaves the card to expire */ }
       return { value: { outcome: fallback }, requestId: opened.requestId };
     }
     const child = new AbortController(), waitAbort = new AbortController();
@@ -1133,11 +1139,27 @@ export class AcpAdapter implements LlmAdapter {
         waitAbort.abort();
         const outcome = typeof winner.value.outcome === 'string' ? winner.value.outcome : fallback;
         const answers = winner.value.answers as Record<string, string | string[]> | undefined;
+        const reportedDetails = winner.value.answerDetails as Record<string, ProcessAnswerDetail> | undefined;
+        // A legacy-only local answer (no custom text) still has to be reported as a structured answer:
+        // wrap each value in { value } so the gateway never has to accept an answers-only report.
+        const answerDetails = reportedDetails ?? (answers
+          ? Object.fromEntries(Object.entries(answers).map(([key, value]) => [key, { value }]))
+          : undefined);
         const closed = outcome === 'cancelled' || outcome === 'abandoned';
         // A real click in the DSH desktop UI is a person decision relayed for its page. Cancel/abandon
         // fallbacks are cleanup, not an answer, so they never claim to be a person.
-        void this.reportProcess(binding.jobId, opened.requestId, outcome, answers,
-          closed ? `dsh-cancel:${opened.requestId}` : `dsh-ui:${opened.requestId}`, closed ? undefined : { asPerson: true });
+        try {
+          // Wait for the durable gateway decision before handing the answer to the ACP agent. A 400 here
+          // (for example an "other" answer without text) must never be delivered as an accepted answer.
+          await this.reportProcess(binding.jobId, opened.requestId, outcome, answers,
+            closed ? `dsh-cancel:${opened.requestId}` : `dsh-ui:${opened.requestId}`,
+            closed ? undefined : { asPerson: true, answerDetails });
+        } catch (error) {
+          try { await this.reportProcess(binding.jobId, opened.requestId, fallback, undefined, `dsh-cancel:${opened.requestId}`); }
+          catch { /* best-effort cleanup so no card stays pending */ }
+          if (!closed) throw new LocalAnswerError('ANSWER_REJECTED',
+            `Gateway refused the process request answer: ${error instanceof Error ? error.message : String(error)}`);
+        }
         return { value: winner.value, requestId: opened.requestId };
       }
       child.abort();
@@ -1145,17 +1167,23 @@ export class AcpAdapter implements LlmAdapter {
     } catch (error) {
       child.abort(); waitAbort.abort();
       if (signal.aborted) {
-        void this.reportProcess(binding.jobId, opened.requestId, fallback, undefined, `dsh-cancel:${opened.requestId}`);
+        try { await this.reportProcess(binding.jobId, opened.requestId, fallback, undefined, `dsh-cancel:${opened.requestId}`); }
+        catch { /* cleanup only */ }
         return { value: { outcome: fallback }, requestId: opened.requestId };
       }
-      void this.reportProcess(binding.jobId, opened.requestId, fallback, undefined, `dsh-cancel:${opened.requestId}`);
+      // ANSWER_REJECTED already closed the card in the local-wins branch; don't report a second cancel.
+      if (!(error instanceof LocalAnswerError && error.code === 'ANSWER_REJECTED')) {
+        try { await this.reportProcess(binding.jobId, opened.requestId, fallback, undefined, `dsh-cancel:${opened.requestId}`); }
+        catch { /* cleanup only; the original error is what the caller must see */ }
+      }
       throw error;
     } finally { signal.removeEventListener('abort', stop); }
   }
   private reportProcess(jobId: string, requestId: string, outcome: string, answers?: Record<string, string | string[]>,
-    clientRequestId?: string, options?: { asPerson?: boolean }): Promise<void> {
+    clientRequestId?: string, options?: { asPerson?: boolean; answerDetails?: Record<string, ProcessAnswerDetail> }): Promise<void> {
     return this.processRequests!.report({ jobId, requestId, clientRequestId: clientRequestId ?? `dsh-ui:${requestId}`, outcome,
-      ...(answers ? { answers } : {}), ...(options?.asPerson ? { asPerson: true } : {}) }).catch(() => {});
+      ...(answers ? { answers } : {}), ...(options?.answerDetails ? { answerDetails: options.answerDetails } : {}),
+      ...(options?.asPerson ? { asPerson: true } : {}) });
   }
   private async run(agent: Agent, options: GenerateOptions, signal: AbortSignal, queue: Queue<StreamChunk>): Promise<void> {
     const cwd = agent.session.header.cwd;

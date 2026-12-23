@@ -8,6 +8,18 @@ export interface ProcessQuestionInput {
   options?: { label: string; description?: string }[];
   multiSelect?: boolean;
 }
+/** One answer from DSH's local `userQuestions.ask` UI. */
+export interface LocalQuestionAnswerItem {
+  id: string;
+  selected: string[];
+  custom?: string;
+}
+/** The structured answer the gateway persists; `otherText` is the only recognised free-text field. */
+export interface ProcessAnswerDetail {
+  value: string | string[];
+  otherText?: string;
+}
+export type LegacyAnswerValue = string | string[];
 export interface ProcessRequestOpenInput {
   requestId: string;
   jobId: string;
@@ -27,7 +39,94 @@ export interface ProcessRequestView {
   kind: 'question' | 'plan' | 'permission';
   status: 'pending' | 'answered' | 'cancelled' | 'expired';
   deadlineAt: string;
-  answer?: { clientRequestId: string; outcome: string; answers?: Record<string, string | string[]>; note?: string; stopTask?: true };
+  answer?: { clientRequestId: string; outcome: string; answers?: Record<string, string | string[]>;
+    answerDetails?: Record<string, ProcessAnswerDetail>; note?: string; stopTask?: true };
+}
+
+/**
+ * The "other, please specify" rule mirrors the service's `isOtherOptionText` exactly. The gateway owns the
+ * rule; when the local DSH UI answers outside the gateway, this copy keeps both surfaces fail-closed on the
+ * same set of labels. `packages/dsh-plugin/test/helpers/other-option-cases.json` is checked against both.
+ */
+const OTHER_LABEL_EXACT = /^(其他|其它|其他选项|其它选项|请说明|请补充(说明|内容|文字)?|请填写|自定义|自定义项|补充说明|说明|other|others|custom|customize|specify|something else|none of the above|other option|other choice)$/i;
+const OTHER_PHRASE = /(请说明|请补充说明|请填写|please\s+specify|specify\s+below|fill\s+in\s+below)/i;
+const OTHER_DESCRIPTION_MAX_CHARS = 24;
+function parentheticalHint(value: string): string | undefined {
+  const match = /[（(]([^（()）]*)[）)]\s*$/.exec(value);
+  return match ? match[1] : undefined;
+}
+function normalizeHint(value: string): string {
+  return value
+    .replace(/^[A-Za-z]\s*[.、:：)）]\s*/, '')
+    .replace(/^[A-Za-z]\s+(?=\S)/, '')
+    .replace(/^[（(]\s*/, '')
+    .replace(/\s*[）)]$/, '')
+    .trim();
+}
+export function isOtherOptionText(value: string | undefined): boolean {
+  if (!value) return false;
+  const text = value.trim();
+  if (!text) return false;
+  const hint = parentheticalHint(text);
+  if (hint !== undefined) {
+    const inner = normalizeHint(hint);
+    if (OTHER_LABEL_EXACT.test(inner) || OTHER_PHRASE.test(inner)) return true;
+    return OTHER_LABEL_EXACT.test(normalizeHint(text.slice(0, text.length - hint.length - 2)));
+  }
+  return OTHER_LABEL_EXACT.test(normalizeHint(text));
+}
+function isOtherOptionDescription(value: string | undefined): boolean {
+  if (!value) return false;
+  const text = value.trim();
+  if (!text) return false;
+  const hint = parentheticalHint(text);
+  if (hint !== undefined) return OTHER_LABEL_EXACT.test(normalizeHint(hint)) || OTHER_PHRASE.test(hint);
+  return text.length <= OTHER_DESCRIPTION_MAX_CHARS && OTHER_PHRASE.test(text);
+}
+export function inferOtherOptionLabel(question: ProcessQuestionInput): string | undefined {
+  const options = question.options ?? [];
+  const byLabel = options.find(option => isOtherOptionText(option.label));
+  if (byLabel) return byLabel.label;
+  return options.find(option => isOtherOptionDescription(option.description))?.label;
+}
+
+export class LocalAnswerError extends Error {
+  constructor(readonly code: 'OTHER_REQUIRES_TEXT' | 'ANSWER_REJECTED', message: string) {
+    super(message);
+    this.name = 'LocalAnswerError';
+  }
+}
+
+/**
+ * Convert a local DSH answer into the workbench report payload. The selected option labels are kept —
+ * `custom` is never used to replace them — and the free text travels only as `answerDetails.otherText`.
+ * Selecting "other" without text is rejected locally so a half answer can never be delivered or reported.
+ */
+export function buildLocalAnswerPayload(questions: readonly ProcessQuestionInput[], items: readonly LocalQuestionAnswerItem[]):
+  { answers: Record<string, LegacyAnswerValue>; answerDetails: Record<string, ProcessAnswerDetail> } {
+  const answers: Record<string, LegacyAnswerValue> = {};
+  const answerDetails: Record<string, ProcessAnswerDetail> = {};
+  for (const item of items) {
+    const matched = questions.find(q => q.id === item.id) ?? questions[Number(item.id)];
+    const key = matched?.question ?? item.id;
+    const selected = (Array.isArray(item.selected) ? item.selected : []).map(value => String(value).trim()).filter(value => value !== '');
+    const custom = typeof item.custom === 'string' ? item.custom.trim() : '';
+    const other = matched ? inferOtherOptionLabel(matched) : undefined;
+    if (other && selected.includes(other) && !custom) {
+      throw new LocalAnswerError('OTHER_REQUIRES_TEXT', `Question "${key}" selected "${other}" but no explanatory text was provided`);
+    }
+    // A free-text question has no selected labels: its text IS the value, and there is no otherText.
+    if (!selected.length && custom) {
+      answers[key] = custom;
+      answerDetails[key] = { value: custom };
+      continue;
+    }
+    if (!selected.length) continue;
+    // `value` keeps every selected label, including the "other" one; the free text lives only in otherText.
+    answerDetails[key] = custom ? { value: selected, otherText: custom } : { value: selected };
+    answers[key] = custom ? [...selected, custom] : (selected.length === 1 ? selected[0]! : selected);
+  }
+  return { answers, answerDetails };
 }
 
 /**
@@ -48,13 +147,17 @@ export function acpFromProcessView(kind: 'question' | 'plan' | 'permission', vie
     return { outcome: 'cancelled' };
   }
   if (kind === 'plan') return { outcome: !closed && (outcome === 'approved' || outcome === 'rejected') ? outcome : 'abandoned' };
-  if (!closed && outcome === 'accepted' && view.answer?.answers) return { outcome: 'accepted', answers: view.answer.answers };
+  if (!closed && outcome === 'accepted' && view.answer?.answers) {
+    return { outcome: 'accepted', answers: view.answer.answers,
+      ...(view.answer.answerDetails ? { answerDetails: view.answer.answerDetails } : {}) };
+  }
   return { outcome: 'cancelled' };
 }
 export interface ProcessRequestClient {
   open(input: ProcessRequestOpenInput): Promise<{ requestId: string; deadlineAt: string; status: string }>;
   wait(input: { jobId: string; requestId: string; signal: AbortSignal }): Promise<ProcessRequestView>;
   report(input: { jobId: string; requestId: string; clientRequestId: string; outcome: string; answers?: Record<string, string | string[]>;
+    answerDetails?: Record<string, ProcessAnswerDetail>;
     /** Marks a decision the user made in the DSH desktop UI, relayed for its page. Never set on cancel/abandon fallbacks. */
     asPerson?: boolean }): Promise<void>;
 }
@@ -98,8 +201,11 @@ export function createWorkbenchProcessClient(options: { url: string; token?: str
       const reportHeaders = pageRelaySecret ? { ...headers, 'X-Workbench-Page-Relay': pageRelaySecret } : headers;
       const response = await fetch(endpoint(`/workbench/tasks/${encodeURIComponent(input.jobId)}/process-requests/${encodeURIComponent(input.requestId)}/answers`), {
         method: 'POST', headers: reportHeaders, signal: AbortSignal.timeout(5_000),
-        body: JSON.stringify({ clientRequestId: input.clientRequestId, outcome: input.outcome, ...(input.answers ? { answers: input.answers } : {}) }),
+        body: JSON.stringify({ clientRequestId: input.clientRequestId, outcome: input.outcome,
+          ...(input.answers ? { answers: input.answers } : {}), ...(input.answerDetails ? { answerDetails: input.answerDetails } : {}) }),
       });
+      // Only a recorded idempotent replay is a no-op. A 400 (e.g. the gateway refusing an "other" answer
+      // without text) is a real rejection and MUST reach the caller instead of being silently swallowed.
       if (response.status === 409) return;
       if (!response.ok) throw new Error(`Process request answer was not recorded (${response.status})`);
     },
