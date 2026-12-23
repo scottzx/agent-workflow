@@ -1,10 +1,14 @@
 /**
- * P1-6 gateway-side ticket submission ledger (single B): revisions, idempotency, and read-only projection.
- * Execution owns ticket state; this module never writes the execution ledger or ticket events.
+ * P1-6 gateway-side adapter over execution single-A's authoritative ticket submission facts.
+ *
+ * Execution (`Ticket.submissions[]`, `executorTicketSubmit`, `ticket.submitted` / `ticket.resubmitted`)
+ * is the ONLY authority for revision, digest, submissionId and idempotency. This module never mints
+ * submission ids, never computes a competing digest, and never decides replay: it strips gateway-only
+ * `questions`, forwards the optional submit fields to execution, and projects/announces what execution
+ * returned.
  */
-import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { pendingItems, unsettledMust, type Ticket, type TicketStatus } from '../execution/ticket.js';
+import type { Ticket, TicketStatus } from '../execution/ticket.js';
 import type { ExecutionStatus } from '../execution/ledger.js';
 
 const id = z.string().trim().min(1).max(512);
@@ -13,52 +17,57 @@ export const ticketSubmissionOptionalFieldsSchema = z.object({
   clientRequestId: id.optional(),
   guidanceMessageId: id.optional(),
   forceResubmit: z.boolean().optional(),
-  /** Gateway RPC only; stripped before execution ticket_* parsers. */
+  /** Gateway RPC only; stripped before execution ticket_* parsers (never in DSH tool schema). */
   questions: z.array(z.object({ id: id, answer: z.string().max(8000) }).strict()).max(20).optional(),
 }).strict();
 
 export type TicketSubmissionOptionalFields = z.infer<typeof ticketSubmissionOptionalFieldsSchema>;
 
 export const ticketSubmissionGetSchema = z.object({ originSessionId: id, jobId: id }).strict();
-
 export const reviewerSessionBindSchema = z.object({
-  originSessionId: id,
-  jobId: id,
-  bindByOriginSessionId: id,
-  reviewerHost: id,
-  reviewerSessionId: id,
+  originSessionId: id, jobId: id, bindByOriginSessionId: id, reviewerHost: id, reviewerSessionId: id,
 }).strict();
-
 export const reviewerSessionGetSchema = z.object({ originSessionId: id, jobId: id }).strict();
 
-export interface TicketSubmissionRecord {
-  revision: number;
+/** Read-only mirror of execution single-A's `TicketSubmission`. */
+export interface ExecutionTicketSubmission {
   submissionId: string;
-  requestDigest: string;
-  clientRequestId?: string;
-  guidanceMessageId?: string;
+  revision: number;
+  parentSubmissionId?: string;
+  digest: string;
+  summary?: string;
+  contentPointer?: string;
+  statusAtSubmission: TicketStatus;
   source: 'worker';
   userGuidanceProvenance: 'session_asserted';
-  attemptId: string;
-  sessionId?: string;
+  guidanceMessageId?: string;
+  round: number;
   stepId?: string;
-  ticketRound: number;
-  ticketStatus: TicketStatus;
-  /** `ticket.submitted` for the first submission revision, `ticket.resubmitted` for every later revision. */
-  event: 'ticket.submitted' | 'ticket.resubmitted';
   submittedAt: string;
-  /** Explicit snapshot after submit; never silent-clear pending work in projection. */
-  pendingItemIds: string[];
-  unsettledMustIds: string[];
 }
 
-export interface TicketSubmissionLedger {
-  originSessionId: string;
-  jobId: string;
-  latestRevision: number;
-  byClientRequestId: Record<string, TicketSubmissionRecord>;
-  byDigest: Record<string, TicketSubmissionRecord>;
-  history: TicketSubmissionRecord[];
+/** Mirrors single-A `ExecutorTicketSubmitEcho` (the `ticket_submit` response echo fields). */
+export interface TicketSubmitEcho {
+  submissionId: string;
+  revision: number;
+  digest: string;
+  summary?: string;
+  contentPointerSummary?: string;
+  source: string;
+  createdNewVersion: boolean;
+}
+
+/** P1-6 subscriber notice payload; `submission_update` is the sole external semantic label. */
+export interface SubmissionUpdatePayload {
+  revision: number;
+  submissionId: string;
+  event: 'ticket.submitted' | 'ticket.resubmitted';
+  ticketRound: number;
+  createdNewVersion: boolean;
+  forced?: boolean;
+  digest?: string;
+  summary?: string;
+  contentPointer?: string;
 }
 
 export interface ReviewerSessionBinding {
@@ -68,23 +77,23 @@ export interface ReviewerSessionBinding {
   reviewerSessionId: string;
   boundByOriginSessionId: string;
   boundAt: string;
+  /** Idempotent notification_subscribe id that authorizes and delivers to the reviewer session. */
+  subscriptionId: string;
 }
 
 export interface TicketSubmissionProjection {
   originSessionId: string;
   jobId: string;
-  latest?: TicketSubmissionRecord;
-  history: TicketSubmissionRecord[];
+  latest?: ExecutionTicketSubmission;
+  history: ExecutionTicketSubmission[];
   reviewerSessionId?: string;
   reviewerHost?: string;
+  subscriptionId?: string;
   userGuidanceProvenance: 'session_asserted';
 }
 
 export class TicketSubmissionError extends Error {
-  constructor(readonly code: 'conflict' | 'forbidden' | 'blocked', message: string,
-    readonly replay?: TicketSubmissionRecord) {
-    super(message);
-  }
+  constructor(readonly code: 'forbidden' | 'blocked', message: string) { super(message); }
 }
 
 const TERMINAL_EXECUTION = new Set<ExecutionStatus>(['completed', 'failed', 'canceled', 'rejected']);
@@ -94,6 +103,7 @@ export function ledgerKey(originSessionId: string, jobId: string): string {
   return `${originSessionId}\u0000${jobId}`;
 }
 
+/** Strip only gateway-only `questions`; execution's optional submit fields pass through untouched. */
 export function splitGatewayTicketParams(raw: unknown): { executionParams: Record<string, unknown>; gateway: TicketSubmissionOptionalFields } {
   const record = raw && typeof raw === 'object' ? { ...(raw as Record<string, unknown>) } : {};
   const parsed = ticketSubmissionOptionalFieldsSchema.safeParse({
@@ -103,22 +113,54 @@ export function splitGatewayTicketParams(raw: unknown): { executionParams: Recor
     ...(record.questions !== undefined ? { questions: record.questions } : {}),
   });
   if (!parsed.success) throw parsed.error;
-  delete record.clientRequestId;
-  delete record.guidanceMessageId;
-  delete record.forceResubmit;
   delete record.questions;
   return { executionParams: record, gateway: parsed.data };
 }
 
-export function submissionRequestDigest(input: {
-  jobId: string; attemptId: string; stepId?: string; ticketRound: number;
-  pendingItemIds: string[]; unsettledMustIds: string[];
-}): string {
-  const payload = JSON.stringify([
-    input.jobId, input.attemptId, input.stepId ?? '', input.ticketRound,
-    [...input.pendingItemIds].sort(), [...input.unsettledMustIds].sort(),
-  ]);
-  return createHash('sha256').update(payload).digest('hex');
+export function latestExecutionSubmission(ticket: Ticket): ExecutionTicketSubmission | undefined {
+  const list = (ticket as Ticket & { submissions?: ExecutionTicketSubmission[] }).submissions;
+  return list?.length ? list[list.length - 1] : undefined;
+}
+
+export function submissionEventName(revision: number): 'ticket.submitted' | 'ticket.resubmitted' {
+  return revision > 1 ? 'ticket.resubmitted' : 'ticket.submitted';
+}
+
+export function submissionFanoutEventKey(jobId: string, revision: number): string {
+  return `submission_update:${jobId}:${revision}`;
+}
+
+export function submissionEcho(submission: ExecutionTicketSubmission, createdNewVersion: boolean): TicketSubmitEcho {
+  const pointer = submission.contentPointer?.trim();
+  const summaryPointer = pointer ? (pointer.length <= 120 ? pointer : `${pointer.slice(0, 117)}...`) : undefined;
+  return {
+    submissionId: submission.submissionId,
+    revision: submission.revision,
+    digest: submission.digest,
+    ...(submission.summary ? { summary: submission.summary } : {}),
+    ...(summaryPointer ? { contentPointerSummary: summaryPointer } : {}),
+    source: submission.source ?? 'worker',
+    createdNewVersion,
+  };
+}
+
+export function submissionUpdatePayload(input: {
+  submission: ExecutionTicketSubmission;
+  createdNewVersion: boolean;
+  forced?: boolean;
+}): SubmissionUpdatePayload {
+  const { submission } = input;
+  return {
+    revision: submission.revision,
+    submissionId: submission.submissionId,
+    event: submissionEventName(submission.revision),
+    ticketRound: submission.round,
+    createdNewVersion: input.createdNewVersion,
+    ...(input.forced ? { forced: true } : {}),
+    ...(submission.digest ? { digest: submission.digest } : {}),
+    ...(submission.summary ? { summary: submission.summary } : {}),
+    ...(submission.contentPointer ? { contentPointer: submission.contentPointer } : {}),
+  };
 }
 
 export function assertTicketSubmitGatewayAllowed(executionStatus: ExecutionStatus, ticket: Ticket): void {
@@ -130,20 +172,15 @@ export function assertTicketSubmitGatewayAllowed(executionStatus: ExecutionStatu
   }
 }
 
-function emptyLedger(originSessionId: string, jobId: string): TicketSubmissionLedger {
-  return { originSessionId, jobId, latestRevision: 0, byClientRequestId: {}, byDigest: {}, history: [] };
-}
-
 export function projectTicketSubmission(
-  ledgers: Record<string, TicketSubmissionLedger> | undefined,
+  ticket: Ticket,
   bindings: Record<string, ReviewerSessionBinding> | undefined,
   originSessionId: string,
   jobId: string,
 ): TicketSubmissionProjection {
   const key = ledgerKey(originSessionId, jobId);
-  const ledger = ledgers?.[key];
   const binding = bindings?.[key];
-  const history = ledger?.history ? [...ledger.history] : [];
+  const history = [...((ticket as Ticket & { submissions?: ExecutionTicketSubmission[] }).submissions ?? [])];
   const latest = history.length ? history[history.length - 1] : undefined;
   return {
     originSessionId,
@@ -151,94 +188,7 @@ export function projectTicketSubmission(
     ...(latest ? { latest } : {}),
     history,
     userGuidanceProvenance: 'session_asserted',
-    ...(binding ? { reviewerSessionId: binding.reviewerSessionId, reviewerHost: binding.reviewerHost } : {}),
-  };
-}
-
-export function prepareTicketSubmissionRecord(input: {
-  ledger: TicketSubmissionLedger;
-  gateway: TicketSubmissionOptionalFields;
-  attemptId: string;
-  sessionId?: string;
-  stepId?: string;
-  ticket: Ticket;
-  pendingItemIds: string[];
-  unsettledMustIds: string[];
-}): { record?: TicketSubmissionRecord; replay?: TicketSubmissionRecord } {
-  const requestDigest = submissionRequestDigest({
-    jobId: input.ledger.jobId,
-    attemptId: input.attemptId,
-    stepId: input.stepId,
-    ticketRound: input.ticket.round,
-    pendingItemIds: input.pendingItemIds,
-    unsettledMustIds: input.unsettledMustIds,
-  });
-  if (input.gateway.clientRequestId) {
-    const prior = input.ledger.byClientRequestId[input.gateway.clientRequestId];
-    if (prior) {
-      // §8.1: clientRequestId idempotency wins over digest/forceResubmit. Even when the payload differs,
-      // the ORIGINAL submission is returned (no new revision, no error).
-      return { replay: prior };
-    }
-  }
-  if (!input.gateway.forceResubmit) {
-    const priorDigest = input.ledger.byDigest[requestDigest];
-    if (priorDigest) return { replay: priorDigest };
-  }
-  const revision = input.ledger.latestRevision + 1;
-  const record: TicketSubmissionRecord = {
-    revision,
-    submissionId: randomUUID(),
-    requestDigest,
-    source: 'worker',
-    userGuidanceProvenance: 'session_asserted',
-    attemptId: input.attemptId,
-    ...(input.sessionId ? { sessionId: input.sessionId } : {}),
-    ...(input.stepId ? { stepId: input.stepId } : {}),
-    ...(input.gateway.clientRequestId ? { clientRequestId: input.gateway.clientRequestId } : {}),
-    ...(input.gateway.guidanceMessageId ? { guidanceMessageId: input.gateway.guidanceMessageId } : {}),
-    ticketRound: input.ticket.round,
-    ticketStatus: input.ticket.status,
-    event: revision > 1 ? 'ticket.resubmitted' : 'ticket.submitted',
-    submittedAt: new Date().toISOString(),
-    pendingItemIds: [...input.pendingItemIds],
-    unsettledMustIds: [...input.unsettledMustIds],
-  };
-  return { record };
-}
-
-export function commitTicketSubmissionRecord(ledger: TicketSubmissionLedger, record: TicketSubmissionRecord): void {
-  ledger.latestRevision = record.revision;
-  ledger.history.push(record);
-  if (record.clientRequestId) ledger.byClientRequestId[record.clientRequestId] = record;
-  ledger.byDigest[record.requestDigest] = record;
-}
-
-export function ensureSubmissionLedger(
-  store: Record<string, TicketSubmissionLedger> | undefined,
-  originSessionId: string,
-  jobId: string,
-): { map: Record<string, TicketSubmissionLedger>; ledger: TicketSubmissionLedger } {
-  const map = store ?? {};
-  const key = ledgerKey(originSessionId, jobId);
-  const ledger = map[key] ?? emptyLedger(originSessionId, jobId);
-  map[key] = ledger;
-  return { map, ledger };
-}
-
-export function submissionFanoutEventKey(jobId: string, revision: number): string {
-  return `submission_update:${jobId}:${revision}`;
-}
-
-/** Strip gateway-only keys from executor ticket params (mark/self_check/submit/show). */
-export function stripGatewayOnlyTicketFields(raw: unknown): Record<string, unknown> {
-  return splitGatewayTicketParams(raw).executionParams;
-}
-
-export function snapshotPendingWork(ticket: Ticket, stepId?: string): { pendingItemIds: string[]; unsettledMustIds: string[] } {
-  return {
-    pendingItemIds: pendingItems(ticket, stepId).map(item => item.id),
-    unsettledMustIds: unsettledMust(ticket, stepId).map(item => item.id),
+    ...(binding ? { reviewerSessionId: binding.reviewerSessionId, reviewerHost: binding.reviewerHost, subscriptionId: binding.subscriptionId } : {}),
   };
 }
 

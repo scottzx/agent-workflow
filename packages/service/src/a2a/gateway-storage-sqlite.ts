@@ -536,7 +536,6 @@ export class SqliteGatewayStorage implements GatewayStorage {
       } catch { /* ignore malformed metadata */ }
       return undefined;
     };
-    const ticketSubmissions = parseRecordMeta('ticket_submissions');
     const reviewerSessionBindings = parseRecordMeta('reviewer_session_bindings');
     return {
       version: version === 1 ? 1 : 2,
@@ -554,7 +553,6 @@ export class SqliteGatewayStorage implements GatewayStorage {
       taskHealth: this.readAllMap('task_health').state,
       sessionAliases: this.readAllMap('session_aliases'),
       ...(sessionOptionPreferences ? { sessionOptionPreferences } : {}),
-      ...(ticketSubmissions ? { ticketSubmissions } : {}),
       ...(reviewerSessionBindings ? { reviewerSessionBindings } : {}),
     };
   }
@@ -697,7 +695,6 @@ export class SqliteGatewayStorage implements GatewayStorage {
       for (const item of pendingFingerprints) item.apply();
       if (state.pptDeliveries?.version !== undefined) setMeta(this.db, 'ppt_deliveries_version', String(state.pptDeliveries.version));
       if (state.sessionOptionPreferences !== undefined) setMeta(this.db, 'session_option_preferences', JSON.stringify(state.sessionOptionPreferences));
-      if (state.ticketSubmissions !== undefined) setMeta(this.db, 'ticket_submissions', JSON.stringify(state.ticketSubmissions));
       if (state.reviewerSessionBindings !== undefined) setMeta(this.db, 'reviewer_session_bindings', JSON.stringify(state.reviewerSessionBindings));
       setMeta(this.db, 'gateway_version', String(state.version));
       this.markLiveWrites();

@@ -371,6 +371,11 @@ export interface SubscriberNotice {
   submissionUpdate?: {
     revision: number; submissionId: string;
     event: 'ticket.submitted' | 'ticket.resubmitted'; ticketRound: number;
+    createdNewVersion: boolean;
+    forced?: boolean;
+    digest?: string;
+    summary?: string;
+    contentPointer?: string;
   };
 }
 
@@ -428,7 +433,7 @@ export function formatSubscriberNotice(notice: SubscriberNotice): string {
     ...(notice.title ? [`任务：${oneLine(notice.title).slice(0, 200)}`] : []),
     `状态：${oneLine(notice.status).slice(0, 80) || 'unknown'}`,
     ...(notice.submissionUpdate
-      ? [`任务单提交（submission_update）：revision ${notice.submissionUpdate.revision} · ${notice.submissionUpdate.event} · submission ${notice.submissionUpdate.submissionId} · round ${notice.submissionUpdate.ticketRound}`]
+      ? [`任务单提交（submission_update）：revision ${notice.submissionUpdate.revision} · ${notice.submissionUpdate.event} · submission ${notice.submissionUpdate.submissionId} · round ${notice.submissionUpdate.ticketRound} · createdNewVersion=${notice.submissionUpdate.createdNewVersion}${notice.submissionUpdate.forced ? ' · forced=true' : ''}${notice.submissionUpdate.digest ? ` · digest=${notice.submissionUpdate.digest.slice(0, 16)}` : ''}${notice.submissionUpdate.summary ? ` · summary=${oneLine(notice.submissionUpdate.summary).slice(0, 160)}` : ''}${notice.submissionUpdate.contentPointer ? ` · contentPointer=${oneLine(notice.submissionUpdate.contentPointer).slice(0, 120)}` : ''}`]
       : []),
     ...(failure ? [failureSummary(failure)] : []),
     ...(notice.caseId ? [`caseId：${notice.caseId}`] : []),
