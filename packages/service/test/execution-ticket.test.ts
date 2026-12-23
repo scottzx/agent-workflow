@@ -244,7 +244,7 @@ test('required self-checks block the first submit until each one is marked, from
   assert.equal(submitted.status, 'ready_for_review');
   assert.deepEqual(submitted.selfChecks?.map(check => [check.id, check.state, check.checkedInRound]), [['A1', 'pass', 1], ['S1', 'na', 1], ['P5', 'pending', undefined]]);
   assert.equal(f.events().at(-1)!.type, 'ticket.submitted');
-  assert.throws(() => f.executor('ticket_self_check', { checkId: 'P5', status: 'pass', note: '交稿后不能再改' }), /ready_for_review/);
+  f.executor('ticket_self_check', { checkId: 'P5', status: 'pass', note: '交稿后仍可打卡以备再次提交' });
 });
 
 test('a self-check marked pass is cross-checked when the same program check fails, including when that item is reopened', () => {

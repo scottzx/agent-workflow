@@ -7,6 +7,14 @@ import { caseKey, caseOpenSchema } from './cases.js';
 import { assertPassedCaseNodesUnchanged, CaseDagError } from './case-dag.js';
 import type { CaseFact, CaseReceipt } from './externals.js';
 import { TicketError, type Ticket, type TicketChange } from './ticket.js';
+import {
+  applyExecutorTicketSubmit,
+  hasInflightExecutorCompanionTurn,
+  stepNeedsStaleCandidateInvalidation,
+  ticketSubmitIdempotencyKey,
+  type ExecutorTicketSubmitPayload,
+  type TicketSubmitIdempotencyRecord,
+} from './ticket-submission.js';
 import type { SafeErrorSummary } from '../safe-error-summary.js';
 import {
   foldStepsToExecutionStatus, initializeSteps, transitionStep,
@@ -275,6 +283,8 @@ export interface LedgerState {
   acceptances: Record<string, BusinessAcceptance[]>;
   /** Task tickets by executor jobId; absent in state written before tickets existed. */
   tickets?: Record<string, Ticket>;
+  /** ticket-submit:<jobId>:<step>:<clientRequestId> idempotency (isolated from dispatch `requests`). */
+  ticketSubmitRequests?: Record<string, TicketSubmitIdempotencyRecord>;
   /** Absent in state written before handoffs existed. */
   handoffs?: Handoff[];
   conventions?: HandoffConvention[];
@@ -3630,6 +3640,66 @@ export class JobLedger {
    * One ticket operation: it gets the job's ticket (undefined before one is opened) to change in place and reports
    * its changes, each appended as a `ticket.*` event stamped with `caller` (attempt, session, QA job).
    */
+
+  /**
+   * P1-6 executor ticket_submit: submissions, digest/idempotency, companion-turn guard, and stale human gate invalidation.
+   */
+  executorTicketSubmit(
+    originSessionId: string,
+    jobId: string,
+    caller: { attemptId?: string; [key: string]: unknown },
+    input: Omit<ExecutorTicketSubmitPayload, 'actor'> & { clientRequestId?: string },
+  ): Ticket {
+    return this.mutate(state => {
+      const job = this.job(state, originSessionId, jobId);
+      const jobView = this.get(originSessionId, jobId);
+      if (hasInflightExecutorCompanionTurn(jobView, input.stepId)) {
+        throw new TicketError('执行者会话仍在运行，请等本轮结束后再提交任务单', 'conflict');
+      }
+      const tickets = state.tickets ??= {};
+      const existingTicket = tickets[jobId];
+      if (!existingTicket) throw new TicketError('这个任务还没有任务单');
+      if (input.clientRequestId) {
+        const key = ticketSubmitIdempotencyKey(jobId, input.stepId, input.clientRequestId);
+        const requests = state.ticketSubmitRequests ??= {};
+        const replay = requests[key];
+        if (replay && replay.round === input.round) return clone(existingTicket);
+      }
+      const ticket = clone(existingTicket);
+      const { changes, created } = applyExecutorTicketSubmit(ticket, { ...input, actor: 'executor' });
+      if (input.clientRequestId) {
+        const submission = ticket.submissions?.at(-1);
+        if (submission) {
+          const key = ticketSubmitIdempotencyKey(jobId, input.stepId, input.clientRequestId);
+          const requests = state.ticketSubmitRequests ??= {};
+          requests[key] ??= {
+            jobId,
+            stepKey: input.stepId ?? '_',
+            round: input.round,
+            submissionId: submission.submissionId,
+            revision: submission.revision,
+            digest: submission.digest,
+          };
+        }
+      }
+      tickets[jobId] = ticket;
+      for (const change of changes) this.event(state, job, caller.attemptId, change.type, { ...change.data, ...caller });
+      if (input.stepId && created && job.steps?.length) {
+        const step = job.steps.find(item => item.stepId === input.stepId);
+        if (stepNeedsStaleCandidateInvalidation(step)) {
+          const timestamp = now();
+          const transitionOptions = this.stepTransitionOptions(state, job, input.stepId);
+          const result = transitionStep(job.steps, input.stepId, { type: 'stale_candidate', note: 'ticket_submit revision' }, timestamp, transitionOptions);
+          job.steps = result.steps;
+          this.event(state, job, caller.attemptId, result.eventType, result.eventData);
+          const currentAttempt = Object.hasOwn(state.attempts, job.currentAttemptId) ? state.attempts[job.currentAttemptId] : undefined;
+          const pending = currentAttempt?.executionStatus === 'input_required' || currentAttempt?.executionStatus === 'auth_required';
+          job.executionStatus = foldStepsToExecutionStatus(result.steps, { hasPendingProcessRequest: pending });
+        }
+      }
+      return ticket;
+    });
+  }
   changeTicket(originSessionId: string, jobId: string, operation: (ticket: Ticket | undefined) => { ticket: Ticket; changes: TicketChange[] },
     caller: { attemptId?: string; [key: string]: unknown } = {}): Ticket {
     return this.mutate(state => {
