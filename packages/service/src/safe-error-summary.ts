@@ -14,6 +14,8 @@ export interface SafeErrorSummary {
   code?: string;
   detailCode?: string;
   origin?: SafeErrorOrigin;
+  /** Optional execution stage hint from structured metadata (whitelisted short id). */
+  stage?: string;
 }
 
 const categories: ReadonlySet<string> = new Set<SafeErrorCategory>([
@@ -60,6 +62,7 @@ export function safeErrorSummary(value: unknown): SafeErrorSummary | undefined {
   const providerCode = optionalIdentifier(record.providerCode);
   const code = optionalIdentifier(record.code);
   const detailCode = optionalIdentifier(record.detailCode);
+  const stage = optionalIdentifier(record.stage);
   const origin = optionalString(record.origin, origins);
   return {
     category: category as SafeErrorCategory,
@@ -69,8 +72,19 @@ export function safeErrorSummary(value: unknown): SafeErrorSummary | undefined {
     ...(providerCode ? { providerCode } : {}),
     ...(code ? { code } : {}),
     ...(detailCode ? { detailCode } : {}),
+    ...(stage ? { stage } : {}),
     ...(origin ? { origin: origin as SafeErrorOrigin } : {}),
   };
+}
+
+/** One-line whitelisted failure digest for notices and ledger summaries (never raw provider text). */
+export function readableErrorDigest(error: SafeErrorSummary): string {
+  const tokens: string[] = [];
+  if (error.code) tokens.push(`code=${error.code}`);
+  if (error.detailCode) tokens.push(`detailCode=${error.detailCode}`);
+  tokens.push(`category=${error.category}`);
+  const message = safeErrorText(error.message) || '远端未提供失败说明';
+  return `失败摘要：${tokens.join(' ')} message=${message}`;
 }
 
 /**
@@ -85,5 +99,7 @@ export function noticeErrorSummary(value: unknown): SafeErrorSummary | undefined
     ...(summary.outcomeUnknown !== undefined ? { outcomeUnknown: summary.outcomeUnknown } : {}),
     ...(summary.providerCode ? { providerCode: summary.providerCode } : {}),
     ...(summary.code ? { code: summary.code } : {}),
+    ...(summary.detailCode ? { detailCode: summary.detailCode } : {}),
+    ...(summary.stage ? { stage: summary.stage } : {}),
   };
 }
