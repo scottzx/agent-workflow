@@ -24,7 +24,7 @@ import { A2AAutomation, automationConfigSchema, createAutomationServer } from '.
 import { sessionHostSchema } from './session-hosts.js';
 import { formatSessionMessageMetadata, messagePreview, isReservedMessageId, RESERVED_MESSAGE_ID_PREFIXES, SessionDelivery, sessionBindSchema, sessionCapabilityDeclareSchema, sessionCapabilityGetSchema, sessionOriginSchema, sessionSendSchema, sessionMessageSchema, sessionResolveSchema, sessionHostMigrateSchema } from './session-delivery.js';
 import { messageCorrelationSchema, normalizeCorrelation, SESSION_DELIVERY_MODES, type MessageCorrelation } from './session-hosts.js';
-import { artifactLinks, attemptFailureNoticeResult, formatNotice, formatNoticeSummary, formatProcessRequestNotice, formatProcessRequestSummary, formatSubscriberNotice, formatSubscriberNoticeSummary, formatTodoSnapshotBlock, type RemoteAgentNotice, type SubscriberNotice } from './notices.js';
+import { artifactLinks, attemptFailureNoticeResult, buildAttemptFailureContext, formatNotice, formatNoticeSummary, formatProcessRequestNotice, formatProcessRequestSummary, formatSubscriberNotice, formatSubscriberNoticeSummary, formatTodoSnapshotBlock, type RemoteAgentNotice, type SubscriberNotice } from './notices.js';
 import { materializeSubscription, notificationListSchema, notificationSubscribeSchema, notificationSubscriptionSchema, notificationUnsubscribeSchema, notifySubscriptionInputSchema, subscriberMessageId, subscriberTargetKey, type NotificationSubscription, type NotifySubscriptionInput } from './notifications.js';
 import { a2aModelCatalogSchema } from './model-catalog.js';
 import { a2aPreflightInputSchema, a2aPreflightRequirementsSchema, a2aPreflightReportSchema, validateReadOnlyPaths } from './preflight.js';
@@ -5947,11 +5947,7 @@ export class RemoteAgentGateway {
         ...(usage.sampledAt !== undefined ? { sampledAt: usage.sampledAt } : {}),
       }
       : undefined;
-    const bodyText = resultText(task);
-    const resultSummary = failure
-      ? (bodyText && bodyText !== failure.message && bodyText !== 'ACP execution failed.'
-        ? `${readableErrorDigest(failure)}\n${bodyText}` : readableErrorDigest(failure))
-      : bodyText;
+    const resultSummary = failure ? readableErrorDigest(failure) : resultText(task);
     return { executionStatus: this.standardState(state), providerState: state,
       resultSummary, artifactLinks: artifactLinks(task),
       resultArtifacts: metadata?.artifacts ?? [], ...(metadata?.recordPath ? { structuredResultRef: metadata.recordPath } : {}),
@@ -6092,26 +6088,52 @@ export class RemoteAgentGateway {
    * non-terminal (for example a blocked step folding to `input_required`). Orthogonal to the single
    * whole-job terminal notice; deduped by `['attempt-failed', sourceId, jobId, attemptId]`.
    */
-  private emitAttemptFailedNoticeIfNeeded(job: Job, task: Task, options: { enqueue?: boolean } = {}): { notice: RemoteAgentNotice; deliveryId: string } | undefined {
-    if (!job.ledgerJobId || !job.attemptId || !this.stepJobIncomplete(job)) return undefined;
+  private ledgerJobEligibleForAttemptFailedNotice(originSessionId: string, jobId: string): ReturnType<JobLedger['get']> | undefined {
     let view: ReturnType<JobLedger['get']>;
-    try { view = this.ledger.get(job.originSessionId, job.ledgerJobId); } catch { return undefined; }
-    if (ledgerTerminalStatuses.has(view.executionStatus)) return undefined;
-    const attempt = view.attempts.find(item => item.attemptId === job.attemptId);
-    if (!attempt || !['failed', 'rejected'].includes(attempt.executionStatus)) return undefined;
-    const noticeId = createHash('sha256').update(JSON.stringify(['attempt-failed', this.ledger.sourceId, job.ledgerJobId, job.attemptId])).digest('hex');
-    if (this.state.notices.some(record => record.notice.noticeId === noticeId)) return undefined;
-    const failure = failureOf(task) ?? noticeErrorSummary(attempt.error);
-    const step = view.steps?.find(item => item.stepId === view.currentStepId)
-      ?? view.steps?.find(item => item.status === 'blocked' || item.status === 'running');
-    const attemptFailure = {
-      jobId: job.ledgerJobId, attemptId: job.attemptId,
-      ...(step?.stepId ? { stepId: step.stepId } : {}),
-      ...(step?.blockedReason ? { blockedReason: step.blockedReason } : {}),
+    try { view = this.ledger.get(originSessionId, jobId); } catch { return undefined; }
+    if (!view.steps?.length || ledgerTerminalStatuses.has(view.executionStatus)) return undefined;
+    const stub: Job = {
+      remote: '', originSessionId, taskId: '', contextId: '', cwd: '', task: {}, checkedAt: '',
+      ledgerJobId: jobId, attemptId: view.currentAttemptId,
     };
+    if (!this.stepJobIncomplete(stub)) return undefined;
+    return view;
+  }
+  private failureSummaryForAttempt(attempt: LedgerAttempt, task?: Task): SafeErrorSummary | undefined {
+    if (task) {
+      const fromTask = failureOf(task);
+      if (fromTask) return fromTask;
+    }
+    const structured = noticeErrorSummary(attempt.error);
+    if (structured) return structured;
+    const diagnostic = safeErrorText(attempt.diagnostic);
+    if (!diagnostic) return undefined;
+    return { category: 'unknown', message: diagnostic, retryable: false };
+  }
+  /**
+    * Emit one attempt-failed owner notice for a ledger attempt id. Does not require a wrapper row
+    * (companion `knownNotSubmitted` failures never create one).
+    */
+  private emitAttemptFailedNoticeForAttempt(originSessionId: string, jobId: string, attemptId: string,
+    task: Task | undefined, options: { enqueue?: boolean } = {}): { notice: RemoteAgentNotice; deliveryId: string } | undefined {
+    const view = this.ledgerJobEligibleForAttemptFailedNotice(originSessionId, jobId);
+    if (!view) return undefined;
+    const attempt = view.attempts.find(item => item.attemptId === attemptId);
+    if (!attempt || !['failed', 'rejected'].includes(attempt.executionStatus)) return undefined;
+    const noticeId = createHash('sha256').update(JSON.stringify(['attempt-failed', this.ledger.sourceId, jobId, attemptId])).digest('hex');
+    if (this.state.notices.some(record => record.notice.noticeId === noticeId)) return undefined;
+    const failure = this.failureSummaryForAttempt(attempt, task);
+    const context = buildAttemptFailureContext(view, attempt);
+    const attemptFailure = { jobId, attemptId, ...context };
+    const wrapper = this.state.jobs.find(item => item.ledgerJobId === jobId && item.attemptId === attemptId);
+    const snap = attempt.targetSnapshot;
     const notice: RemoteAgentNotice = {
-      noticeId, originSessionId: job.originSessionId, remote: job.remote, taskId: job.taskId, contextId: job.contextId,
-      cwd: job.cwd, ...(job.agentPreset ? { agentPreset: job.agentPreset } : {}),
+      noticeId, originSessionId,
+      remote: wrapper?.remote ?? String(snap?.remote ?? ''),
+      taskId: wrapper?.taskId ?? attempt.backendRunRef?.taskId ?? '',
+      contextId: wrapper?.contextId ?? attempt.backendRunRef?.contextId ?? '',
+      cwd: wrapper?.cwd ?? String(snap?.cwd ?? ''),
+      ...(wrapper?.agentPreset ? { agentPreset: wrapper.agentPreset } : {}),
       ...(view.title ? { title: view.title } : {}),
       state: 'TASK_STATE_FAILED',
       result: attemptFailureNoticeResult({ ...attemptFailure, ...(failure ? { failure } : {}) }),
@@ -6120,15 +6142,18 @@ export class RemoteAgentGateway {
       createdAt: new Date().toISOString(),
     };
     const deliveryId = `a2a-notice:${noticeId}`;
-    const ownerBound = this.sessions.hasBinding(job.originSessionId);
-    this.state.notices.push({ ...(ownerBound ? { sessionDeliveryId: deliveryId } : (job.notificationTarget ? { target: job.notificationTarget } : {})), notice });
-    if (ownerBound) this.ledger.recordAsyncTodoOwnerWake(job.originSessionId, new Date(this.now()).toISOString());
+    const ownerBound = this.sessions.hasBinding(originSessionId);
+    this.state.notices.push({
+      ...(ownerBound ? { sessionDeliveryId: deliveryId } : (wrapper?.notificationTarget ? { target: wrapper.notificationTarget } : {})),
+      notice,
+    });
+    if (ownerBound) this.ledger.recordAsyncTodoOwnerWake(originSessionId, new Date(this.now()).toISOString());
     this.save();
     const enqueue = options.enqueue !== false;
     if (enqueue && this.sessions.healthy && ownerBound) {
       try {
-        if (!this.sessions.hasDelivery(job.originSessionId, deliveryId)) {
-          this.sessions.enqueue({ originSessionId: job.originSessionId, messageId: deliveryId,
+        if (!this.sessions.hasDelivery(originSessionId, deliveryId)) {
+          this.sessions.enqueue({ originSessionId, messageId: deliveryId,
             notice: { form: 'notice', summary: formatNoticeSummary(notice) }, text: formatNotice(notice) });
         }
       } catch { /* durable notice remains; reconcile() backfills */ }
@@ -6136,14 +6161,20 @@ export class RemoteAgentGateway {
     }
     return ownerBound ? { notice, deliveryId } : undefined;
   }
-  /** Reconcile backfill: locate the current wrapper job for a ledger job and emit attempt-failed once. */
+  private emitAttemptFailedNoticeIfNeeded(job: Job, task: Task, options: { enqueue?: boolean } = {}): { notice: RemoteAgentNotice; deliveryId: string } | undefined {
+    if (!job.ledgerJobId || !job.attemptId) return undefined;
+    return this.emitAttemptFailedNoticeForAttempt(job.originSessionId, job.ledgerJobId, job.attemptId, task, options);
+  }
+  /** Scan ledger attempts (including those without wrapper jobs) and emit attempt-failed once each. */
   private emitAttemptFailedNoticeForLedgerJob(originSessionId: string, jobId: string): void {
-    let view: ReturnType<JobLedger['get']>;
-    try { view = this.ledger.get(originSessionId, jobId); } catch { return; }
-    const wrapper = this.state.jobs.find(item => item.ledgerJobId === jobId && item.attemptId === view.currentAttemptId)
-      ?? this.state.jobs.find(item => item.ledgerJobId === jobId && item.originSessionId === originSessionId);
-    if (!wrapper) return;
-    this.emitAttemptFailedNoticeIfNeeded(wrapper, Task.fromJSON(wrapper.task));
+    const view = this.ledgerJobEligibleForAttemptFailedNotice(originSessionId, jobId);
+    if (!view) return;
+    for (const attempt of view.attempts) {
+      if (!['failed', 'rejected'].includes(attempt.executionStatus)) continue;
+      const wrapper = this.state.jobs.find(item => item.ledgerJobId === jobId && item.attemptId === attempt.attemptId);
+      const task = wrapper ? Task.fromJSON(wrapper.task) : undefined;
+      this.emitAttemptFailedNoticeForAttempt(originSessionId, jobId, attempt.attemptId, task);
+    }
   }
   /**
    * Emit the integer-job terminal notice for a multi-step job EXACTLY ONCE (deterministic noticeId dedupe),
@@ -6453,6 +6484,14 @@ export class RemoteAgentGateway {
     }
     if (converged.length) {
       try { this.flush(); } catch { /* storage unavailable: the ledger write is durable, retry on the next tick */ }
+      const jobs = this.ledger.readonlyState().jobs;
+      for (const attemptId of converged) {
+        try {
+          const attempt = this.ledger.getAttempt(attemptId);
+          const job = jobs[attempt.jobId];
+          if (job) this.emitAttemptFailedNoticeForLedgerJob(job.originSessionId, job.jobId);
+        } catch { /* best-effort owner wake after convergence */ }
+      }
     }
     return { converged: converged.length, attemptIds: converged };
   }

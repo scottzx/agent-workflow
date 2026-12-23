@@ -11,8 +11,8 @@ import test from 'node:test';
 import { Task } from '@a2a-js/sdk';
 import { JobLedger } from '../src/execution/ledger.js';
 import { RemoteAgentGateway } from '../src/a2a/gateway.js';
-import { formatNotice, formatNoticeSummary } from '../src/a2a/notices.js';
-import { readableErrorDigest } from '../src/safe-error-summary.js';
+import { attemptFailureNoticeResult, formatNotice, formatNoticeSummary } from '../src/a2a/notices.js';
+import { readableErrorDigest, safeErrorSummary } from '../src/safe-error-summary.js';
 import { advanceStepJob, prepareStepWorkflow, type StepDriverAdapter, type StepRoleTurnResult } from '../src/execution/step-driver.js';
 import type { StepWorkflow } from '../src/rsi/engine.js';
 
@@ -31,8 +31,14 @@ function gatewayFixture(t: { after: (fn: () => unknown) => void }) {
   return { gateway, dir };
 }
 
-function seedStepJob(ledger: JobLedger): { jobId: string; attemptId: string } {
-  const wf: StepWorkflow = { schemaVersion: 2, steps: [{ id: 's1', title: 'S1', gates: { humanGate: false } }] };
+function seedStepJob(ledger: JobLedger, steps = 1): { jobId: string; attemptId: string } {
+  const wf: StepWorkflow = {
+    schemaVersion: 2,
+    steps: Array.from({ length: steps }, (_, i) => ({
+      id: `s${i + 1}`, title: `S${i + 1}`, ...(i > 0 ? { dependsOn: [`s${i}`] } : {}),
+      gates: { humanGate: false },
+    })),
+  };
   const plan = prepareStepWorkflow({ stepWorkflow: wf });
   const prepared = ledger.prepare({
     originSessionId: ORIGIN, targetSnapshot: { targetId: 'host:host' }, input: {},
@@ -42,11 +48,11 @@ function seedStepJob(ledger: JobLedger): { jobId: string; attemptId: string } {
   return { jobId: prepared.job.jobId, attemptId: prepared.attempt.attemptId };
 }
 
-function failedTask(fixture: typeof FIXTURE, overrides: Record<string, unknown> = {}) {
+function failedTask(errorMeta: unknown) {
   return Task.fromJSON({
     id: 'task-fast-fail', contextId: 'ctx-fast-fail',
     status: { state: 'TASK_STATE_FAILED', timestamp: '2026-03-23T07:27:00.716Z', message: { parts: [{ text: 'ACP execution failed.' }] } },
-    metadata: { '1agents': { error: fixture.structuredError, ...(overrides.errorMeta ? { error: overrides.errorMeta } : {}) } },
+    metadata: { '1agents': { error: errorMeta } },
   });
 }
 
@@ -54,73 +60,105 @@ function attemptFailedNoticeId(gateway: RemoteAgentGateway, jobId: string, attem
   return createHash('sha256').update(JSON.stringify(['attempt-failed', gateway.ledger.sourceId, jobId, attemptId])).digest('hex');
 }
 
-test('readable error digest carries whitelisted code/detailCode/category/stage', () => {
+type GwInternals = {
+  state: { jobs: Array<Record<string, unknown>>; notices: Array<{ notice: Record<string, unknown> & { result?: string } }> };
+  update: (job: unknown, task: Task) => void;
+  emitStepJobTerminalNoticeIfReady: (origin: string, jobId: string) => void;
+  emitAttemptFailedNoticeForLedgerJob: (origin: string, jobId: string) => void;
+};
+
+test('readable error digest uses whitelisted code/detailCode/category only', () => {
   const digest = readableErrorDigest({
     category: 'unknown', message: 'ACP execution failed.', retryable: false,
-    code: 'ACP_DISPATCH_FAILED', detailCode: 'SESSION_LOST', stage: 'executor_turn',
+    code: 'ACP_DISPATCH_FAILED', detailCode: 'SESSION_LOST',
   });
   assert.match(digest, /code=ACP_DISPATCH_FAILED/);
   assert.match(digest, /detailCode=SESSION_LOST/);
   assert.match(digest, /category=unknown/);
-  assert.match(digest, /stage=executor_turn/);
   assert.match(digest, /message=ACP execution failed\./);
+  assert.ok(!digest.includes('stage='));
 });
 
-test('golden c67c61c3 fixture expects input_required job with failed attempt and one attempt-failed notice', async t => {
+test('resultSummary for failures does not concatenate raw provider body text', async t => {
+  const { gateway } = gatewayFixture(t);
+  const task = Task.fromJSON({
+    id: 't', contextId: 'c',
+    status: { state: 'TASK_STATE_FAILED', message: { parts: [{ text: 'RAW_TASK_BODY_SHOULD_NOT_APPEAR' }] } },
+    metadata: { '1agents': { error: FIXTURE.structuredError } },
+  });
+  const obs = (gateway as unknown as { resultObservation: (task: Task) => { resultSummary?: string } }).resultObservation(task);
+  assert.match(obs.resultSummary ?? '', /ACP execution failed\./);
+  assert.ok(!obs.resultSummary?.includes('RAW_TASK_BODY_SHOULD_NOT_APPEAR'));
+});
+
+test('wrapper update and reconcile emit identical attempt-failed bodies', async t => {
   const { gateway } = gatewayFixture(t);
   await gateway.reconcile();
-  const anyGw = gateway as unknown as {
-    state: { jobs: Array<Record<string, unknown>>; notices: Array<{ notice: Record<string, unknown> }> };
-    update: (job: unknown, task: Task) => void;
-    emitStepJobTerminalNoticeIfReady: (origin: string, jobId: string) => void;
-  };
+  const anyGw = gateway as unknown as GwInternals;
   const ledger = gateway.ledger;
   const { jobId, attemptId } = seedStepJob(ledger);
-  assert.equal(FIXTURE.jobId, 'c67c61c3-f0e0-484e-aefc-9b2bce02c900');
-  assert.equal(FIXTURE.attemptId, '37fd7d1e-cf0e-4f8f-a2ee-b0236f7660d8');
-
   ledger.markDispatching(attemptId);
   ledger.accept(attemptId, { provider: 'a2a', remote: 'host', taskId: 'task-fast-fail', contextId: 'ctx-fast-fail' });
-
-  const task = failedTask(FIXTURE);
+  ledger.observe(attemptId, { executionStatus: 'failed', error: FIXTURE.structuredError });
+  ledger.transitionJobStep(ORIGIN, jobId, 's1', { type: 'session_lost', role: 'executor', detail: 'ACP execution failed.' });
   const wrapper: Record<string, unknown> = {
     remote: 'host', originSessionId: ORIGIN, taskId: 'task-fast-fail', contextId: 'ctx-fast-fail', cwd: '/tmp/work',
     task: Task.toJSON(Task.fromJSON({ id: 'task-fast-fail', contextId: 'ctx-fast-fail', status: { state: 'TASK_STATE_WORKING' } })),
-    checkedAt: new Date().toISOString(), ledgerJobId: jobId, attemptId, awaitingOptions: true,
+    checkedAt: new Date().toISOString(), ledgerJobId: jobId, attemptId,
   };
   anyGw.state.jobs.push(wrapper);
-  anyGw.update(wrapper, task);
+  anyGw.update(wrapper, failedTask(FIXTURE.structuredError));
+  const fromUpdate = anyGw.state.notices[0]!.notice.result as string;
+  assert.equal(anyGw.state.notices.length, 1);
+  anyGw.state.notices.length = 0;
+  anyGw.emitAttemptFailedNoticeForLedgerJob(ORIGIN, jobId);
+  const fromReconcile = anyGw.state.notices[0]!.notice.result as string;
+  assert.equal(fromUpdate, fromReconcile);
+  assert.match(fromUpdate, /jobExecutionStatus=input_required/);
+  assert.match(fromUpdate, /stepStatus=blocked/);
+  assert.match(fromUpdate, /blockedReason=session_lost/);
+});
 
-  assert.equal(ledger.get(ORIGIN, jobId).executionStatus, 'working', 'step still running before session_lost');
-  ledger.transitionJobStep(ORIGIN, jobId, 's1', { type: 'session_lost', role: 'executor', detail: 'ACP execution failed.' });
+test('knownNotSubmitted failed attempt without wrapper still emits attempt-failed on reconcile scan', async t => {
+  const { gateway } = gatewayFixture(t);
+  await gateway.reconcile();
+  const anyGw = gateway as unknown as GwInternals;
+  const ledger = gateway.ledger;
+  const { jobId, attemptId } = seedStepJob(ledger);
+  ledger.markDispatching(attemptId);
+  ledger.knownNotSubmitted(attemptId, { executionStatus: 'failed', diagnostic: FIXTURE.dispatchDiagnostic });
+  ledger.transitionJobStep(ORIGIN, jobId, 's1', { type: 'session_lost', role: 'executor', detail: FIXTURE.dispatchDiagnostic });
   assert.equal(ledger.get(ORIGIN, jobId).executionStatus, 'input_required');
-  assert.equal(ledger.getAttempt(attemptId).executionStatus, 'failed');
+  assert.equal(anyGw.state.jobs.length, 0, 'no companion wrapper row');
 
-  assert.equal(anyGw.state.notices.length, 1, 'one attempt-failed owner notice');
+  anyGw.emitAttemptFailedNoticeForLedgerJob(ORIGIN, jobId);
+  assert.equal(anyGw.state.notices.length, 1);
   const notice = anyGw.state.notices[0]!.notice;
   assert.equal(notice.noticeId, attemptFailedNoticeId(gateway, jobId, attemptId));
-  assert.ok(notice.attemptFailure);
-  assert.equal((notice.attemptFailure as { jobId: string }).jobId, jobId);
-  assert.equal((notice.attemptFailure as { attemptId: string }).attemptId, attemptId);
+  assert.match(notice.result as string, /ECONNREFUSED companion dispatch/);
+});
 
-  const text = formatNotice(notice as never);
-  assert.match(text, /jobId=/);
-  assert.match(text, /attemptId=/);
-  assert.match(text, /detailCode=SESSION_LOST/);
-
+test('terminal ledger job emits terminal notice only, not attempt-failed', async t => {
+  const { gateway } = gatewayFixture(t);
+  await gateway.reconcile();
+  const anyGw = gateway as unknown as GwInternals;
+  const ledger = gateway.ledger;
+  const { jobId, attemptId } = seedStepJob(ledger);
+  ledger.markDispatching(attemptId);
+  ledger.knownNotSubmitted(attemptId, { executionStatus: 'failed', diagnostic: 'failed before wrapper' });
+  ledger.transitionJobStep(ORIGIN, jobId, 's1', { type: 'cancel', note: '用户取消' });
+  assert.equal(ledger.get(ORIGIN, jobId).executionStatus, 'canceled');
+  anyGw.emitAttemptFailedNoticeForLedgerJob(ORIGIN, jobId);
+  assert.equal(anyGw.state.notices.length, 0);
   anyGw.emitStepJobTerminalNoticeIfReady(ORIGIN, jobId);
-  assert.equal(anyGw.state.notices.length, 1, 'no whole-job terminal notice while job is input_required');
-
-  anyGw.update(wrapper, task);
-  assert.equal(anyGw.state.notices.length, 1, 'deduped by attempt-failed noticeId');
-
-  assert.equal((wrapper as { awaitingOptions?: boolean }).awaitingOptions, false, 'awaitingOptions cleared on fast failure');
+  assert.equal(anyGw.state.notices.length, 1);
+  assert.equal(anyGw.state.notices[0]!.notice.state, 'TASK_STATE_CANCELED');
 });
 
 test('cancel after attempt-failed does not duplicate attempt-failed notice', async t => {
   const { gateway } = gatewayFixture(t);
   await gateway.reconcile();
-  const anyGw = gateway as unknown as { state: { jobs: Array<Record<string, unknown>>; notices: unknown[] }; update: (job: unknown, task: Task) => void };
+  const anyGw = gateway as unknown as GwInternals;
   const ledger = gateway.ledger;
   const { jobId, attemptId } = seedStepJob(ledger);
   ledger.markDispatching(attemptId);
@@ -131,15 +169,15 @@ test('cancel after attempt-failed does not duplicate attempt-failed notice', asy
     checkedAt: new Date().toISOString(), ledgerJobId: jobId, attemptId,
   };
   anyGw.state.jobs.push(wrapper);
-  anyGw.update(wrapper, failedTask(FIXTURE));
+  anyGw.update(wrapper, failedTask(FIXTURE.structuredError));
   ledger.transitionJobStep(ORIGIN, jobId, 's1', { type: 'session_lost', role: 'executor', detail: 'ACP execution failed.' });
   assert.equal(anyGw.state.notices.length, 1);
 
   ledger.transitionJobStep(ORIGIN, jobId, 's1', { type: 'cancel', note: '用户取消' });
-  (gateway as unknown as { emitStepJobTerminalNoticeIfReady: (o: string, j: string) => void }).emitStepJobTerminalNoticeIfReady(ORIGIN, jobId);
+  anyGw.emitStepJobTerminalNoticeIfReady(ORIGIN, jobId);
   assert.equal(anyGw.state.notices.length, 2, 'one cancel terminal notice only');
-  const ids = anyGw.state.notices.map(row => (row as { notice: { noticeId: string } }).notice.noticeId);
-  assert.equal(new Set(ids).size, 2, 'attempt-failed not duplicated on cancel');
+  const ids = anyGw.state.notices.map(row => row.notice.noticeId as string);
+  assert.equal(new Set(ids).size, 2);
 });
 
 test('successful multi-step completion emits no attempt-failed notice', async t => {
@@ -162,7 +200,7 @@ test('successful multi-step completion emits no attempt-failed notice', async t 
 test('bound owner receives collapsed attempt-failed summary', async t => {
   const { gateway } = gatewayFixture(t);
   await gateway.invoke('session_bind', { originSessionId: ORIGIN, host: 'dsh', sessionId: 'owner-bind' });
-  const anyGw = gateway as unknown as { state: { jobs: Array<Record<string, unknown>>; notices: unknown[] }; update: (job: unknown, task: Task) => void };
+  const anyGw = gateway as unknown as GwInternals & { update: (job: unknown, task: Task) => void };
   const ledger = gateway.ledger;
   const { jobId, attemptId } = seedStepJob(ledger);
   ledger.markDispatching(attemptId);
@@ -173,7 +211,12 @@ test('bound owner receives collapsed attempt-failed summary', async t => {
     checkedAt: new Date().toISOString(), ledgerJobId: jobId, attemptId,
   };
   anyGw.state.jobs.push(wrapper);
-  anyGw.update(wrapper, failedTask(FIXTURE));
-  const notice = (anyGw.state.notices[0] as { notice: Parameters<typeof formatNoticeSummary>[0] }).notice;
+  anyGw.update(wrapper, failedTask(FIXTURE.structuredError));
+  const notice = anyGw.state.notices[0]!.notice as unknown as Parameters<typeof formatNoticeSummary>[0];
   assert.match(formatNoticeSummary(notice), /执行轮次失败/);
+  const body = attemptFailureNoticeResult({
+    jobId, attemptId, jobExecutionStatus: 'input_required', stepId: 's1', stepStatus: 'blocked', blockedReason: 'session_lost',
+    failure: safeErrorSummary(FIXTURE.structuredError),
+  });
+  assert.match(body, /非整单终态失败/);
 });

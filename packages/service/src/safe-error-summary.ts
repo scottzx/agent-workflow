@@ -83,7 +83,6 @@ export function readableErrorDigest(error: SafeErrorSummary): string {
   if (error.code) tokens.push(`code=${error.code}`);
   if (error.detailCode) tokens.push(`detailCode=${error.detailCode}`);
   tokens.push(`category=${error.category}`);
-  if (error.stage) tokens.push(`stage=${error.stage}`);
   const message = safeErrorText(error.message) || '远端未提供失败说明';
   return `失败摘要：${tokens.join(' ')} message=${message}`;
 }
