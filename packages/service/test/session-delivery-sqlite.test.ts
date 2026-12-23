@@ -822,3 +822,85 @@ test('SQLite: one-time import from session-delivery.json preserves hostMigration
   t.after(() => reopened.close());
   assert.deepEqual((reopened as any).store.listHostMigrations(), [migration]);
 });
+
+test('SQLite + JSON P2-1: O(1) lookup maps stay exact across upsert/insert/delete, rollback, monotonic ord, and restart', async t => {
+  // (a) SQLite: monotonic ord within one transaction + rollback zero-drift for binding/delivery/target maps.
+  {
+    const root = await makeRoot(t);
+    const real = openGatewaySqlite(dbPathOf(root));
+    const failing = new FailingDb(real);
+    const sessions = new SessionDelivery(root, hostsFor('http://127.0.0.1:9'), { storageBackend: 'sqlite', db: failing as unknown as GatewaySqliteDatabase });
+    t.after(() => real.close());
+    t.after(() => sessions.close());
+
+    const store = storeOf(sessions) as unknown as {
+      findBinding(origin: string): { originSessionId: string; sessionId: string; capabilities?: { pm?: boolean } } | undefined;
+      findDelivery(origin: string, messageId: string): { messageId: string; status: string } | undefined;
+      findTargetDelivery(targetKey: string, messageId: string): { messageId: string; status: string } | undefined;
+      upsertBinding(binding: unknown): void;
+      deleteDelivery(origin: string, messageId: string): boolean;
+      deleteTargetDelivery(targetKey: string, messageId: string): boolean;
+      transaction<T>(fn: () => T): T;
+    };
+
+    // Two new bindings inserted inside ONE transaction must receive strictly distinct monotonic ords.
+    store.transaction(() => {
+      sessions.bind({ originSessionId: 'o1', host: 'dsh', sessionId: 's1' });
+      sessions.bind({ originSessionId: 'o2', host: 'dsh', sessionId: 's2' });
+    });
+    const ords = real.all('SELECT origin_session_id, ord FROM session_bindings ORDER BY ord').map(r => [r.origin_session_id, Number(r.ord)]);
+    assert.deepEqual(ords, [['o1', 0], ['o2', 1]]);
+    assert.equal(store.findBinding('o1')?.sessionId, 's1');
+    assert.equal(store.findBinding('o2')?.sessionId, 's2');
+    assert.equal(store.findBinding('missing'), undefined);
+
+    sessions.enqueue({ originSessionId: 'o1', messageId: 'm1', text: 'hello' });
+    sessions.enqueueTarget({ targetKey: 'sub:o1', host: 'dsh', sessionId: 's1', messageId: 't1', text: 'sub-hello' });
+    assert.equal(store.findDelivery('o1', 'm1')?.messageId, 'm1');
+    assert.equal(store.findTargetDelivery('sub:o1', 't1')?.messageId, 't1');
+
+    // Roll back a composite transaction that updates a binding, inserts a new binding, and deletes a delivery.
+    assert.throws(() => store.transaction(() => {
+      sessions.declareCapabilities({ originSessionId: 'o1', host: 'dsh', sessionId: 's1', capabilities: { pm: true, resident: false, homeCwd: root } });
+      sessions.bind({ originSessionId: 'o3', host: 'dsh', sessionId: 's3' });
+      store.deleteDelivery('o1', 'm1');
+      assert.equal(store.findBinding('o1')?.capabilities?.pm, true);
+      assert.equal(store.findBinding('o3')?.sessionId, 's3');
+      assert.equal(store.findDelivery('o1', 'm1'), undefined);
+      throw new Error('force-rollback');
+    }), /force-rollback/);
+
+    // Every map must be restored to pre-transaction state with zero drift.
+    assert.equal(store.findBinding('o1')?.capabilities, undefined);
+    assert.equal(store.findBinding('o3'), undefined);
+    assert.equal(store.findDelivery('o1', 'm1')?.messageId, 'm1');
+    assert.deepEqual(sessions.summary(), fullScan(dbPathOf(root)));
+  }
+
+  // (b) JSON backend: transaction rollback rebuilds lookup maps to point at the restored live objects.
+  {
+    const root = await makeRoot(t);
+    const sessions = new SessionDelivery(root, hostsFor('http://127.0.0.1:9'), { storageBackend: 'json' });
+    t.after(() => sessions.close());
+    sessions.bind({ originSessionId: 'o-json', host: 'dsh', sessionId: 's-json' });
+    sessions.enqueue({ originSessionId: 'o-json', messageId: 'm-json', text: 'keep' });
+    const store = storeOf(sessions) as unknown as {
+      findBinding(origin: string): { originSessionId: string; capabilities?: { pm?: boolean } } | undefined;
+      findDelivery(origin: string, messageId: string): { messageId: string } | undefined;
+      loadBindings(): Array<{ originSessionId: string }>;
+      listActiveDeliveries(): Array<{ messageId: string }>;
+      transaction<T>(fn: () => T): T;
+    };
+    assert.throws(() => store.transaction(() => {
+      sessions.declareCapabilities({ originSessionId: 'o-json', host: 'dsh', sessionId: 's-json', capabilities: { pm: true, resident: false, homeCwd: root } });
+      sessions.enqueue({ originSessionId: 'o-json', messageId: 'm-temp', text: 'temp' });
+      throw new Error('json-rollback');
+    }), /json-rollback/);
+
+    assert.equal(store.findBinding('o-json')?.capabilities, undefined);
+    assert.equal(store.findDelivery('o-json', 'm-temp'), undefined);
+    // Reference equality: maps must point at the live restored state array elements, not stale clones.
+    assert.equal(store.findBinding('o-json'), store.loadBindings()[0]);
+    assert.equal(store.findDelivery('o-json', 'm-json'), store.listActiveDeliveries()[0]);
+  }
+});

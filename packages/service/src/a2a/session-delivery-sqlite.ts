@@ -82,6 +82,10 @@ export class SqliteSessionDeliveryStore implements SessionDeliveryStore {
   private closed = false;
 
   private bindingCount = 0;
+  private nextBindingOrd = 0;
+  private readonly bindingByOrigin = new Map<string, StoredBinding>();
+  private readonly deliveryByKey = new Map<string, Delivery>();
+  private readonly targetDeliveryByKey = new Map<string, TargetDelivery>();
   private readonly deliveryStatusByKey = new Map<string, SessionDeliveryStatus>();
   private readonly targetStatusByKey = new Map<string, SessionDeliveryStatus>();
   private readonly deliveryCounts = emptyCounts();
@@ -219,23 +223,31 @@ export class SqliteSessionDeliveryStore implements SessionDeliveryStore {
     });
   }
 
-  /** Build the O(1) counters and status maps once from the retained state (a single startup scan). */
+  /** Build the O(1) counters, lookup maps, and monotonic binding ord cursor once from the retained state. */
   private buildCounters(): void {
     this.bindingCount = this.state.bindings.length;
+    this.bindingByOrigin.clear();
+    for (const binding of this.state.bindings) this.bindingByOrigin.set(binding.originSessionId, binding);
+    const maxOrdRow = this.db.get('SELECT COALESCE(MAX(ord), -1) AS m FROM session_bindings');
+    this.nextBindingOrd = Math.max(this.state.bindings.length, Number((maxOrdRow?.m as number | bigint | undefined) ?? -1) + 1);
 
     Object.assign(this.deliveryCounts, emptyCounts());
+    this.deliveryByKey.clear();
     this.deliveryStatusByKey.clear(); this.deliveryBlocked.clear(); this.blockedOrigins.clear();
     for (const delivery of this.state.deliveries) {
       const key = deliveryKey(delivery.originSessionId, delivery.messageId);
+      this.deliveryByKey.set(key, delivery);
       this.deliveryCounts.total += 1; this.deliveryCounts[delivery.status] += 1;
       this.deliveryStatusByKey.set(key, delivery.status);
       applyBlocked(this.deliveryBlocked, this.blockedOrigins, delivery.originSessionId, delivery.status, 1);
     }
 
     Object.assign(this.targetCounts, emptyCounts());
+    this.targetDeliveryByKey.clear();
     this.targetStatusByKey.clear(); this.targetBlocked.clear(); this.blockedTargets.clear();
     for (const delivery of this.state.targetDeliveries) {
       const key = targetKey(delivery.targetKey, delivery.messageId);
+      this.targetDeliveryByKey.set(key, delivery);
       this.targetCounts.total += 1; this.targetCounts[delivery.status] += 1;
       this.targetStatusByKey.set(key, delivery.status);
       applyBlocked(this.targetBlocked, this.blockedTargets, delivery.targetKey, delivery.status, 1);
@@ -285,17 +297,38 @@ export class SqliteSessionDeliveryStore implements SessionDeliveryStore {
     statusByKey.set(key, status);
   }
 
+  /** Update an in-memory lookup map now (visible to later reads in the same tx), undoing it on rollback. */
+  private noteMapSet<V>(map: Map<string, V>, key: string, value: V): void {
+    if (this.txFrames.length) {
+      const had = map.has(key);
+      const previous = map.get(key);
+      this.recordUndo(() => { if (had) map.set(key, previous!); else map.delete(key); });
+    }
+    map.set(key, value);
+  }
+
+  /** Delete from an in-memory lookup map now (visible to later reads in the same tx), undoing it on rollback. */
+  private noteMapDelete<V>(map: Map<string, V>, key: string): void {
+    if (this.txFrames.length) {
+      const had = map.has(key);
+      const previous = map.get(key);
+      this.recordUndo(() => { if (had) map.set(key, previous!); else map.delete(key); });
+    }
+    map.delete(key);
+  }
+
   loadBindings(): StoredBinding[] { return this.state.bindings; }
+
+  findBinding(originSessionId: string): StoredBinding | undefined { return this.bindingByOrigin.get(originSessionId); }
 
   upsertBinding(binding: StoredBinding): void {
     this.assertOpen();
     const spec = gatewayTable('session_bindings');
     const columns = canonicalInsertColumns(spec);
-    const values = buildRowValues(spec, binding as unknown as Record<string, unknown>, { ord: this.bindingCount });
-    const byColumn = new Map(columns.map((column, index) => [column, values[index]] as const));
-    const index = this.state.bindings.findIndex(value => value.originSessionId === binding.originSessionId);
-    if (index >= 0) {
-      const previous = this.state.bindings[index]!;
+    const previous = this.bindingByOrigin.get(binding.originSessionId);
+    if (previous) {
+      const values = buildRowValues(spec, binding as unknown as Record<string, unknown>, { ord: 0 });
+      const byColumn = new Map(columns.map((column, index) => [column, values[index]] as const));
       try {
         this.db.run('UPDATE session_bindings SET host = ?, session_id = ?, extra_json = ? WHERE origin_session_id = ?',
           (byColumn.get('host') ?? null) as SqlValue, (byColumn.get('session_id') ?? null) as SqlValue,
@@ -304,23 +337,32 @@ export class SqliteSessionDeliveryStore implements SessionDeliveryStore {
         this.storageFailed = true;
         throw error;
       }
-      this.state.bindings[index] = binding;
-      this.recordUndo(() => { const at = this.state.bindings.indexOf(binding); if (at >= 0) this.state.bindings[at] = previous; });
+      const index = this.state.bindings.indexOf(previous);
+      if (index >= 0) {
+        this.state.bindings[index] = binding;
+        this.recordUndo(() => { const at = this.state.bindings.indexOf(binding); if (at >= 0) this.state.bindings[at] = previous; });
+      }
+      this.noteMapSet(this.bindingByOrigin, binding.originSessionId, binding);
     } else {
+      const ord = this.nextBindingOrd;
+      const values = buildRowValues(spec, binding as unknown as Record<string, unknown>, { ord });
       try {
         this.db.prepare(insertSql(spec)).run(...values);
       } catch (error) {
         this.storageFailed = true;
         throw error;
       }
+      this.nextBindingOrd = ord + 1;
+      this.recordUndo(() => { this.nextBindingOrd = ord; });
       this.state.bindings.push(binding);
       this.recordUndo(() => { const at = this.state.bindings.lastIndexOf(binding); if (at >= 0) this.state.bindings.splice(at, 1); });
+      this.noteMapSet(this.bindingByOrigin, binding.originSessionId, binding);
       this.stageCounter(() => { this.bindingCount += 1; });
     }
   }
 
   findDelivery(originSessionId: string, messageId: string): Delivery | undefined {
-    return this.state.deliveries.find(value => value.originSessionId === originSessionId && value.messageId === messageId);
+    return this.deliveryByKey.get(deliveryKey(originSessionId, messageId));
   }
 
   insertDelivery(delivery: Delivery): void {
@@ -330,6 +372,7 @@ export class SqliteSessionDeliveryStore implements SessionDeliveryStore {
     this.recordUndo(() => { const at = this.state.deliveries.lastIndexOf(delivery); if (at >= 0) this.state.deliveries.splice(at, 1); });
     const key = deliveryKey(delivery.originSessionId, delivery.messageId);
     const status = delivery.status;
+    this.noteMapSet(this.deliveryByKey, key, delivery);
     this.noteStatus(this.deliveryStatusByKey, key, status);
     this.stageCounter(() => {
       this.deliveryCounts.total += 1; this.deliveryCounts[status] += 1;
@@ -352,7 +395,7 @@ export class SqliteSessionDeliveryStore implements SessionDeliveryStore {
   listDeliveriesByOrigin(originSessionId: string): Delivery[] { return this.state.deliveries.filter(value => value.originSessionId === originSessionId); }
 
   findTargetDelivery(key: string, messageId: string): TargetDelivery | undefined {
-    return this.state.targetDeliveries.find(value => value.targetKey === key && value.messageId === messageId);
+    return this.targetDeliveryByKey.get(targetKey(key, messageId));
   }
 
   insertTargetDelivery(delivery: TargetDelivery): void {
@@ -362,6 +405,7 @@ export class SqliteSessionDeliveryStore implements SessionDeliveryStore {
     this.recordUndo(() => { const at = this.state.targetDeliveries.lastIndexOf(delivery); if (at >= 0) this.state.targetDeliveries.splice(at, 1); });
     const key = targetKey(delivery.targetKey, delivery.messageId);
     const status = delivery.status;
+    this.noteMapSet(this.targetDeliveryByKey, key, delivery);
     this.noteStatus(this.targetStatusByKey, key, status);
     this.stageCounter(() => {
       this.targetCounts.total += 1; this.targetCounts[status] += 1;
@@ -395,15 +439,18 @@ export class SqliteSessionDeliveryStore implements SessionDeliveryStore {
   /** Delete one owner delivery row inside a transaction, keeping the O(1) counters and blocked set exact. */
   deleteDelivery(originSessionId: string, messageId: string): boolean {
     this.assertOpen();
-    const index = this.state.deliveries.findIndex(value => value.originSessionId === originSessionId && value.messageId === messageId);
-    if (index < 0) return false;
-    const delivery = this.state.deliveries[index]!;
     const key = deliveryKey(originSessionId, messageId);
+    const delivery = this.deliveryByKey.get(key);
+    if (!delivery) return false;
     const status = delivery.status;
     this.transaction(() => {
       this.db.run('DELETE FROM session_deliveries WHERE origin_session_id = ? AND message_id = ?', originSessionId, messageId);
-      this.state.deliveries.splice(index, 1);
-      this.recordUndo(() => { this.state.deliveries.splice(index, 0, delivery); });
+      const index = this.state.deliveries.indexOf(delivery);
+      if (index >= 0) {
+        this.state.deliveries.splice(index, 1);
+        this.recordUndo(() => { this.state.deliveries.splice(index, 0, delivery); });
+      }
+      this.noteMapDelete(this.deliveryByKey, key);
       this.recordDeleteStatus(this.deliveryCounts, this.deliveryStatusByKey, this.deliveryBlocked, this.blockedOrigins, key, originSessionId, status);
     });
     return true;
@@ -412,15 +459,18 @@ export class SqliteSessionDeliveryStore implements SessionDeliveryStore {
   /** Delete one subscriber/direct-target row inside a transaction, keeping counters and blocked set exact. */
   deleteTargetDelivery(key: string, messageId: string): boolean {
     this.assertOpen();
-    const index = this.state.targetDeliveries.findIndex(value => value.targetKey === key && value.messageId === messageId);
-    if (index < 0) return false;
-    const delivery = this.state.targetDeliveries[index]!;
     const mapKey = targetKey(key, messageId);
+    const delivery = this.targetDeliveryByKey.get(mapKey);
+    if (!delivery) return false;
     const status = delivery.status;
     this.transaction(() => {
       this.db.run('DELETE FROM session_target_deliveries WHERE target_key = ? AND message_id = ?', key, messageId);
-      this.state.targetDeliveries.splice(index, 1);
-      this.recordUndo(() => { this.state.targetDeliveries.splice(index, 0, delivery); });
+      const index = this.state.targetDeliveries.indexOf(delivery);
+      if (index >= 0) {
+        this.state.targetDeliveries.splice(index, 1);
+        this.recordUndo(() => { this.state.targetDeliveries.splice(index, 0, delivery); });
+      }
+      this.noteMapDelete(this.targetDeliveryByKey, mapKey);
       this.recordDeleteStatus(this.targetCounts, this.targetStatusByKey, this.targetBlocked, this.blockedTargets, mapKey, key, status);
     });
     return true;
