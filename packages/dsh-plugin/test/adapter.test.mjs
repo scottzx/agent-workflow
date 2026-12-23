@@ -2,6 +2,7 @@ import { registerM1LocalAnswerTests } from './helpers/m1-local-answer-cases.mjs'
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { agent as acpAgent, RequestError } from '@agentclientprotocol/sdk';
@@ -11,6 +12,7 @@ import { bindA2AExecution, currentA2AExecution, unbindA2AExecution } from '@1age
 import { AcpAdapter, validateSessionPolicies } from '../dist/adapter.js';
 import { stream, object } from '../dist/transport.js';
 import { State } from '../dist/state.js';
+import { createWorkbenchProcessClient } from '../dist/process-requests.js';
 import { diagnosticsFixture } from './helpers/diagnostics.mjs';
 import { toSafeError } from '@1agents/acp-service/runtime';
 
@@ -350,6 +352,51 @@ test('ACP permission request ids include structured facts so the same toolCallId
   assert.notEqual(first.requestId, second.requestId);
   assert.deepEqual(first.argv, ['cat', '/tmp/one.txt']);
   assert.deepEqual(second.argv, ['cat', '/tmp/two.txt']);
+});
+
+test('M1: ACP permission facts against a strict gateway still open the human workbench card', { timeout: 15000 }, async t => {
+  const execution = { jobId: 'job-acp-strict', attemptId: 'attempt-acp-strict' };
+  const opened = [];
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8');
+      const input = body ? JSON.parse(body) : undefined;
+      if (req.method === 'POST' && req.url.endsWith('/process-requests')) {
+        opened.push(input);
+        if (['toolKind', 'argv', 'paths', 'risk'].some(key => key in input)) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Invalid workbench parameters' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ requestId: input.requestId, deadlineAt: new Date(Date.now() + 60_000).toISOString(), status: 'pending' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ requestId: 'prc-1', jobId: execution.jobId, kind: 'permission', status: 'answered',
+        deadlineAt: '', answer: { clientRequestId: 'wb-perm', outcome: 'approved' } }));
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const client = createWorkbenchProcessClient({ url: `http://127.0.0.1:${server.address().port}`, pollMs: 20 });
+  const f = await fixture(t, false, 'pending', async () => {}, [], { processRequests: client,
+    permissionToolCall: { toolCallId: 'strict-acp', title: 'Bash(cat /tmp/demo.txt)', name: 'Bash', kind: 'execute',
+      rawInput: { command: 'cat /tmp/demo.txt' }, locations: [{ path: '/tmp/demo.txt' }] } });
+  bindA2AExecution(f.local.id, execution);
+  t.after(() => unbindA2AExecution(f.local.id, execution));
+  await collect(f.adapter, f.options('perm-acp-strict'));
+  assert.equal(opened.length, 2, 'the strict 400 falls back to one legacy open');
+  assert.equal(opened[0].toolKind, 'read');
+  assert.deepEqual(opened[0].argv, ['cat', '/tmp/demo.txt']);
+  assert.equal(opened[1].requestId, opened[0].requestId, 'the fallback keeps the original requestId');
+  assert.equal(opened[1].toolKind, undefined);
+  assert.equal(opened[1].argv, undefined);
+  assert.equal(opened[1].paths, undefined);
+  assert.equal(opened[1].risk, undefined);
+  assert.deepEqual(f.permissionResults, [{ outcome: 'selected', optionId: 'once' }], 'the human approval completes the ACP permission');
 });
 
 test('unadvertised initial mode fails before prompting', { timeout: 5000 }, async t => {

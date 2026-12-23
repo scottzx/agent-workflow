@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { createServer } from 'node:http';
 import test from 'node:test';
 import { bindA2AExecution, unbindA2AExecution } from '@1agents/acp-service/a2a';
 import { registerNativeApprovals } from '../dist/native-approvals.js';
+import { createWorkbenchProcessClient } from '../dist/process-requests.js';
 
 const execution = { jobId: 'job-native', attemptId: 'attempt-native' };
 
@@ -361,4 +363,65 @@ test('same callId with different argv produces different idempotent request ids'
   assert.notEqual(calls.open[0].requestId, calls.open[1].requestId);
   assert.deepEqual(calls.open[0].argv, ['cat', '/tmp/one.txt']);
   assert.deepEqual(calls.open[1].argv, ['cat', '/tmp/two.txt']);
+});
+
+test('M1: a strict gateway rejecting structured facts still opens the native human approval card', async t => {
+  bindA2AExecution('dsh-native', execution);
+  t.after(() => unbindA2AExecution('dsh-native'));
+  const opened = [];
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8');
+      const input = body ? JSON.parse(body) : undefined;
+      if (req.method === 'POST' && req.url.endsWith('/process-requests')) {
+        opened.push(input);
+        if (['toolKind', 'argv', 'paths', 'risk'].some(key => key in input)) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Invalid workbench parameters' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ requestId: input.requestId, deadlineAt: '2099-01-01T00:00:00.000Z', status: 'pending' }));
+        return;
+      }
+      // The human answered "reject" on the workbench card.
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ requestId: 'prc-1', jobId: execution.jobId, kind: 'permission', status: 'answered',
+        deadlineAt: '2099-01-01T00:00:00.000Z', answer: { clientRequestId: 'wb-reject', outcome: 'rejected', note: 'not allowed' } }));
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const listeners = new Map();
+  const ctx = { on(name, listener) {
+    const list = listeners.get(name) ?? [];
+    list.push(listener);
+    listeners.set(name, list);
+    return () => { const i = list.indexOf(listener); if (i >= 0) list.splice(i, 1); };
+  } };
+  const client = createWorkbenchProcessClient({ url: `http://127.0.0.1:${server.address().port}` });
+  const dispose = registerNativeApprovals(ctx, client);
+  t.after(dispose);
+  const { agent, steered } = steerableAgent();
+  const preExecute = (listeners.get('tools/pre-execute') ?? [])[0];
+  const approval = (listeners.get('approval/request') ?? [])[0];
+  await preExecute({ name: 'bash', callId: 'strict-call', arguments: { command: 'cat /tmp/demo.txt' }, agent: { session: { id: 'dsh-native' } } },
+    async () => ({ kind: 'allow' }));
+  const outcome = await approval({ toolName: 'bash', reason: 'run cat /tmp/demo.txt', callId: 'strict-call',
+    signal: new AbortController().signal, agent }, async () => 'allowed-once');
+  assert.equal(outcome, 'rejected', 'the human rejection reaches the native approval fence');
+  assert.equal(opened.length, 2, 'the structured open is rejected 400 and the legacy open creates one card');
+  assert.equal(opened[0].toolKind, 'read');
+  assert.deepEqual(opened[0].argv, ['cat', '/tmp/demo.txt']);
+  assert.equal(opened[0].requestId, requestIdForFacts('strict-call', 'bash', 'run cat /tmp/demo.txt',
+    { toolKind: 'read', argv: ['cat', '/tmp/demo.txt'], paths: ['/tmp/demo.txt'], risk: 'low' }));
+  assert.equal(opened[1].requestId, opened[0].requestId, 'the fallback keeps the original requestId');
+  assert.equal(opened[1].toolKind, undefined);
+  assert.equal(opened[1].argv, undefined);
+  assert.equal(opened[1].paths, undefined);
+  assert.equal(opened[1].risk, undefined);
+  assert.equal(opened[1].toolTitle, 'cat');
+  assert.equal(steered.length, 1, 'the rejection note is steered back to the child session');
 });
