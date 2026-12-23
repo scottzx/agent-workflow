@@ -20,7 +20,7 @@ import { HANDOFF_PATH, HANDOFF_TOOLS, type HandoffTool } from './handoff-spec.js
 import { CONVERSATION_MCP_SERVER_NAME } from './mcp-registry.js';
 import { COORDINATOR_TOOL_NAMES, coordinatorMcpTools } from './coordinator-spec.js';
 import { ROLE_RULES_PATH, ROLE_RULES_TOOL, roleRulesArguments, type RoleRulesPhaseName } from './role-rules-spec.js';
-import { TICKET_PATH, TICKET_TOOLS, type TicketTool } from './ticket-spec.js';
+import { TICKET_PATH, TICKET_TOOL_SPECS, ticketMcpTools, validateTicketArguments, type TicketTool } from './ticket-spec.js';
 import { ROOM_MCP_TOOL_DEFS, ROOM_TOOL_NAMES } from './room-tools.js';
 import { DSH_TIMELINE_TOOL_NAMES, isDshTimelineToolName, type DshTimelineBridge, type McpBridgedToolDef } from './timeline-bridge.js';
 
@@ -472,8 +472,7 @@ export const CORE_MCP_TOOLS = [
 
 /** Only visible while the session is running an A2A execution task. */
 export const A2A_MCP_TOOLS = [
-  ...TICKET_TOOLS.map(spec => ({ name: spec.name, description: spec.description,
-    inputSchema: { type: 'object', properties: spec.parameters, required: Object.keys(spec.parameters), additionalProperties: false } })),
+  ...ticketMcpTools(),
   ...HANDOFF_TOOLS.map(spec => ({ name: spec.name, description: spec.description,
     inputSchema: { type: 'object', properties: spec.parameters, required: Object.keys(spec.parameters), additionalProperties: false } })),
 ] as const;
@@ -667,9 +666,11 @@ export class ReviewHandBack {
     return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
       const reply = replier(res), call = await this.authorized(req, reply);
       if (!call) return;
-      const tool = TICKET_TOOLS.find(spec => spec.name === call.body.tool)?.name, args = call.body.arguments ?? {};
-      if (!tool || typeof args !== 'object' || Array.isArray(args)) return reply(400, { error: 'Unknown ticket tool or invalid arguments' });
-      try { reply(200, { text: await run(call.sessionId, tool, args as Record<string, unknown>) }); }
+      const tool = TICKET_TOOL_SPECS.find(spec => spec.name === call.body.tool)?.name;
+      if (!tool) return reply(400, { error: 'Unknown ticket tool or invalid arguments' });
+      const parsed = validateTicketArguments(tool, call.body.arguments ?? {});
+      if (!parsed.ok) return reply(400, { error: 'error' in parsed ? parsed.error : 'invalid arguments' });
+      try { reply(200, { text: await run(call.sessionId, tool, parsed.value) }); }
       catch (error) { reply(409, { error: error instanceof Error ? error.message : String(error) }); }
     };
   }
@@ -995,9 +996,11 @@ export class ReviewHandBack {
     }
     const args = rawArgs ?? {};
     if (typeof args !== 'object' || Array.isArray(args)) return failure('arguments must be an object');
-    if (TICKET_TOOLS.some(spec => spec.name === name)) {
+    if (TICKET_TOOL_SPECS.some(spec => spec.name === name)) {
       if (!handlers.runTicket) return failure('This MCP server was started without its DSH session binding');
-      try { return text(await handlers.runTicket(sessionId, name as TicketTool, args as Record<string, unknown>)); }
+      const parsed = validateTicketArguments(name, args);
+      if (!parsed.ok) return failure('error' in parsed ? parsed.error : 'invalid arguments');
+      try { return text(await handlers.runTicket(sessionId, name as TicketTool, parsed.value)); }
       catch (error) { return failure(message(error)); }
     }
     if (HANDOFF_TOOLS.some(spec => spec.name === name)) {

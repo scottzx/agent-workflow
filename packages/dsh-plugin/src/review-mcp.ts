@@ -22,7 +22,7 @@ import {
 } from './review.js';
 import { HANDOFF_TOOLS } from './handoff-spec.js';
 import { ROLE_RULES_TOOL, roleRulesArguments } from './role-rules-spec.js';
-import { TICKET_TOOLS } from './ticket-spec.js';
+import { TICKET_TOOL_SPECS, ticketMcpTools, validateTicketArguments } from './ticket-spec.js';
 import { COORDINATOR_TOOL_NAMES, coordinatorMcpTools } from './coordinator-spec.js';
 import { ROOM_TOOL_NAMES } from './room-tools.js';
 import { isDshTimelineToolName, type McpBridgedToolDef } from './timeline-bridge.js';
@@ -52,8 +52,7 @@ const coreTools = CORE_MCP_TOOLS.filter(tool => {
 });
 const tools = [
   ...coreTools,
-  ...(ticketUrl ? TICKET_TOOLS.map(spec => ({ name: spec.name, description: spec.description,
-    inputSchema: { type: 'object', properties: spec.parameters, required: Object.keys(spec.parameters), additionalProperties: false } })) : []),
+  ...(ticketUrl ? ticketMcpTools() : []),
   ...(handoffUrl ? HANDOFF_TOOLS.map(spec => ({ name: spec.name, description: spec.description,
     inputSchema: { type: 'object', properties: spec.parameters, required: Object.keys(spec.parameters), additionalProperties: false } })) : []),
   // Layer B coordinator tools appear only when the host injected their loopback endpoint, i.e. the
@@ -167,6 +166,12 @@ async function call(name: string, args: unknown): Promise<{ content: { type: 'te
     return postJson(roleRulesUrl, { tool: name, arguments: parsed.value });
   }
   const handoff = HANDOFF_TOOLS.some(spec => spec.name === name);
+  if (TICKET_TOOL_SPECS.some(spec => spec.name === name)) {
+    const parsed = validateTicketArguments(name, args);
+    if (!parsed.ok) return { content: [{ type: 'text', text: 'error' in parsed ? parsed.error : 'invalid arguments' }], isError: true };
+    if (!ticketUrl) return { content: [{ type: 'text', text: 'This MCP server was started without its DSH session binding' }], isError: true };
+    return postJson(ticketUrl, { tool: name, arguments: parsed.value });
+  }
   const target = name === SUBMIT_TOOL ? url : handoff ? handoffUrl : ticketUrl;
   if (!target) return { content: [{ type: 'text', text: 'This MCP server was started without its DSH session binding' }], isError: true };
   return postJson(target, name === SUBMIT_TOOL ? { summary } : { tool: name, arguments: args ?? {} });

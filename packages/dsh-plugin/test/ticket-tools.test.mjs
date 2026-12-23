@@ -4,7 +4,14 @@ import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { bindA2AExecution, unbindA2AExecution } from '@1agents/acp-service/a2a';
-import { TICKET_TOOLS } from '../dist/ticket-spec.js';
+import {
+  TICKET_TOOLS,
+  TICKET_TOOL_SPECS,
+  ticketMcpTools,
+  ticketDshParameters,
+  validateTicketArguments,
+  TICKET_FORBIDDEN_ARGUMENT_KEYS,
+} from '../dist/ticket-spec.js';
 import { createTicketGateway, runTicketTool, ticketTools } from '../dist/ticket-tools.js';
 
 const execution = { jobId: 'job-exec', attemptId: 'attempt-2' };
@@ -47,7 +54,7 @@ test('the tools resolve the session to the job and attempt it runs, and show pen
 test('the registered tools validate their arguments and act for the calling agent session', async t => {
   bindA2AExecution('tool-session', execution);
   t.after(() => unbindA2AExecution('tool-session'));
-  const gateway = fakeGateway(), tools = ticketTools(gateway);
+  const gateway = fakeGateway(), tools = ticketTools(gateway, spec => spec);
   assert.deepEqual(tools.map(tool => tool.name), ['ticket_show', 'ticket_mark', 'ticket_self_check', 'ticket_submit']);
   const mark = tools.find(tool => tool.name === 'ticket_mark');
   await assert.rejects(mark.execute({ id: 'Q1-1', state: 'verified', note: 'x' }, { agent: { id: 'tool-session' } }), /state/);
@@ -140,4 +147,61 @@ test('the gateway client posts to /invoke on the workbench origin with its token
   assert.deepEqual(await gateway.invoke('ticket_show', { jobId: 'j' }), ticket);
   assert.deepEqual(seen[0], { url: '/invoke', authorization: 'Bearer gw-token', origin: undefined, body: { method: 'ticket_show', params: { jobId: 'j' } } });
   await assert.rejects(gateway.invoke('ticket_submit', {}), /现在不能提交/);
+});
+
+test('ticket_submit optional parameters are optional on all three channels and omit questions', () => {
+  const spec = TICKET_TOOL_SPECS.find(tool => tool.name === 'ticket_submit');
+  assert.ok(spec);
+  assert.deepEqual(spec.required, []);
+  assert.deepEqual(Object.keys(spec.parameters).sort(), ['clientRequestId', 'forceResubmit', 'guidanceMessageId']);
+  assert.ok(!('questions' in spec.parameters));
+  const mcp = ticketMcpTools().find(tool => tool.name === 'ticket_submit');
+  assert.deepEqual(mcp.inputSchema.required, []);
+  assert.equal(mcp.inputSchema.additionalProperties, false);
+  const dsh = ticketDshParameters(spec);
+  for (const key of Object.keys(spec.parameters)) {
+    assert.notEqual(dsh[key].required, true, `${key} must not be required in DSH schema`);
+  }
+});
+
+test('validateTicketArguments rejects forbidden and unknown keys on every ticket tool', () => {
+  for (const forbidden of TICKET_FORBIDDEN_ARGUMENT_KEYS) {
+    const result = validateTicketArguments('ticket_submit', { [forbidden]: 'x' });
+    assert.equal(result.ok, false);
+    assert.match(result.error, /unexpected argument/);
+  }
+  assert.equal(validateTicketArguments('ticket_submit', { extraField: 1 }).ok, false);
+  assert.equal(validateTicketArguments('ticket_show', {}).ok, true);
+  assert.equal(validateTicketArguments('ticket_submit', {}).ok, true);
+  assert.equal(validateTicketArguments('ticket_submit', {
+    clientRequestId: 'req-1',
+    guidanceMessageId: 'msg-9',
+    forceResubmit: true,
+  }).ok, true);
+});
+
+test('ticket_submit forwards optional RPC fields through runTicketTool', async t => {
+  bindA2AExecution('exec-session', execution);
+  t.after(() => unbindA2AExecution('exec-session'));
+  const gateway = fakeGateway();
+  await runTicketTool(gateway, 'exec-session', 'ticket_submit', {
+    clientRequestId: 'idem-1',
+    guidanceMessageId: 'hint-2',
+    forceResubmit: true,
+  });
+  const params = gateway.calls.at(-1).params;
+  assert.equal(params.clientRequestId, 'idem-1');
+  assert.equal(params.guidanceMessageId, 'hint-2');
+  assert.equal(params.forceResubmit, true);
+  assert.equal(params.via, 'dsh');
+});
+
+test('native ticket execute rejects forbidden keys before calling the gateway', async t => {
+  bindA2AExecution('tool-session', execution);
+  t.after(() => unbindA2AExecution('tool-session'));
+  const gateway = fakeGateway();
+  const defineStub = spec => spec;
+  const submit = ticketTools(gateway, defineStub).find(tool => tool.name === 'ticket_submit');
+  await assert.rejects(submit.execute({ seal: true }, { agent: { id: 'tool-session' } }), /unexpected argument: seal/);
+  assert.equal(gateway.calls.length, 0);
 });
