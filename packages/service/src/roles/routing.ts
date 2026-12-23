@@ -92,7 +92,7 @@ export function inferModelFamilyFromModel(model: string): string {
     [/\bgrok\b|grok/, 'grok'],
     [/\bclaude\b|claude|anthropic/, 'claude'],
     [/\bgpt\b|gpt-|openai|codex|\bo[134]\b/, 'openai'],
-    [/\bgemini\b|gemini|google/, 'gemini'],
+    [/\bgemini\b|gemini|helium|google/, 'gemini'],
     [/\bqwen\b|qwen/, 'qwen'],
     [/\bminimax\b|minimax/, 'minimax'],
     [/\bllama\b|llama|meta/, 'llama'],

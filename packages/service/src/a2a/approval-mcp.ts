@@ -22,6 +22,16 @@ import { z } from 'zod';
 import { validateTodoGoal } from '../execution/async-todo.js';
 import { assertAllowedRoleProjectPath, readRoleRules, resolveProjectRootFromCwd, type RoleRulesPhase } from '../roles/role-rules.js';
 import { EXECUTION_QUERY_POLLING_BYPASS_HEADER } from './gateway.js';
+import {
+  AWAITING_OPTIONS_CONTINUE_NEXT_STEP,
+  buildCoordinatorUnknownOutcome,
+  clearStableClientRequestId,
+  continueClientRequestScope,
+  CoordinatorInvokeUnknown,
+  dispatchClientRequestScope,
+  isAbortLikeError,
+  resolveStableClientRequestId,
+} from './coordinator-client-request.js';
 
 export const A2A_APPROVAL_MCP_SERVER_NAME = 'a2a-approval';
 export const A2A_APPROVAL_MCP_SERVICE_ID = 'mcp-a2a-approval';
@@ -215,12 +225,22 @@ const selectedOptionsProp: CoordinatorProfileProperty = {
  */
 export const ASYNC_TASK_NEXT_STEP_HINT = '任务已异步派发/续派：请立即结束当前 turn，等待系统自动推送完成/审批通知；禁止在同一 turn 内轮询 task(action="query")、observe(action="telemetry") 或 conversation_inbox。';
 
+function enrichProfileDispatchResult(view: Record<string, unknown>, clientRequestId: string): Record<string, unknown> {
+  const jobId = typeof view.jobId === 'string' ? view.jobId : undefined;
+  const attemptId = typeof view.attemptId === 'string' ? view.attemptId : undefined;
+  const base = { ...view, clientRequestId, ...(view.awaitingOptions === true ? { displayState: 'awaiting_options_confirmation' } : {}) };
+  if (view.awaitingOptions === true && jobId) {
+    return { ...base, nextStep: { ...AWAITING_OPTIONS_CONTINUE_NEXT_STEP, jobId, ...(attemptId ? { attemptId } : {}) } };
+  }
+  return { ...base, nextStep: ASYNC_TASK_NEXT_STEP_HINT };
+}
+
 /**
  * The `task` tool description below is mirrored in packages/dsh-plugin/src/coordinator-spec.ts.
  * DSH-side schema/description text is owned and landed by acp-dsh-plugin-pm (co-sign); this PR
  * intentionally changes only the service-side wording. Keep both surfaces in sync across PRs.
  */
-export const COORDINATOR_TASK_DESCRIPTION = 'A2A 子任务全生命周期唯一入口。dispatch 必填 optionMode；optionMode="select" 与 selectedOptions 互斥，不得同时传。select 会拉取最新选项并把任务停在 executionStatus="input_required"（awaitingOptions=true）；确认后用 task(action="continue", jobId=..., selectedOptions=...) 正式启动，省略 selectedOptions 等价于确认当前默认配置。action="dispatch" 派发新任务（必填待办四选一 todoId|todo|todoIds|todos，且每项 goal 必填 ≥8 字符；首次派单自动绑定会话）；"continue" 续派/返工已有 jobId；"query" 查单条详情（传 jobId）或分页列表；"review" 记录业务验收；"cancel" 取消任务；"ack" 确认通知。dispatch/continue 成功后立即结束当前 turn 并等待系统自动推送，禁止同 turn 轮询。';
+export const COORDINATOR_TASK_DESCRIPTION = 'A2A 子任务全生命周期唯一入口。dispatch 必填 optionMode（"select"|"last"）或在直传 selectedOptions 时省略 optionMode；optionMode="select" 与 selectedOptions 互斥，不得同时传。select 会停在 executionStatus="input_required"（awaitingOptions=true，displayState=awaiting_options_confirmation）并快速返回；随后用 task(action="continue", jobId=..., selectedOptions=...) 正式启动，省略 selectedOptions 等价于确认当前默认配置。dispatch/continue 可选 clientRequestId 幂等键（省略时同会话同逻辑请求自动生成并复用；网关超时/中断返回 outcome=unknown + reconcile 提示，可按 clientRequestId 反查）。action="dispatch" 派发新任务（必填待办四选一 todoId|todo|todoIds|todos，且每项 goal 必填 ≥8 字符；首次派单自动绑定会话）；"continue" 续派/返工已有 jobId；"query" 查单条（jobId 或 clientRequestId）或分页列表；"review" 记录业务验收；"cancel" 取消任务；"ack" 确认通知。dispatch/continue 成功后立即结束当前 turn，等待系统自动推送完成/审批通知；禁止同 turn 轮询。';
 
 const COORDINATOR_PROFILE_TOOL_SPECS: readonly CoordinatorProfileToolSpec[] = [
   {
@@ -254,7 +274,7 @@ const COORDINATOR_PROFILE_TOOL_SPECS: readonly CoordinatorProfileToolSpec[] = [
       title: { type: 'string', description: 'dispatch：任务标题。', maxLength: 512 },
       cwd: { type: 'string', description: 'dispatch：工作目录；固定角色/固定 cwd 目标不要传。', maxLength: 4096 },
       agentPreset: { type: 'string', description: 'dispatch：ACP agent preset；固定角色目标不要传。', maxLength: 512 },
-      optionMode: { type: 'string', enum: ['select', 'last'], description: 'dispatch 必填：选参模式，与 selectedOptions 互斥。"select" 会拉取最新选项并停在 input_required（awaitingOptions=true），随后用 continue + selectedOptions 正式启动；"last" 沿用当前主会话上次保存的选项（无预存时自动退回 select）。' },
+      optionMode: { type: 'string', enum: ['select', 'last'], description: 'dispatch 选参模式，与 selectedOptions 互斥；直传 selectedOptions 时可省略。"select" 停在 input_required（awaitingOptions=true）并快速返回，随后用 continue + selectedOptions 正式启动；"last" 复用本会话上次选择（无则退回 select）。' },
       selectedOptions: selectedOptionsProp,
       sandboxMode: { type: 'string', enum: ['read-only'], description: 'dispatch：只读沙箱。' },
       isolation: { type: 'string', enum: ['worktree'], description: 'dispatch：声明式隔离 git worktree。' },
@@ -268,7 +288,7 @@ const COORDINATOR_PROFILE_TOOL_SPECS: readonly CoordinatorProfileToolSpec[] = [
       replacesJobId: idProp('dispatch：被本任务替换的任务 ID。'),
       purpose: { type: 'string', description: 'dispatch：任务用途。', maxLength: 512 },
       prompt: { type: 'string', description: 'continue 常规返工必填（处于 awaiting_options 选参态时可省略，自动复用首轮冻结提示词）；dispatch 可选（≤4000 字符批次补充上下文，不替代 todo.goal）。', minLength: 1, maxLength: 262144 },
-      clientRequestId: { type: 'string', description: 'dispatch/continue：幂等键；省略自动生成。', maxLength: 512 },
+      clientRequestId: { type: 'string', description: 'dispatch/continue/query：幂等键或反查键；省略时同会话同逻辑请求自动生成并复用。', maxLength: 512 },
       jobId: idProp('continue/review/cancel 必填；query 传入查单条详情，省略查分页列表。'),
       includeAttempts: { type: 'boolean', description: 'query(单条)：是否返回执行轮次历史。' },
       includePrompt: { type: 'boolean', description: 'query(单条)：是否返回首轮提示词。' },
@@ -492,11 +512,10 @@ function profileContextualValidation(
           if (!checked.ok) return { ok: false, error: `todos[${index}].goal: ${checked.message}` };
         }
       }
-      if (value.optionMode !== 'select' && value.optionMode !== 'last') {
-        return { ok: false, error: 'task(action="dispatch") requires explicit optionMode ("select" | "last")' };
-      }
-      if (value.optionMode === 'select' && value.selectedOptions !== undefined) {
-        return { ok: false, error: 'optionMode="select" cannot be combined with selectedOptions' };
+      if (value.selectedOptions !== undefined) {
+        if (value.optionMode === 'select') return { ok: false, error: 'optionMode="select" cannot be combined with selectedOptions' };
+      } else if (value.optionMode !== 'select' && value.optionMode !== 'last') {
+        return { ok: false, error: 'task(action="dispatch") requires optionMode ("select" | "last") or selectedOptions' };
       }
       return undefined;
     }
@@ -895,6 +914,13 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
         throw new Error(message);
       }
       return parsed;
+    } catch (error) {
+      if (isAbortLikeError(error)) throw new CoordinatorInvokeUnknown(buildCoordinatorUnknownOutcome({
+        clientRequestId: typeof params.clientRequestId === 'string' ? params.clientRequestId : 'unknown',
+        scope: method,
+        ...(typeof params.jobId === 'string' ? { jobId: params.jobId } : {}),
+      }), error);
+      throw error;
     } finally {
       clearTimeout(timer);
     }
@@ -1105,6 +1131,8 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
 
     if (name === 'todo') {
       if (args.action === 'update') {
+        const scope = 'todo:update';
+        const clientRequestId = resolveStableClientRequestId(sessionId, scope, typeof args.clientRequestId === 'string' ? args.clientRequestId : undefined);
         const items = (Array.isArray(args.items) ? args.items : []).map(raw => {
           const item = compactRow(raw);
           return item.delete === true ? { todoId: item.todoId, delete: true } : item;
@@ -1112,10 +1140,12 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
         const result = compactRow(await invokeGateway('async_todo_upsert', {
           originSessionId: sessionId, items,
           ...(args.expectedBoardRevision !== undefined ? { expectedBoardRevision: args.expectedBoardRevision } : {}),
-          clientRequestId: typeof args.clientRequestId === 'string' ? args.clientRequestId : `coordinator:${randomUUID()}`,
+          clientRequestId,
           decidedBy: coach,
         }));
+        clearStableClientRequestId(sessionId, scope);
         return {
+          clientRequestId,
           boardRevision: result.boardRevision ?? 0,
           replayed: result.replayed === true,
           todos: (Array.isArray(result.items) ? result.items : []).map(profileTodoRow),
@@ -1153,11 +1183,13 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
         const { target, targetId } = await resolveCoordinatorTarget(requestedTargetId);
         validateDispatchTargetInputs(target, args);
         const { fixedCwd, fixedPreset } = targetBindingFacts(target);
+        const scope = dispatchClientRequestScope(args);
+        const clientRequestId = resolveStableClientRequestId(sessionId, scope, typeof args.clientRequestId === 'string' ? args.clientRequestId : undefined);
         const params: Record<string, unknown> = {
           originSessionId: sessionId,
           targetId,
           initiatedBy: coach,
-          clientRequestId: typeof args.clientRequestId === 'string' ? args.clientRequestId : `coordinator:${randomUUID()}`,
+          clientRequestId,
           ...(args.todoId !== undefined ? { todoId: args.todoId } : {}),
           ...(args.todo !== undefined ? { todo: args.todo } : {}),
           ...(args.todoIds !== undefined ? { todoIds: args.todoIds } : {}),
@@ -1175,7 +1207,8 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
         if (typeof args.title === 'string' && args.title.trim()) params.title = args.title.trim();
         if (typeof args.replacesJobId === 'string') params.replacesJobId = args.replacesJobId;
         const view = compactRow(await invokeGateway('async_todo_dispatch', params));
-        return {
+        clearStableClientRequestId(sessionId, scope);
+        return enrichProfileDispatchResult({
           jobId: view.jobId, attemptId: view.attemptId, executionStatus: view.executionStatus, targetId: view.targetId ?? targetId,
           traceId: view.traceId ?? view.jobId, boardRevision: view.boardRevision ?? 0,
           todoBindings: Array.isArray(view.todoBindings) ? view.todoBindings : [],
@@ -1193,20 +1226,23 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
           ...(args.isolation !== undefined ? { isolationMode: args.isolation } : {}),
           ...(args.isolationMerge !== undefined ? { isolationMergeMode: args.isolationMerge } : {}),
           ...(args.readOnlyPaths !== undefined ? { readOnlyPaths: args.readOnlyPaths } : {}),
-          nextStep: ASYNC_TASK_NEXT_STEP_HINT,
-        };
+        }, clientRequestId);
       }
       if (action === 'continue') {
+        const scope = continueClientRequestScope(String(args.jobId));
+        const clientRequestId = resolveStableClientRequestId(sessionId, scope, typeof args.clientRequestId === 'string' ? args.clientRequestId : undefined);
         const continueInput: Record<string, unknown> = {
           ...(args.prompt !== undefined ? { prompt: args.prompt } : {}),
           ...(args.selectedOptions !== undefined ? { selectedOptions: args.selectedOptions } : {}),
         };
         const view = compactRow(await invokeGateway('execution_continue', {
           originSessionId: sessionId, jobId: args.jobId, input: continueInput,
-          clientRequestId: typeof args.clientRequestId === 'string' ? args.clientRequestId : `coordinator:${randomUUID()}`,
+          clientRequestId,
           initiatedBy: coach, ...(args.deliveryMode !== undefined ? { deliveryMode: args.deliveryMode } : {}),
         }));
+        clearStableClientRequestId(sessionId, scope);
         return {
+          clientRequestId,
           jobId: view.jobId, attemptId: view.attemptId, executionStatus: view.executionStatus, traceId: view.traceId ?? view.jobId,
           ...(view.started === true ? { started: true } : {}),
           ...(view.optionSource ? { optionSource: view.optionSource } : {}),
@@ -1216,9 +1252,13 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
         };
       }
       if (action === 'query') {
-        if (typeof args.jobId === 'string') {
+        if (typeof args.jobId === 'string' || typeof args.clientRequestId === 'string') {
           const includeAttempts = args.includeAttempts === true, includePrompt = args.includePrompt === true;
-          const view = compactRow(await invokeGateway('execution_get', { originSessionId: sessionId, jobId: args.jobId }));
+          const view = compactRow(await invokeGateway('execution_get', {
+            originSessionId: sessionId,
+            ...(typeof args.jobId === 'string' ? { jobId: args.jobId } : {}),
+            ...(typeof args.clientRequestId === 'string' ? { clientRequestId: args.clientRequestId } : {}),
+          }));
           const result = compactRow(view.result), acceptance = compactRow(view.businessAcceptance);
           const history = Array.isArray(view.acceptanceHistory) ? view.acceptanceHistory : [];
           const latestAcceptance = Object.keys(acceptance).length ? acceptance : (history.at(-1) as Record<string, unknown> | undefined);
@@ -1239,7 +1279,11 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
             updatedAt: view.updatedAt, resultSummary: view.resultSummary ?? result.resultSummary ?? '',
             resultArtifacts: Array.isArray(result.resultArtifacts) ? result.resultArtifacts : (Array.isArray(view.artifactLinks) ? view.artifactLinks : []),
             ...(view.isolation ? { isolation: view.isolation } : {}),
-            ...(view.awaitingOptions === true ? { awaitingOptions: true } : {}),
+            ...(view.awaitingOptions === true ? {
+              awaitingOptions: true,
+              displayState: view.displayState ?? 'awaiting_options_confirmation',
+              ...(view.nextStep ? { nextStep: view.nextStep } : {}),
+            } : {}),
             ...(view.optionSelection ? { optionSelection: view.optionSelection } : {}),
             ...(view.atomicTaskReceipt ? { atomicTaskReceipt: view.atomicTaskReceipt } : {}),
             ...(view.atomicTaskGate ? { atomicTaskGate: view.atomicTaskGate } : {}),
@@ -1519,6 +1563,9 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
         : { result: data };
       return { content: [{ type: 'text', text: JSON.stringify(data) }], structuredContent: structured };
     } catch (error) {
+      if (error instanceof CoordinatorInvokeUnknown) {
+        return { content: [{ type: 'text', text: JSON.stringify(error.outcome) }], structuredContent: error.outcome };
+      }
       const message = formatError(error);
       return { content: [{ type: 'text', text: message }], structuredContent: { error: message }, isError: true };
     }

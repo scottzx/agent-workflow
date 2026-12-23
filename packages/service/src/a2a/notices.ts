@@ -63,6 +63,11 @@ export interface RemoteAgentNotice {
     jobId: string; attemptId: string; jobExecutionStatus?: string;
     stepId?: string; stepStatus?: string; blockedReason?: string;
   };
+  /** Idempotent owner wakeup when a task enters `awaiting_options` (confirm selectedOptions). */
+  awaitingOptions?: {
+    jobId: string; attemptId: string; clientRequestId?: string;
+    nextStep: { action: 'continue'; jobId: string; required: 'selectedOptions'; hint: string };
+  };
   createdAt: string;
 }
 
@@ -164,7 +169,7 @@ export function attemptFailureNoticeResult(input: {
 
 /** One-line collapsed notice summary for DSH's ContextFormed `form: 'notice'` row (<= 120 chars). */
 export function formatNoticeSummary(notice: RemoteAgentNotice): string {
-  const label = notice.attemptFailure ? '执行轮次失败' : (labels[notice.state] ?? notice.state);
+  const label = notice.awaitingOptions ? '待确认选参' : notice.attemptFailure ? '执行轮次失败' : (labels[notice.state] ?? notice.state);
   const suffix = notice.title ? `（${notice.title}）` : '';
   const failure = failureOf(notice);
   const line = `A2A任务通知 · ${label}${suffix}${failure ? ` · ${failure.category}` : ''}`.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
@@ -252,9 +257,11 @@ export function formatNotice(notice: RemoteAgentNotice): string {
     links.push(line); remaining -= bytes;
   }
   return [
-    notice.attemptFailure
-      ? `[A2A执行轮次失败] ${labels[notice.state] ?? notice.state}`
-      : `[A2A任务通知] ${labels[notice.state] ?? notice.state}`,
+    notice.awaitingOptions
+      ? '[A2A待确认选参] 任务等待选参确认'
+      : notice.attemptFailure
+        ? `[A2A执行轮次失败] ${labels[notice.state] ?? notice.state}`
+        : `[A2A任务通知] ${labels[notice.state] ?? notice.state}`,
     ...(notice.title ? [notice.title] : []), '',
     // The failure cause leads the body: a half-written answer must not hide it.
     ...(failure ? [failureSummary(failure), ''] : []),
