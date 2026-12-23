@@ -477,6 +477,20 @@ export interface SubscriberNotice {
   sourceJobId?: string;
   /** The whitelisted failure facts of a failed task. Absent for a task that did not fail. */
   error?: SafeErrorSummary;
+  /**
+   * P1-6: business semantic label on a `progress` subscriber event. `submission_update` is NOT a separate
+   * event literal: the gateway publishes each ticket submission revision with this tag and a per-revision
+   * eventKey, so subscriberMessageId/noticeId dedupe per revision (ticket nudges stay off this channel).
+   */
+  submissionUpdate?: {
+    revision: number; submissionId: string;
+    event: 'ticket.submitted' | 'ticket.resubmitted'; ticketRound: number;
+    createdNewVersion: boolean;
+    forced?: boolean;
+    digest?: string;
+    summary?: string;
+    contentPointer?: string;
+  };
 }
 
 const roleLabels: Record<SubscriberRole, string> = {
@@ -500,7 +514,8 @@ function oneLine(text: string): string {
 export function formatSubscriberNoticeSummary(notice: SubscriberNotice): string {
   const where = notice.caseId ? `case ${notice.caseId}` : notice.jobId ? `job ${notice.jobId}` : notice.originSessionId;
   const failure = subscriberFailure(notice);
-  const line = oneLine(`A2A订阅 · ${roleLabels[notice.role]} · ${eventLabels[notice.event]} · ${notice.status} · ${where}${failure ? ` · ${failure.category}` : ''}`);
+  const semantic = notice.submissionUpdate ? ` · 任务单提交 r${notice.submissionUpdate.revision}` : '';
+  const line = oneLine(`A2A订阅 · ${roleLabels[notice.role]} · ${eventLabels[notice.event]}${semantic} · ${notice.status} · ${where}${failure ? ` · ${failure.category}` : ''}`);
   return line.length <= 120 ? line : `${line.slice(0, 119)}…`;
 }
 
@@ -531,6 +546,9 @@ export function formatSubscriberNotice(notice: SubscriberNotice): string {
     '这是只读订阅通知，不替代主归属会话的审批或主 ack。',
     ...(notice.title ? [`任务：${oneLine(notice.title).slice(0, 200)}`] : []),
     `状态：${oneLine(notice.status).slice(0, 80) || 'unknown'}`,
+    ...(notice.submissionUpdate
+      ? [`任务单提交（submission_update）：revision ${notice.submissionUpdate.revision} · ${notice.submissionUpdate.event} · submission ${notice.submissionUpdate.submissionId} · round ${notice.submissionUpdate.ticketRound} · createdNewVersion=${notice.submissionUpdate.createdNewVersion}${notice.submissionUpdate.forced ? ' · forced=true' : ''}${notice.submissionUpdate.digest ? ` · digest=${notice.submissionUpdate.digest.slice(0, 16)}` : ''}${notice.submissionUpdate.summary ? ` · summary=${oneLine(notice.submissionUpdate.summary).slice(0, 160)}` : ''}${notice.submissionUpdate.contentPointer ? ` · contentPointer=${oneLine(notice.submissionUpdate.contentPointer).slice(0, 120)}` : ''}`]
+      : []),
     ...(failure ? [failureSummary(failure)] : []),
     ...(notice.caseId ? [`caseId：${notice.caseId}`] : []),
     ...(notice.jobId ? [`jobId：${notice.jobId}`] : []),

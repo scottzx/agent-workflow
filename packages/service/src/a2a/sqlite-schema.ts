@@ -113,6 +113,19 @@ export const GATEWAY_TABLES: TableSpec[] = [
     ],
   },
   {
+    // P1-6 ticket_submit idempotency (separate from dispatch ledger_requests).
+    name: 'ledger_ticket_submit_requests', kind: 'map', pk: ['request_key'], mapKeyColumn: 'request_key',
+    columns: [
+      { name: 'request_key', type: 'TEXT', external: true, notNull: true },
+      { name: 'job_id', type: 'TEXT', field: 'jobId' },
+      { name: 'step_key', type: 'TEXT', field: 'stepKey' },
+      { name: 'round', type: 'INTEGER', field: 'round' },
+      { name: 'submission_id', type: 'TEXT', field: 'submissionId' },
+      { name: 'revision', type: 'INTEGER', field: 'revision' },
+      { name: 'digest', type: 'TEXT', field: 'digest' },
+    ],
+  },
+  {
     name: 'ledger_events', kind: 'array', pk: ['sequence'], hotCold: true, ordinal: true,
     columns: [
       { name: 'sequence', type: 'INTEGER', field: 'sequence', notNull: true },

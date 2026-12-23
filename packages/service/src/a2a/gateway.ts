@@ -55,6 +55,12 @@ import {
 import { JobLedger, latestTimestampMs, stepFlowIsTerminal, type AttemptMetrics, type AttemptRoutingRecord, type BusinessAcceptance, type LedgerState, type ExecutionStatus, type LedgerPrepareInput, type LedgerObservation, type LedgerEvent, type LedgerJob, type LedgerJobView, type LedgerAttempt, type RequestRecord } from '../execution/ledger.js';
 import { invokeTicket, reopenForContinue, TicketError, TICKET_METHODS, type Ticket } from '../execution/ticket.js';
 import {
+  assertReviewerBindAuthorized, assertTicketSubmitGatewayAllowed, ledgerKey, latestExecutionSubmission,
+  projectTicketSubmission, reviewerSessionBindSchema, reviewerSessionGetSchema, splitGatewayTicketParams,
+  submissionEcho, submissionFanoutEventKey, submissionUpdatePayload, ticketSubmissionGetSchema,
+  TicketSubmissionError, type ExecutionTicketSubmission, type ReviewerSessionBinding,
+} from './ticket-submission-gateway.js';
+import {
   aggregateSessionSpectrum, causedByInputSchema, compareTraceSummaryRecency, makeEdgeId,
   projectTraceTopology as projectTraceTopologyView, RoutingReturnTracker,
   sanitizeTopologyEdge, summarizeSessionSpectrum, summarizeTraceTopology, TelemetryEdgeStore, telemetryTraceIdSchema,
@@ -1116,7 +1122,7 @@ const EXECUTION_METHODS = attachMethodReturns({
   ...TARGET_METHODS,
   ...DISCOVERY_METHODS,
   ...EXEMPLAR_METHODS,
-  execution_submit: { description: '向已登记目标提交任务；派发前持久保存jobId/attemptId和幂等请求。固定角色不接受cwd/preset覆盖。临时报告可用input.reportReview:{fileName}，机器文件检查与人工最终通过后父任务才完成。支持 input.routingSlot("worker"|"reviewer") 与 input.routingRoleId（或 roleId）自动读取 .1agents/roles/<roleId>/routing.json v2（或显式 input.routingFallback），并在派单边界自动回退及按 input.peerJobId 校验异模型族硬约束。可选 caseGoal 在全部预检通过后幂等开户并自动绑定 caseId（与显式 caseId 的 goal 冲突会 fail-closed）。可选 notifySessions 登记该任务或所属 case 的只读订阅。可选 input.lifecycleMode("trial"|"formal") 是网关侧治理参数，不转发给远端宿主：非该二值在落账前拒绝；formal 要求实际运行角色通过 formal 快照只读核验（或目标本身已发布 formal），否则 fail-closed；DelegationMirror.lifecycle_mode 优先投影调用方声明值，未声明时回退目标登记的 development.channel。', parameters: z.toJSONSchema(executionSubmitSchema) },
+  execution_submit: { description: '向已登记目标提交任务；派发前持久保存jobId/attemptId和幂等请求。固定角色不接受cwd/preset覆盖。临时报告可用input.reportReview:{fileName}，机器文件检查与人工最终通过后父任务才完成。支持 input.routingSlot("worker"|"reviewer") 与 input.routingRoleId（或 roleId）自动读取 .1agents/roles/<roleId>/routing.json v2（或显式 input.routingFallback），并在派单边界自动回退及按 input.peerJobId 校验异模型族硬约束。可选 caseGoal 在全部预检通过后幂等开户并自动绑定 caseId（与显式 caseId 的 goal 冲突会 fail-closed）。可选 notifySessions 登记该任务或所属 case 的只读订阅。可选 input.lifecycleMode("trial"|"formal") 仅网关治理、不转发宿主；formal 须经 formal 快照核验，否则 fail-closed。', parameters: z.toJSONSchema(executionSubmitSchema) },
   execution_continue: { description: '同任务显式继续或返工，新建执行轮次；旧终态不重新打开，受理未知/关闭时禁止新派发。沿用既有 lifecycleMode，传入不同档位会被拒绝（跨档位须用 replacesJobRef 开新任务）。PPT仅重试验收用input:{recoveryMode:"review_only",reviewTargetId,sourceSnapshotDirectory?}，复用冻结成稿，不派制作。', parameters: z.toJSONSchema(executionContinueSchema) },
   execution_cancel: { description: '持久关闭任务并取消执行；PPT交付默认级联全部子任务，通用任务可显式cascade=true。未知受理或失联保留未决状态，确认全部停止后才完成关闭。', parameters: z.toJSONSchema(executionCancelSchema) },
   execution_get: { description: '读取任务、执行轮次、父子关系、交付阶段进度、已有产物及关闭回执；查询进度不唤醒主会话。在途/未决历史单列。includeDelegationMirror=true 时额外返回只读的 L0 DelegationMirror 投影（delegationMirror），不写入执行账本。', parameters: z.toJSONSchema(executionGetSchema) },
@@ -1232,6 +1238,7 @@ interface ExecutionCancellation { jobId: string; attemptId: string; originSessio
 interface State { version: 1 | 2; jobs: Job[]; notices: NoticeRecord[]; ledger?: LedgerState; executionNotices?: ExecutionNotice[]; executionCancellations?: Record<string, ExecutionCancellation>; pptDeliveries?: any; reportReviews?: Record<string, ReportReviewRun>; processRequests?: ProcessRequest[];
   /** Read-only subscribers. Absent on gateway files written before multi-session notifications. */
   subscriptions?: NotificationSubscription[];
+  reviewerSessionBindings?: Record<string, ReviewerSessionBinding>;
   /** A shared space or role directory the host refused for a job; the task ran without it. */
   artifactSpaceRefusals?: Record<string, { at: string; path: string; reason: string }>;
   /** Declarative git-worktree isolations, keyed by opaque token. Private gateway state, never /manifest. */
@@ -3336,10 +3343,54 @@ export class RemoteAgentGateway {
     });
   }
   /** Merge job and case subscriptions, skip the owner session, and isolate each target queue. */
+  private fanoutTicketSubmissionUpdate(originSessionId: string, jobId: string, submission: ExecutionTicketSubmission,
+    createdNewVersion: boolean, forced?: boolean): void {
+    let view: ReturnType<JobLedger['get']>;
+    try { view = this.ledger.get(originSessionId, jobId); }
+    catch { return; }
+    this.fanoutSubscribers({
+      originSessionId, jobId, caseId: view.caseId, purpose: view.purpose, targetId: view.targetId, title: view.title,
+      event: 'progress', eventKey: submissionFanoutEventKey(jobId, submission.revision),
+      status: `ticket_submission:r${submission.revision}`,
+      summary: `任务单提交 revision ${submission.revision}（round ${submission.round}）`,
+      submissionUpdate: submissionUpdatePayload({ submission, createdNewVersion, forced }),
+    });
+  }
+  /**
+   * Gateway wrapper around execution `ticket_*`: strips gateway-only `questions`, forwards the P1-6 optional
+   * submit fields to execution (single-A is the sole submission authority), and announces newly created
+   * revisions through the existing subscription channel under the `submission_update` semantic label.
+   */
+  private invokeGatewayTicketMethod(method: string, params: unknown): Ticket & { submissionEcho?: ReturnType<typeof submissionEcho> } {
+    const { executionParams, gateway } = splitGatewayTicketParams(params);
+    if (method === 'ticket_submit') {
+      const jobId = typeof executionParams.jobId === 'string' ? executionParams.jobId : '';
+      if (!jobId) throw new Error('ticket_submit requires jobId');
+      const attemptId = typeof executionParams.attemptId === 'string' ? executionParams.attemptId : '';
+      const sessionId = typeof executionParams.sessionId === 'string' ? executionParams.sessionId : undefined;
+      const origin = this.ledger.executorOrigin(jobId, attemptId, sessionId ?? '');
+      const view = this.ledger.get(origin, jobId);
+      const before = this.ledger.ticket(origin, jobId);
+      assertTicketSubmitGatewayAllowed(view.executionStatus, before);
+      // No gateway-owned digest/replay decision: execution single-A owns idempotency and revision creation.
+      const ticketAfter = invokeTicket(this.ledger, method, executionParams, { rejectPersonRpc: true });
+      const after = latestExecutionSubmission(ticketAfter);
+      const beforeRevision = latestExecutionSubmission(before)?.revision ?? 0;
+      const createdNewVersion = Boolean(after && after.revision > beforeRevision);
+      if (after && createdNewVersion) {
+        const forced = gateway.forceResubmit === true;
+        this.fanoutTicketSubmissionUpdate(origin, jobId, after, true, forced);
+        return { ...ticketAfter, submissionEcho: submissionEcho(after, true) };
+      }
+      return { ...ticketAfter, ...(after ? { submissionEcho: submissionEcho(after, false) } : {}) };
+    }
+    return invokeTicket(this.ledger, method, executionParams, { rejectPersonRpc: true });
+  }
   private fanoutSubscribers(input: {
     originSessionId: string; jobId?: string; caseId?: string; purpose?: string; targetId?: string;
     event: SubscriberNotice['event']; eventKey: string; status: string; title?: string; summary?: string;
     artifacts?: SubscriberNotice['artifacts']; handoff?: SubscriberNotice['handoff']; processRequest?: SubscriberNotice['processRequest'];
+    submissionUpdate?: SubscriberNotice['submissionUpdate'];
     error?: SubscriberNotice['error'];
     /** P0.5: names the task that opened the request when this copy is an ancestor bubble-up. */
     sourceJobId?: string;
@@ -3385,6 +3436,7 @@ export class RemoteAgentGateway {
           ...(input.handoff ? { handoff: input.handoff } : {}),
           ...(input.processRequest ? { processRequest: input.processRequest } : {}),
           ...(input.sourceJobId ? { sourceJobId: input.sourceJobId } : {}),
+          ...(input.submissionUpdate ? { submissionUpdate: input.submissionUpdate } : {}),
           ...(input.error ? { error: input.error } : {}),
         };
         this.sessions.enqueueTarget({
@@ -8127,6 +8179,57 @@ export class RemoteAgentGateway {
       await this.scheduleAcceptedProposal(settled, input.jobId, input.proposalId);
       return settled;
     }
+    if (method === 'ticket_submission_get') {
+      const input = ticketSubmissionGetSchema.parse(params);
+      const ticket = this.ledger.ticket(input.originSessionId, input.jobId);
+      return projectTicketSubmission(ticket, this.state.reviewerSessionBindings, input.originSessionId, input.jobId);
+    }
+    if (method === 'reviewer_session_bind') {
+      const input = reviewerSessionBindSchema.parse(params);
+      const view = this.ledger.get(input.originSessionId, input.jobId);
+      const parent = this.ancestorJobsOf(input.jobId)[0];
+      assertReviewerBindAuthorized({
+        bindByOriginSessionId: input.bindByOriginSessionId,
+        jobOriginSessionId: view.originSessionId,
+        parentOriginSessionId: parent?.originSessionId,
+      });
+      const resolved = this.sessions.resolveTarget({ host: input.reviewerHost, sessionId: input.reviewerSessionId });
+      // M3 P0: reuse notification_subscribe as the reviewer authorization + delivery surface.
+      const subscriptionInput = notifySubscriptionInputSchema.parse({
+        scope: 'job', jobId: input.jobId,
+        target: { host: resolved.host, sessionId: resolved.sessionId },
+        role: 'observer', events: ['progress'],
+      });
+      const draft = materializeSubscription(input.originSessionId, subscriptionInput, { scope: 'job', jobId: input.jobId });
+      const key = ledgerKey(input.originSessionId, input.jobId);
+      const bindings = this.state.reviewerSessionBindings ?? {};
+      const binding: ReviewerSessionBinding = {
+        originSessionId: input.originSessionId, jobId: input.jobId,
+        reviewerHost: resolved.host, reviewerSessionId: resolved.sessionId,
+        boundByOriginSessionId: input.bindByOriginSessionId,
+        boundAt: bindings[key]?.boundAt ?? new Date().toISOString(),
+        subscriptionId: draft.subscriptionId,
+      };
+      this.attachSubscriptions(input.originSessionId, [subscriptionInput], { scope: 'job', jobId: input.jobId });
+      bindings[key] = binding;
+      this.state.reviewerSessionBindings = bindings;
+      this.save();
+      this.flush();
+      return binding;
+    }
+    if (method === 'reviewer_session_get') {
+      const input = reviewerSessionGetSchema.parse(params);
+      this.ledger.get(input.originSessionId, input.jobId);
+      const binding = this.state.reviewerSessionBindings?.[ledgerKey(input.originSessionId, input.jobId)];
+      return {
+        originSessionId: input.originSessionId, jobId: input.jobId, bound: Boolean(binding),
+          ...(binding ? { binding: {
+            reviewerHost: binding.reviewerHost, reviewerSessionId: binding.reviewerSessionId,
+            boundByOriginSessionId: binding.boundByOriginSessionId, boundAt: binding.boundAt,
+            subscriptionId: binding.subscriptionId,
+          } } : {}),
+      };
+    }
     if (Object.hasOwn(TICKET_METHODS, method)) {
       // Fail closed: an RPC/agent caller must never settle a proposal as a person. `ticket_proposal` is the
       // one method a human decides (governance proposals are two-key, human-only), so only the workbench page
@@ -8136,7 +8239,7 @@ export class RemoteAgentGateway {
       // by.kind === 'person' or an omitted `by` as forbidden (HTTP 403), so a real permission denial stays 403
       // while a bad body is 400. The coordinator MCP / DSH `ticket_proposal_decide` alias above maps its
       // `decidedBy` to an explicit coach `by` before reaching this same ticket path.
-      const ticket = invokeTicket(this.ledger, method, params, { rejectPersonRpc: true });
+      const ticket = this.invokeGatewayTicketMethod(method, params);
       const body = params && typeof params === 'object' ? params as { originSessionId?: string; jobId?: string; status?: string; proposalId?: string } : {};
       // Any accepted proposal (via /invoke or workbench) schedules one open backlog row when workbench.projectRoot is configured.
       if (method === 'ticket_proposal' && body.jobId && body.proposalId) await this.scheduleAcceptedProposal(ticket, body.jobId, body.proposalId);
@@ -12716,6 +12819,10 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
             return json(res, status, { error: error.code, message: error.message });
           }
           if (error instanceof TicketError) return json(res, error.code === 'forbidden' ? 403 : 409, { error: error.code === 'forbidden' ? 'forbidden' : 'conflict', message: error.message });
+          if (error instanceof TicketSubmissionError) {
+            const status = error.code === 'forbidden' ? 403 : error.code === 'blocked' ? 409 : 409;
+            return json(res, status, { error: error.code, message: error.message });
+          }
           // A step transition that is illegal for the step's current state is a 409 conflict; an unknown
           // step id is a 404. A parameter-validation failure (missing candidate / note / artifacts) is a
           // 400 bad request, never a missing route.
@@ -12765,6 +12872,10 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
       // Align /invoke with the workbench: deterministic policy/parameter failures are 4xx, never retryable 5xx.
       if ((error instanceof ProcessRequestError || error instanceof HumanReviewError || error instanceof TicketError) && error.code === 'forbidden') {
         return json(res, 403, { error: 'forbidden', message: error.message });
+      }
+      if (error instanceof TicketSubmissionError) {
+        const status = error.code === 'forbidden' ? 403 : 409;
+        return json(res, status, { error: error.code, message: error.message });
       }
       if (error instanceof RoomError) {
         const status = error.code === 'not_found' ? 404 : error.code === 'forbidden' ? 403 : error.code === 'conflict' || error.code === 'full' ? 409 : 400;

@@ -22,6 +22,7 @@ import type { ArtifactSpace } from '../execution/spaces.js';
 import type { CaseRecord } from '../execution/cases.js';
 import type { CaseFact, CaseReceipt } from '../execution/externals.js';
 import type { Ticket } from '../execution/ticket.js';
+import type { TicketSubmitIdempotencyRecord } from '../execution/ticket-submission.js';
 import type { AsyncTodoBoard } from '../execution/async-todo.js';
 import type { TelemetryEdgeFilter, TopologyEdge } from '../execution/topology-telemetry.js';
 
@@ -41,6 +42,8 @@ export interface LedgerDelta {
   deleteAttemptIds: string[];
   upsertRequests: Record<string, RequestRecord>;
   deleteRequestKeys: string[];
+  upsertTicketSubmitRequests?: Record<string, TicketSubmitIdempotencyRecord>;
+  deleteTicketSubmitRequestKeys?: string[];
   /** Events appended by this mutation (their physical `ord` is assigned by the backend). */
   appendEvents: LedgerEvent[];
   /** Set instead of {@link appendEvents} when events were removed (rare, e.g. cold commit). */
@@ -81,6 +84,8 @@ export interface LedgerBackend {
   persistDelta(delta: LedgerDelta): void;
   /** O(log N) idempotency-key lookup across both hot and cold partitions. */
   findRequest(requestKey: string): RequestRecord | undefined;
+  /** P1-6 ticket_submit idempotency lookup (persists independently of dispatch `requests`). */
+  findTicketSubmitRequest?(requestKey: string): TicketSubmitIdempotencyRecord | undefined;
   /** Point lookup of a job in either partition (hot or cold). */
   findJob(jobId: string): LedgerJob | undefined;
   findAttempt(attemptId: string): LedgerAttempt | undefined;
@@ -124,6 +129,7 @@ export interface GatewayWrapperState {
   sessionAliases?: Record<string, unknown>;
   /** Per-origin-session saved option preferences for unified two-step optionMode="last". */
   sessionOptionPreferences?: Record<string, unknown>;
+  reviewerSessionBindings?: Record<string, unknown>;
 }
 
 /**
