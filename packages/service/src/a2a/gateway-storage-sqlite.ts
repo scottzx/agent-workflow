@@ -37,6 +37,7 @@ import type { ArtifactSpace } from '../execution/spaces.js';
 import type { CaseRecord } from '../execution/cases.js';
 import type { CaseFact, CaseReceipt } from '../execution/externals.js';
 import type { Ticket } from '../execution/ticket.js';
+import type { TicketSubmitIdempotencyRecord } from '../execution/ticket-submission.js';
 import type { AsyncTodoBoard } from '../execution/async-todo.js';
 import { sanitizeTopologyEdge, type TelemetryEdgeFilter, type TopologyEdge } from '../execution/topology-telemetry.js';
 import type {
@@ -128,6 +129,19 @@ export class SqliteLedgerBackend implements LedgerBackend {
     }
     for (const key of delta.deleteRequestKeys) db.run('DELETE FROM ledger_requests WHERE request_key = ?', encodeKey(key));
 
+    const upsertTicketSubmit = delta.upsertTicketSubmitRequests ?? {};
+    const deleteTicketSubmitKeys = delta.deleteTicketSubmitRequestKeys ?? [];
+    if (Object.keys(upsertTicketSubmit).length) {
+      const spec = gatewayTable('ledger_ticket_submit_requests');
+      const statement = this.stmt(insertSql(spec));
+      for (const [key, record] of Object.entries(upsertTicketSubmit)) {
+        statement.run(...buildRowValues(spec, record as unknown as Record<string, unknown>, { externalKey: key, ord: 0 }));
+      }
+    }
+    for (const key of deleteTicketSubmitKeys) {
+      db.run('DELETE FROM ledger_ticket_submit_requests WHERE request_key = ?', encodeKey(key));
+    }
+
     // 3) Events: append-only in the common case (assigning fresh hot `ord`s after the current max),
     //    or a full hot-partition replace when the operation removed events.
     if (delta.replaceEvents) {
@@ -213,6 +227,28 @@ export class SqliteLedgerBackend implements LedgerBackend {
     const record = rowToRecord(spec, row) as Record<string, unknown>;
     return { digest: String(record.digest ?? ''), jobId: String(record.jobId ?? ''), attemptId: String(record.attemptId ?? '') };
     });
+  }
+
+  findTicketSubmitRequest(requestKey: string): TicketSubmitIdempotencyRecord | undefined {
+    return runStorage(() => {
+      if (!this.tableExists('ledger_ticket_submit_requests')) return undefined;
+      const spec = gatewayTable('ledger_ticket_submit_requests');
+      const row = this.db.get('SELECT * FROM ledger_ticket_submit_requests WHERE request_key = ?', encodeKey(requestKey));
+      if (!row) return undefined;
+      const record = rowToRecord(spec, row) as Record<string, unknown>;
+      return {
+        jobId: String(record.jobId ?? ''),
+        stepKey: String(record.stepKey ?? ''),
+        round: Number(record.round ?? 0),
+        submissionId: String(record.submissionId ?? ''),
+        revision: Number(record.revision ?? 0),
+        digest: String(record.digest ?? ''),
+      };
+    });
+  }
+
+  private tableExists(name: string): boolean {
+    return Boolean(this.db.get("SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = ?", name));
   }
 
   findJob(jobId: string): LedgerJob | undefined {
@@ -573,6 +609,7 @@ export class SqliteGatewayStorage implements GatewayStorage {
     const events = this.readHotArray('ledger_events') as LedgerEvent[];
     const acceptances = this.readMapOfArrays('ledger_acceptances', hotJobIds) as Record<string, BusinessAcceptance[]>;
     const tickets = this.filterByHotJob(this.readAllMap('ledger_tickets'), hotJobIds);
+    const ticketSubmitRequests = this.readTicketSubmitRequestsForHotJobs();
     if (!sourceId) {
       // Fresh database with no ledger yet: let `JobLedger` mint a fresh sourceId and persist on first write.
       if (!Object.keys(jobs).length && !Object.keys(attempts).length && !events.length) return undefined;
@@ -584,6 +621,7 @@ export class SqliteGatewayStorage implements GatewayStorage {
       nextSequence: Number(getMeta(this.db, 'ledger_next_sequence') ?? 1),
       acceptances,
       tickets: tickets as Record<string, Ticket>,
+      ticketSubmitRequests,
       handoffs: this.readAllArray('ledger_handoffs') as Handoff[],
       conventions: this.readAllArray('ledger_conventions') as HandoffConvention[],
       artifactSpaces: this.readAllArray('ledger_artifact_spaces') as ArtifactSpace[],
@@ -614,6 +652,27 @@ export class SqliteGatewayStorage implements GatewayStorage {
 
   private tableExists(name: string): boolean {
     return Boolean(this.db.get("SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = ?", name));
+  }
+
+  /** P1-6 ticket_submit idempotency rows for hot jobs only (cold replay uses `findTicketSubmitRequest`). */
+  private readTicketSubmitRequestsForHotJobs(): Record<string, TicketSubmitIdempotencyRecord> {
+    if (!this.tableExists('ledger_ticket_submit_requests')) return {};
+    const spec = gatewayTable('ledger_ticket_submit_requests');
+    const output: Record<string, TicketSubmitIdempotencyRecord> = {};
+    for (const row of this.db.all(
+      "SELECT r.* FROM ledger_ticket_submit_requests r INNER JOIN ledger_jobs j ON r.job_id = j.job_id WHERE j.partition = 'hot' ORDER BY r.rowid",
+    )) {
+      const record = rowToRecord(spec, row) as Record<string, unknown>;
+      output[rowMapKey(spec, row)] = {
+        jobId: String(record.jobId ?? ''),
+        stepKey: String(record.stepKey ?? ''),
+        round: Number(record.round ?? 0),
+        submissionId: String(record.submissionId ?? ''),
+        revision: Number(record.revision ?? 0),
+        digest: String(record.digest ?? ''),
+      };
+    }
+    return output;
   }
 
   private readMapOfArrays(table: string, hotJobIds: Set<string>): Record<string, unknown[]> {

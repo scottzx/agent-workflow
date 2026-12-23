@@ -767,6 +767,7 @@ class LedgerOverlay {
   private readonly jobs: CowMap<LedgerJob>;
   private readonly attempts: CowMap<LedgerAttempt>;
   private readonly requests: CowMap<RequestRecord>;
+  private readonly ticketSubmitRequests: CowMap<TicketSubmitIdempotencyRecord>;
   private readonly acceptances: CowMap<BusinessAcceptance[]>;
   private readonly tickets: CowMap<Ticket>;
   private readonly cases: CowMap<CaseRecord>;
@@ -775,6 +776,7 @@ class LedgerOverlay {
   private readonly jobsProxy: Record<string, LedgerJob>;
   private readonly attemptsProxy: Record<string, LedgerAttempt>;
   private readonly requestsProxy: Record<string, RequestRecord>;
+  private readonly ticketSubmitRequestsProxy: Record<string, TicketSubmitIdempotencyRecord>;
   private readonly acceptancesProxy: Record<string, BusinessAcceptance[]>;
   private readonly ticketsProxy: Record<string, Ticket>;
   private readonly casesProxy: Record<string, CaseRecord>;
@@ -786,6 +788,7 @@ class LedgerOverlay {
     this.jobs = new CowMap(liveState.jobs);
     this.attempts = new CowMap(liveState.attempts);
     this.requests = new CowMap(liveState.requests);
+    this.ticketSubmitRequests = new CowMap(liveState.ticketSubmitRequests ?? {});
     this.acceptances = new CowMap(liveState.acceptances);
     this.tickets = new CowMap(liveState.tickets ?? {});
     this.cases = new CowMap(liveState.cases ?? {});
@@ -794,6 +797,7 @@ class LedgerOverlay {
     this.jobsProxy = cowMapProxy(this.jobs);
     this.attemptsProxy = cowMapProxy(this.attempts);
     this.requestsProxy = cowMapProxy(this.requests);
+    this.ticketSubmitRequestsProxy = cowMapProxy(this.ticketSubmitRequests);
     this.acceptancesProxy = cowMapProxy(this.acceptances);
     this.ticketsProxy = cowMapProxy(this.tickets);
     this.casesProxy = cowMapProxy(this.cases);
@@ -808,7 +812,7 @@ class LedgerOverlay {
       set: (_target, prop, value) => { this.write(prop, value); return true; },
       has: (_target, prop) => typeof prop === 'string',
       ownKeys: () => ['version', 'sourceId', 'jobs', 'attempts', 'requests', 'events', 'nextSequence',
-        'acceptances', 'tickets', 'handoffs', 'conventions', 'artifactSpaces', 'cases', 'receipts', 'facts', 'asyncTodos'],
+        'acceptances', 'tickets', 'ticketSubmitRequests', 'handoffs', 'conventions', 'artifactSpaces', 'cases', 'receipts', 'facts', 'asyncTodos'],
       getOwnPropertyDescriptor: (_target, prop) => {
         if (typeof prop === 'string') return { configurable: true, enumerable: true, writable: true, value: this.read(prop) };
         return undefined;
@@ -825,6 +829,7 @@ class LedgerOverlay {
       case 'jobs': return this.jobsProxy;
       case 'attempts': return this.attemptsProxy;
       case 'requests': return this.requestsProxy;
+      case 'ticketSubmitRequests': return this.ticketSubmitRequestsProxy;
       case 'acceptances': return this.acceptancesProxy;
       case 'tickets': return this.ticketsProxy;
       case 'cases': return this.casesProxy;
@@ -929,6 +934,13 @@ class LedgerOverlay {
       if (!previous || !sameJson(previous, record)) upsertRequests[key] = record;
     }
     const deleteRequestKeys = this.requests.removedKeys();
+    const liveTicketSubmit = live.ticketSubmitRequests ?? {};
+    const upsertTicketSubmitRequests: Record<string, TicketSubmitIdempotencyRecord> = {};
+    for (const [key, record] of this.ticketSubmitRequests.changedEntries()) {
+      const previous = owns(liveTicketSubmit, key) ? liveTicketSubmit[key] : undefined;
+      if (!previous || !sameJson(previous, record)) upsertTicketSubmitRequests[key] = record;
+    }
+    const deleteTicketSubmitRequestKeys = this.ticketSubmitRequests.removedKeys();
     const appendEvents = this.events.appendedEvents.filter(event => !(rehydratedEventIds?.has(event.eventId) ?? false));
     const replaceEvents = this.events.replacedEvents;
 
@@ -965,6 +977,8 @@ class LedgerOverlay {
     return {
       sourceId: this.scalars.sourceId, nextSequence: this.scalars.nextSequence,
       upsertJobs, deleteJobIds, upsertAttempts, deleteAttemptIds, upsertRequests, deleteRequestKeys,
+      ...(Object.keys(upsertTicketSubmitRequests).length ? { upsertTicketSubmitRequests } : {}),
+      ...(deleteTicketSubmitRequestKeys.length ? { deleteTicketSubmitRequestKeys } : {}),
       appendEvents, ...(replaceEvents ? { replaceEvents } : {}),
       acceptancesChanged: Object.keys(acceptances).length > 0, acceptances,
       ticketsChanged: Object.keys(tickets).length > 0, tickets,
@@ -998,6 +1012,11 @@ class LedgerOverlay {
     for (const [attemptId, attempt] of this.attempts.changedEntries()) { state.attempts[attemptId] = attempt; this.index(attempt.jobId, attemptId); }
     for (const key of this.requests.removedKeys()) delete state.requests[key];
     for (const [key, record] of this.requests.changedEntries()) state.requests[key] = record;
+    if (this.ticketSubmitRequests.changedEntries().length || this.ticketSubmitRequests.removedKeys().length) {
+      state.ticketSubmitRequests ??= {};
+      for (const key of this.ticketSubmitRequests.removedKeys()) delete state.ticketSubmitRequests[key];
+      for (const [key, record] of this.ticketSubmitRequests.changedEntries()) state.ticketSubmitRequests[key] = record;
+    }
     for (const [key, list] of this.acceptances.changedEntries()) state.acceptances[key] = list;
     if (this.tickets.changedEntries().length) { state.tickets ??= {}; for (const [key, ticket] of this.tickets.changedEntries()) state.tickets[key] = ticket; }
     if (this.cases.changedEntries().length) { state.cases ??= {}; for (const [key, record] of this.cases.changedEntries()) state.cases[key] = record; }
@@ -1048,11 +1067,13 @@ export class JobLedger {
       if (initial.version !== 1 || !initial.sourceId || !initial.jobs || !initial.attempts || !initial.requests || !Array.isArray(initial.events)
         || !Number.isSafeInteger(initial.nextSequence) || !initial.acceptances) throw new Error('Invalid execution ledger state');
       this.state = { ...clone(initial), tickets: clone(initial.tickets ?? {}), handoffs: clone(initial.handoffs ?? []),
+        ticketSubmitRequests: clone(initial.ticketSubmitRequests ?? {}),
         conventions: clone(initial.conventions ?? []), artifactSpaces: clone(initial.artifactSpaces ?? []),
         cases: clone(initial.cases ?? {}), receipts: clone(initial.receipts ?? []), facts: clone(initial.facts ?? []),
         asyncTodos: clone(initial.asyncTodos ?? {}) };
     } else {
       this.state = { version: 1, sourceId: randomUUID(), jobs: {}, attempts: {}, requests: {}, events: [], nextSequence: 1, acceptances: {}, tickets: {},
+        ticketSubmitRequests: {},
         handoffs: [], conventions: [], artifactSpaces: [], cases: {}, receipts: [], facts: [], asyncTodos: {} };
     }
     for (const [attemptId, attempt] of Object.entries(this.state.attempts)) this.indexAttempt(attempt.jobId, attemptId);
@@ -1289,7 +1310,7 @@ export class JobLedger {
     for (const step of job.steps ?? []) {
       if (step.status !== 'passed') continue;
       for (const artifact of step.frozenArtifacts ?? []) {
-        const key = `${artifact.path} ${artifact.digest}`;
+        const key = `${artifact.path}${artifact.digest}`;
         if (seenArtifacts.has(key)) continue;
         seenArtifacts.add(key);
         artifacts.push(clone(artifact));
