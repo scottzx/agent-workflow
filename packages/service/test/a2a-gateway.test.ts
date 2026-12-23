@@ -832,11 +832,12 @@ test('a follow-up keeps the selected model unless it passes a new one', async t 
   assert.equal(f.backend.prepares[1]!.sessionId, keptFinal.sessionId);
   assert.equal('provider' in f.backend.prepares[1]!, false, 'no new selection is sent');
   assert.deepEqual([keptFinal.provider, keptFinal.model], ['deepseek', 'deepseek-v4']);
-  const switched = await gateway.invoke('remote_agent_message', { remote: 'wsl', originSessionId: 'parent-a', taskId: first.taskId, prompt: 'switch', provider: 'deepseek', model: 'deepseek-v4-pro' }) as any;
-  const switchedFinal = await settled(gateway, switched.taskId);
-  assert.equal(switchedFinal.sessionId, keptFinal.sessionId);
-  assert.equal(f.backend.prepares[2]!.model, 'deepseek-v4-pro');
-  assert.deepEqual([switchedFinal.provider, switchedFinal.model], ['deepseek', 'deepseek-v4-pro']);
+  // R3: the Job's frozen dispatch policy cannot be replaced by a continue/message round; a different
+  // model requires a new Job with replacesJobRef.
+  await assert.rejects(
+    gateway.invoke('remote_agent_message', { remote: 'wsl', originSessionId: 'parent-a', taskId: first.taskId, prompt: 'switch', provider: 'deepseek', model: 'deepseek-v4-pro' }),
+    (error: unknown) => error instanceof Error && (error as { code?: unknown }).code === 'POLICY_CONFLICT',
+  );
 });
 
 test('ACP presets and half-specified models are rejected before dispatch', async t => {

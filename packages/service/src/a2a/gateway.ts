@@ -51,7 +51,7 @@ import {
   resolveAtomicTaskOutcome, runAtomicTaskScriptGate,
   type AtomicTaskFreeze, type AtomicTaskOutcome, type AtomicTaskReceipt,
 } from '../execution/atomic-task.js';
-import { JobLedger, latestTimestampMs, stepFlowIsTerminal, type AttemptMetrics, type AttemptRoutingRecord, type BusinessAcceptance, type LedgerState, type ExecutionStatus, type LedgerPrepareInput, type LedgerObservation, type LedgerEvent, type LedgerJob, type LedgerJobView, type LedgerAttempt, type RequestRecord } from '../execution/ledger.js';
+import { AcceptanceConflictError, JobLedger, actualRoutingOf, latestTimestampMs, stepFlowIsTerminal, type AttemptMetrics, type AttemptRoutingRecord, type BusinessAcceptance, type LedgerState, type ExecutionStatus, type LedgerPrepareInput, type LedgerObservation, type LedgerEvent, type LedgerJob, type LedgerJobView, type LedgerAttempt, type RequestRecord } from '../execution/ledger.js';
 import { invokeTicket, reopenForContinue, TicketError, TICKET_METHODS, type Ticket } from '../execution/ticket.js';
 import {
   aggregateSessionSpectrum, causedByInputSchema, compareTraceSummaryRecency, makeEdgeId,
@@ -134,6 +134,8 @@ import {
 } from '../execution/step-driver.js';
 import { StepOrchestrationError, type FrozenStepArtifact, type StepDecider } from '../execution/step-orchestration.js';
 import { createChecklistScriptRunner } from '../execution/step-script-runner.js';
+import { DispatchPolicyError, freezeGatewayDispatchPolicy, policyDigestOf } from './dispatch-policy.js';
+import type { DispatchPolicySlotSource, FrozenDispatchPolicy } from '../execution/dispatch-policy.js';
 
 import { assertSafeRoleId, assetLifecycleSchema, computeAcceptanceLock, formatSkillPointerHeader, materializeSkillPack,
   resolveSkillPackGraph, roleAssetLifecycleDirectory, verifyRoleFormalLifecycle, type AcceptanceLock, type MountedSkill,
@@ -4456,6 +4458,10 @@ export class RemoteAgentGateway {
     }).strict();
     let preRoutingPolicy: { slot: RoutingSlotV2; peerActualEndpoint?: RoutingEndpoint } | undefined;
     let preRoutingDeliveryMode: DeliveryMode | undefined;
+    let preInitialPick: RoutingEndpoint | undefined;
+    let preSlotSource: DispatchPolicySlotSource | undefined;
+    let prePeerSource = 'none';
+    let prePeerEndpoint: RoutingEndpoint | undefined;
 
     if (preFields.routingFallback !== undefined) {
       const parsedFallback = routingFallbackSchema.parse(preFields.routingFallback);
@@ -4468,7 +4474,7 @@ export class RemoteAgentGateway {
       const declaresReadOnly = fallbackCandidates.some(candidate => candidate.readOnly === true);
       const peerJobLookupId = parsedFallback.peerJobId ?? preExplicitPeerJobId
         ?? (declaresReadOnly ? input.parentJobRef?.jobId : undefined);
-      if (parsedFallback.peerJobId !== undefined) resolvedPeerJobId = parsedFallback.peerJobId;
+      if (parsedFallback.peerJobId !== undefined) { resolvedPeerJobId = parsedFallback.peerJobId; prePeerSource = 'peerJobId'; }
       if (peerJobLookupId) {
         const recordedPeer = this.resolvePeerActualEndpoint(input.originSessionId, peerJobLookupId, true)!;
         // The ledger record is the authority. A caller-declared peerActualEndpoint must not hide a
@@ -4481,6 +4487,8 @@ export class RemoteAgentGateway {
           }
         }
         peerEndpoint = recordedPeer;
+        prePeerEndpoint = recordedPeer;
+        if (prePeerSource === 'none') prePeerSource = peerJobLookupId ? 'peerJobId' : 'peerActualEndpoint';
       }
       // Refuse an unverifiable read-only slot BEFORE ledger.prepare (0 orphan jobs) instead of
       // dispatching it with the invariant silently skipped.
@@ -4488,6 +4496,7 @@ export class RemoteAgentGateway {
         throw new Error('routingFallback readOnly endpoints require peerActualEndpoint, peerJobId, or parentJobRef.jobId to verify the cross-model-family invariant');
       }
       preRoutingPolicy = { slot: parsedFallback.slot, ...(peerEndpoint ? { peerActualEndpoint: peerEndpoint } : {}) };
+      preSlotSource = 'fallback';
     } else if (preFields.provider === undefined && preFields.model === undefined && resolved.target.binding.provider === undefined && resolved.target.binding.model === undefined) {
       const inferredSlot: 'worker' | 'reviewer' | undefined = preExplicitRoutingSlot
         ?? (input.purpose === 'worker' || input.purpose === 'implement'
@@ -4524,6 +4533,9 @@ export class RemoteAgentGateway {
             ? this.resolvePeerActualEndpoint(input.originSessionId, peerJobLookupId, inferredSlot === 'reviewer' || Boolean(preExplicitPeerJobId))
             : undefined;
           preRoutingPolicy = { slot, ...(peerEndpoint ? { peerActualEndpoint: peerEndpoint } : {}) };
+          preSlotSource = 'routing';
+          prePeerEndpoint = peerEndpoint;
+          if (peerEndpoint) prePeerSource = peerJobLookupId ? (preExplicitPeerJobId ? 'peerJobId' : 'parentJobRef') : 'peerActualEndpoint';
         }
       }
     }
@@ -4538,6 +4550,7 @@ export class RemoteAgentGateway {
         ...(preRoutingPolicy.peerActualEndpoint ? { peerActualEndpoint: preRoutingPolicy.peerActualEndpoint } : {}),
       });
       preRoutingDeliveryMode = initialPick.endpoint.deliveryMode;
+      preInitialPick = initialPick.endpoint;
       const preContractDeliveryMode = preFields.resultContract && typeof preFields.resultContract === 'object'
         ? (preFields.resultContract as { deliveryMode?: unknown }).deliveryMode
         : undefined;
@@ -4623,6 +4636,33 @@ export class RemoteAgentGateway {
     }
     // Materialize gateway-owned projections into the SAME tree the host will execute in. For an isolated
     // dispatch this is the temporary worktree, never the business working tree.
+    // R1/R3: freeze the gateway's routing policy BEFORE prepare so prepare(),
+    // recordDeclaredRouting() and accept({ routing }) all carry the SAME policyDigest.
+    // A dispatch with no expressible model route stays legacy: neither carrier gets a digest.
+    const preDeclaredResultMode = preFields.resultContract && typeof preFields.resultContract === 'object'
+      ? deliveryModeSchema.safeParse((preFields.resultContract as { deliveryMode?: unknown }).deliveryMode).data : undefined;
+    // Conflict validation stays at the existing requestedDeliveryMode() boundary so a mismatch
+    // keeps the same error envelope; the snapshot only needs a best-effort mode.
+    const frozenDeliveryMode = deliveryModeSchema.safeParse(preFields.deliveryMode ?? preRoutingDeliveryMode).data
+      ?? preDeclaredResultMode ?? options.previous?.deliveryMode ?? 'artifacts';
+    const frozenReadOnly = sandboxInput.sandboxMode === 'read-only'
+      || Boolean(preRoutingPolicy && [preRoutingPolicy.slot.primary, ...preRoutingPolicy.slot.fallbacks].some(candidate => candidate.readOnly === true));
+    const pinnedProvider = preFields.provider ?? resolved.target.binding.provider;
+    const pinnedModel = preFields.model ?? resolved.target.binding.model;
+    const frozenPrimary = preInitialPick ?? (pinnedProvider !== undefined && pinnedModel !== undefined
+      ? { provider: String(pinnedProvider), model: String(pinnedModel), deliveryMode: frozenDeliveryMode } : undefined);
+    const frozenPolicy: FrozenDispatchPolicy | undefined = frozenPrimary
+      ? freezeGatewayDispatchPolicy({
+        slotSource: preSlotSource ?? (hasPinnedRoute ? 'explicit' : 'default'),
+        ...(preRoutingPolicy ? { slot: preRoutingPolicy.slot } : {}),
+        initialPick: frozenPrimary,
+        peer: { source: prePeerSource, ...(prePeerEndpoint ? { endpoint: prePeerEndpoint } : {}) },
+        deliveryMode: frozenDeliveryMode, readOnly: frozenReadOnly,
+        ...(effectiveLifecycleMode ? { lifecycleMode: effectiveLifecycleMode } : {}),
+        target: { targetId: resolved.target.targetId, configVersion: resolved.configVersion,
+          connectionId: resolved.connection.connectionId, connectionVersion: resolved.connectionVersion },
+      })
+      : undefined;
     let prepared: ReturnType<JobLedger['prepare']>;
     try {
       if (createdIsolation && acceptanceInput.acceptance !== undefined) {
@@ -4661,6 +4701,7 @@ export class RemoteAgentGateway {
       ...(mountedSkills ? { mountedSkills } : {}), ...(acceptanceLock ? { acceptanceLock } : {}),
       // A NEW job freezes the resolved trace; a continue keeps whatever the job already has.
       ...(!options.jobId && causalityPlan.traceId ? { traceId: causalityPlan.traceId } : {}),
+      ...(frozenPolicy ? { dispatchPolicy: frozenPolicy } : {}),
       requestDigestInput, jobId: options.jobId, targetSnapshot: { ...this.targetSnapshot(resolved), ...(development ? { development } : {}), ...(effectiveLifecycleMode ? { lifecycleMode: effectiveLifecycleMode } : {}), ...(reportRequest !== undefined ? { provider: 'report_review', targetKind: 'workflow', driver: 'report_review' } : {}) },
       operation: options.jobId ? 'continue' : 'submit' });
     } catch (error) {
@@ -4688,6 +4729,16 @@ export class RemoteAgentGateway {
       return this.ledgerView(input.originSessionId, prepared.job.jobId);
     }
     const { job, attempt } = prepared;
+    const policyDigest = policyDigestOf(frozenPolicy);
+    // Declared submission-time route: initialPick + the SAME digest, recorded after prepare and
+    // BEFORE the fallback loop. accept() alone promotes it to actual.
+    if (frozenPrimary && policyDigest) {
+      const declaredRoute: AttemptRoutingRecord = {
+        selected: { ...frozenPrimary, deliveryMode: frozenDeliveryMode },
+        fallbacks: [], elapsedMs: 0, routeSource: 'declared', policyDigest,
+      };
+      this.ledger.recordDeclaredRouting(attempt.attemptId, declaredRoute, policyDigest);
+    }
     if (!options.jobId && resolved.cwd) this.noteWorkspaceDispatch(input.originSessionId, job.jobId, resolved.cwd);
     if (createdIsolation) {
       createdIsolation.jobId = job.jobId;
@@ -5039,9 +5090,12 @@ export class RemoteAgentGateway {
 
       // The recorded delivery mode is the mode the accepted hop actually ran with.
       const dispatchedMode = selectedHop?.mode ?? dispatchHop.mode;
+      const actualDigest = policyDigest;
       const routingRecord: AttemptRoutingRecord | undefined = selectedRoute
-        ? { selected: { ...selectedRoute, deliveryMode: dispatchedMode }, fallbacks: fallbackEvents, elapsedMs: this.now() - dispatchStartedAt }
-        : (provider && model ? { selected: { provider, model, deliveryMode: dispatchedMode }, fallbacks: [], elapsedMs: this.now() - dispatchStartedAt } : undefined);
+        ? { selected: { ...selectedRoute, deliveryMode: dispatchedMode }, fallbacks: fallbackEvents, elapsedMs: this.now() - dispatchStartedAt,
+          ...(actualDigest ? { routeSource: 'actual' as const, policyDigest: actualDigest } : {}) }
+        : (provider && model ? { selected: { provider, model, deliveryMode: dispatchedMode }, fallbacks: [], elapsedMs: this.now() - dispatchStartedAt,
+          ...(actualDigest ? { routeSource: 'actual' as const, policyDigest: actualDigest } : {}) } : undefined);
 
       const acceptedJob = this.accept(task, { remote: resolved.remote, remoteEndpoint: resolved.endpoint, originSessionId: options.notificationOrigin ?? input.originSessionId, cwd: resolved.cwd!,
         agentPreset: resolved.agentPreset, title: input.title ?? (typeof fields.title === 'string' ? fields.title : undefined),
@@ -5105,26 +5159,15 @@ export class RemoteAgentGateway {
   private resolvePeerActualEndpoint(originSessionId: string, peerJobId: string, required: boolean): RoutingEndpoint | undefined {
     const peer = this.ledger.get(originSessionId, peerJobId);
     const ordered = [...peer.attempts].reverse();
-    const withRoute = ordered.find(a => a.routing?.selected);
-    if (withRoute?.routing?.selected) {
+    const withRoute = ordered.find(a => actualRoutingOf(a)?.selected);
+    const actual = withRoute ? actualRoutingOf(withRoute)?.selected : undefined;
+    if (actual) {
       return {
-        provider: withRoute.routing.selected.provider,
-        model: withRoute.routing.selected.model,
-        deliveryMode: deliveryModeSchema.safeParse(withRoute.routing.selected.deliveryMode).data ?? 'workspace_git',
-        ...(withRoute.routing.selected.readOnly !== undefined ? { readOnly: withRoute.routing.selected.readOnly } : {}),
-        ...(withRoute.routing.selected.family ? { family: withRoute.routing.selected.family } : {}),
-      };
-    }
-    const withInputModel = ordered.find(a => {
-      const inp = a.input as Record<string, unknown> | undefined;
-      return typeof inp?.provider === 'string' && typeof inp?.model === 'string';
-    });
-    if (withInputModel) {
-      const inp = withInputModel.input as Record<string, unknown>;
-      return {
-        provider: String(inp.provider),
-        model: String(inp.model),
-        deliveryMode: deliveryModeSchema.safeParse(inp.deliveryMode).data ?? 'workspace_git',
+        provider: actual.provider,
+        model: actual.model,
+        deliveryMode: deliveryModeSchema.safeParse(actual.deliveryMode).data ?? 'workspace_git',
+        ...(actual.readOnly !== undefined ? { readOnly: actual.readOnly } : {}),
+        ...(actual.family ? { family: actual.family } : {}),
       };
     }
     if (required) {
@@ -7768,7 +7811,12 @@ export class RemoteAgentGateway {
         ...(configured.state ? { state: configured.state } : {}) };
     }
     if (method === 'execution_review') {
-      const { originSessionId, jobId, ...review } = executionReviewSchema.parse(params);
+      // P1-5: optional caller idempotency token. Accepted on the /invoke boundary without changing the
+      // published /manifest bytes (A36 red line), then forwarded to ledger.acceptance().
+      const { clientRequestId, ...reviewParams } = params && typeof params === 'object' && !Array.isArray(params)
+        ? params as Record<string, unknown> : {};
+      const maybeClientRequestId = clientRequestId === undefined ? undefined : string.parse(clientRequestId);
+      const { originSessionId, jobId, ...review } = executionReviewSchema.parse(reviewParams);
       // §5.4 item 4 acceptance boundary: NO caller may claim to be a person over RPC — for every job,
       // Async Todo or not (exactly like `step_decide`). The workbench page / trusted relay records person.
       if (review.decidedBy.kind === 'person') {
@@ -7783,7 +7831,8 @@ export class RemoteAgentGateway {
       if (this.isAsyncTodoQueueJobId(originSessionId, jobId)) {
         throw new TicketError('execution_review is refused for a vertical Async Todo queue job; review each queue item through async_todo_review (workbench /acceptance writes the whole-contract acceptance)', 'conflict');
       }
-      const recorded = this.ledger.acceptance(originSessionId, jobId, review);
+      const recorded = this.ledger.acceptance(originSessionId, jobId,
+        { ...review, ...(maybeClientRequestId !== undefined ? { clientRequestId: maybeClientRequestId } : {}) });
       // Persist the business decision BEFORE any ff-only merge can touch the target repository.
       this.flush();
       const isolation = review.reviewStatus === 'accepted' ? await this.finalizeWorktreeIsolation(originSessionId, jobId) : undefined;
@@ -9418,20 +9467,13 @@ export class RemoteAgentGateway {
       } catch (error) { return { status: 'failed', error: error instanceof Error ? error.message : String(error) }; }
       const candidates = [slotRouting.primary, ...slotRouting.fallbacks];
       if (slotRoutingProfile === 'reviewer' || candidates.some(candidate => candidate.readOnly === true)) {
-        const workerAttempt = [...job.attempts].reverse().find(attempt => attempt.operation === 'submit' || attempt.sessionRole === 'executor');
-        const actual = workerAttempt?.routing?.selected;
-        const workerInput = workerAttempt?.input as Record<string, unknown> | undefined;
+        const workerAttempt = [...job.attempts].reverse().find(attempt => actualRoutingOf(attempt)?.selected
+          && (attempt.operation === 'submit' || attempt.sessionRole === 'executor'));
+        const actual = workerAttempt ? actualRoutingOf(workerAttempt)?.selected : undefined;
         if (actual) {
           try {
             peerActualEndpoint = { provider: actual.provider, model: actual.model, deliveryMode: deliveryModeSchema.parse(actual.deliveryMode ?? 'workspace_git'),
               ...(actual.readOnly !== undefined ? { readOnly: actual.readOnly } : {}), ...(actual.family ? { family: actual.family } : {}) };
-          } catch (error) {
-            const detail = error instanceof Error ? error.message : String(error);
-            return { status: 'failed', error: `Executor attempt has an invalid recorded deliveryMode: ${detail}` };
-          }
-        } else if (workerInput && typeof workerInput.provider === 'string' && typeof workerInput.model === 'string') {
-          try {
-            peerActualEndpoint = { provider: workerInput.provider, model: workerInput.model, deliveryMode: deliveryModeSchema.parse(workerInput.deliveryMode ?? 'workspace_git') };
           } catch (error) {
             const detail = error instanceof Error ? error.message : String(error);
             return { status: 'failed', error: `Executor attempt has an invalid recorded deliveryMode: ${detail}` };
@@ -12498,6 +12540,19 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
         { error: error.code, message: error.message });
       // Async Todo private RPCs (PR-C): the class decides the status, and a CAS conflict answers the
       // LATEST boardRevision so the caller can retry against the right version instead of re-reading.
+      // P1-5: a business-acceptance conflict is a deterministic 409; recognise it BEFORE AsyncTodoError.
+      if (error instanceof AcceptanceConflictError) {
+        return json(res, 409, { error: error.code, message: error.message });
+      }
+      // P1-3/R3: a frozen-policy violation is a deterministic 409 (or 400 for invalid input).
+      if (error instanceof DispatchPolicyError) {
+        const status = error.code === 'POLICY_INVALID' ? 400 : 409;
+        const message = error.code === 'POLICY_CONFLICT'
+          ? `${error.message} To change the dispatch policy, open a new job with replacesJobRef instead of execution_continue.`
+          : error.message;
+        return json(res, status, { error: error.code, message, ...(error.failure.expectedDigest ? { expectedDigest: error.failure.expectedDigest } : {}),
+          ...(error.failure.actualDigest ? { actualDigest: error.failure.actualDigest } : {}) });
+      }
       if (error instanceof AsyncTodoError) {
         const status = error.code === 'not_found' ? 404 : error.code === 'conflict' ? 409 : error.code === 'limit' ? 413 : 400;
         const boardRevision = rejectedOriginSessionId === undefined ? undefined : gateway.latestAsyncTodoBoardRevision(rejectedOriginSessionId);

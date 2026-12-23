@@ -571,7 +571,7 @@ test('routingProfile prepare records the selected primary route and invalid deli
   assert.equal(turn.routing?.selected.provider, 'worker');
   const reviewer = seed(gateway, root, { checker: { roleId: 'demo', routingProfile: 'reviewer' } });
   const reviewerSubmit = gateway.ledger.readonlyState().attempts[gateway.ledger.get(ORIGIN, reviewer.jobId).currentAttemptId!]!;
-  reviewerSubmit.routing = { selected: { provider: 'worker', model: 'deepseek-v4.1', deliveryMode: 'invalid-mode' as any }, fallbacks: [], elapsedMs: 0 };
+  reviewerSubmit.routing = { selected: { provider: 'worker', model: 'deepseek-v4.1', deliveryMode: 'invalid-mode' as any }, fallbacks: [], elapsedMs: 0, routeSource: 'actual' };
   const failed = await dispatch(gateway, reviewer.jobId, 'checker');
   assert.equal(failed.status, 'failed');
   assert.match(failed.error ?? '', /deliveryMode/);
