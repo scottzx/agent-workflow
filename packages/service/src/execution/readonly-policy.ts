@@ -35,8 +35,20 @@ interface CommandSpec {
   flags: ReadonlySet<string>;
   /** Flags that consume the NEXT argv entry as their value. */
   valueFlags: ReadonlySet<string>;
+  /** Flags that carry the search PATTERN, so no positional pattern slot stays open. */
+  patternFlags?: ReadonlySet<string>;
+  /** Flags that mean "no pattern needed" (`rg --files`), so the pattern slot may stay empty. */
+  noPatternFlags?: ReadonlySet<string>;
   /** Sub-commands allowed after the head (`git status`). */
   subcommands?: ReadonlySet<string>;
+  /**
+   * How the positionals are read:
+   * - `files`: every positional is a file operand (cat, ls, wc, find, head, tail);
+   * - `pattern-files`: the first positional is the search pattern, the rest are file operands;
+   * - `script-files`: the first positional is the sed script, the rest are file operands;
+   * - `refs`: every positional is a git ref, except after `--` where they are file operands.
+   */
+  positional: 'files' | 'pattern-files' | 'script-files' | 'refs';
   /** How many non-path positional values this command may carry. */
   opaqueMax?: number;
   /** Extra requirements beyond the flag allowlist. */
@@ -48,18 +60,27 @@ interface CommandSpec {
  * `rg --pre`/`--replace`) are absent on purpose: an unknown flag is refused, never ignored.
  */
 const COMMAND_SPECS: Record<string, CommandSpec> = {
-  cat: { flags: new Set(['-n']), valueFlags: new Set(), opaqueMax: 0 },
-  ls: { flags: new Set(['-l', '-a', '-A', '-1']), valueFlags: new Set(), opaqueMax: 0 },
-  rg: { flags: new Set(['-n', '--files', '--hidden', '--line-number', '--glob']), valueFlags: new Set(['--glob']), opaqueMax: 1 },
-  grep: { flags: new Set(['-n', '-i', '-E', '-F', '-c', '-l']), valueFlags: new Set(['-e']), opaqueMax: 1 },
-  sed: { flags: new Set(['-n']), valueFlags: new Set(), opaqueMax: 1, require: argv => argv.includes('-n') && argv.some(value => /^\d+(,\d+)?[pd]$/.test(value)) },
-  head: { flags: new Set(['-n']), valueFlags: new Set(['-n']), opaqueMax: 0 },
-  tail: { flags: new Set(['-n']), valueFlags: new Set(['-n']), opaqueMax: 0 },
-  wc: { flags: new Set(['-l', '-w', '-c']), valueFlags: new Set(), opaqueMax: 0 },
-  find: { flags: new Set(['-maxdepth']), valueFlags: new Set(['-maxdepth']), opaqueMax: 0 },
+  cat: { flags: new Set(['-n']), valueFlags: new Set(), positional: 'files', opaqueMax: 0 },
+  ls: { flags: new Set(['-l', '-a', '-A', '-1']), valueFlags: new Set(), positional: 'files', opaqueMax: 0 },
+  rg: {
+    flags: new Set(['-n', '--files', '--hidden', '--line-number', '--glob']), valueFlags: new Set(['--glob']),
+    patternFlags: new Set(['-e', '--regexp']), noPatternFlags: new Set(['--files']), positional: 'pattern-files', opaqueMax: 1,
+  },
+  grep: {
+    flags: new Set(['-n', '-i', '-E', '-F', '-c', '-l']), valueFlags: new Set(['-e', '--regexp']),
+    patternFlags: new Set(['-e', '--regexp']), positional: 'pattern-files', opaqueMax: 1,
+  },
+  sed: {
+    flags: new Set(['-n']), valueFlags: new Set(), positional: 'script-files', opaqueMax: 1,
+    require: argv => argv.includes('-n') && argv.some(value => /^\d+(,\d+)?[pd]$/.test(value)),
+  },
+  head: { flags: new Set(['-n']), valueFlags: new Set(['-n']), positional: 'files', opaqueMax: 0 },
+  tail: { flags: new Set(['-n']), valueFlags: new Set(['-n']), positional: 'files', opaqueMax: 0 },
+  wc: { flags: new Set(['-l', '-w', '-c']), valueFlags: new Set(), positional: 'files', opaqueMax: 0 },
+  find: { flags: new Set(['-maxdepth']), valueFlags: new Set(['-maxdepth']), positional: 'files', opaqueMax: 0 },
   git: {
     flags: new Set(['--oneline', '--stat', '--short', '--name-only', '--']), valueFlags: new Set(['-n']),
-    subcommands: new Set(['status', 'log', 'show']), opaqueMax: 1,
+    subcommands: new Set(['status', 'log', 'show']), positional: 'refs', opaqueMax: 1,
   },
 };
 
@@ -110,7 +131,7 @@ function isReadOnlyTool(name: string, extra: readonly string[]): boolean {
   return READ_ONLY_TOOL_NAMES.includes(key) || extra.some(item => item.trim().toLowerCase() === key);
 }
 
-/** A positional argument that is neither an absolute path nor a declared path is an opaque value. */
+/** A token that reads like a location rather than like a pattern/ref/script. */
 function looksLikePath(value: string): boolean {
   return isAbsolute(value) || value.includes('/') || value.startsWith('.');
 }
@@ -147,10 +168,23 @@ function checkArgv(tool: string, argv: readonly string[], declaredSet: ReadonlyS
     if (!sub || !spec.subcommands.has(sub)) return 'subcommand_not_allowed';
   }
   let opaque = 0;
+  let patternSeen = false;
   let afterSeparator = false;
+  let fileOperands = 0;
+  // `rg --files <dir>` takes a path, not a pattern: with that flag the positional role is
+  // a file operand and no pattern slot is required.
+  const patternOptional = spec.noPatternFlags !== undefined
+    && argv.some(value => spec.noPatternFlags!.has(value));
+  const positionalMode: 'files' | 'pattern-files' | 'script-files' | 'refs' = patternOptional ? 'files' : spec.positional;
   for (let index = start; index < argv.length; index++) {
     const value = argv[index]!;
-    if (spec.valueFlags.has(value)) { index++; continue; }
+    if (spec.valueFlags.has(value)) {
+      // A pattern flag (`grep -e`) consumes the NEXT argv entry as the PATTERN. That entry is
+      // never a file operand, and no positional pattern slot stays open afterwards.
+      if (spec.patternFlags?.has(value)) patternSeen = true;
+      index++;
+      continue;
+    }
     if (value === '--') { afterSeparator = true; continue; }
     if (value.startsWith('-')) {
       if (!spec.flags.has(value)) return 'flag_not_allowed';
@@ -158,19 +192,40 @@ function checkArgv(tool: string, argv: readonly string[], declaredSet: ReadonlyS
     }
     if (afterSeparator) {
       if (!declaredSet.has(resolve(value))) return 'argv_path_not_declared';
+      fileOperands++;
       continue;
     }
-    if (looksLikePath(value)) {
+    // Positional roles are explicit per command, never guessed from the token's shape:
+    // a bare file name is a FILE operand for every file-taking command, so it must be
+    // declared. Only the single documented non-file slot (a search pattern, a sed
+    // script, a git ref) may hold an opaque value, and only when no pattern flag
+    // already supplied it.
+    const wantsOpaque = positionalMode === 'pattern-files' ? !patternSeen
+      : positionalMode === 'script-files' ? opaque === 0
+      : positionalMode === 'refs';
+    if (wantsOpaque && looksLikePath(value)) {
+      // Even in the opaque slot, a token that reads like a location is a FILE operand and
+      // must be declared — otherwise `git log /etc/passwd` or `rg --files /etc` would read
+      // outside the declared roots.
       if (!declaredSet.has(resolve(value))) return 'argv_path_not_declared';
+      fileOperands++;
       continue;
     }
-    // The remaining positional is an opaque value (a git ref, a sed script, one search
-    // pattern). Each command accepts only a bounded number of them, with a fixed shape.
+    if (!wantsOpaque) {
+      if (!declaredSet.has(resolve(value))) return 'argv_path_not_declared';
+      fileOperands++;
+      continue;
+    }
     opaque++;
     if (opaque > (spec.opaqueMax ?? 1)) return 'too_many_opaque_arguments';
-    if (head === 'sed' && !/^\d+(,\d+)?[pd]$/.test(value)) return 'sed_script_not_allowed';
-    if (head === 'git' && !/^[A-Za-z0-9._^~/-]+$/.test(value)) return 'git_ref_not_allowed';
+    if (positionalMode === 'script-files' && !/^\d+(,\d+)?[pd]$/.test(value)) return 'sed_script_not_allowed';
+    if (positionalMode === 'refs' && !/^[A-Za-z0-9._^~/-]+$/.test(value)) return 'git_ref_not_allowed';
+    if (positionalMode === 'pattern-files') patternSeen = true;
   }
+  if (positionalMode === 'pattern-files' && !patternSeen) return 'pattern_missing';
+  // A file-taking command without a file operand would read STDIN instead of a declared
+  // file, which is not a declared read at all.
+  if ((positionalMode === 'files' || positionalMode === 'pattern-files') && fileOperands === 0) return 'file_operand_missing';
   if (spec.require && !spec.require(argv)) return 'command_requirements_not_met';
   return undefined;
 }

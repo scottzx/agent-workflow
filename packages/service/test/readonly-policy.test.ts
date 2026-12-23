@@ -125,3 +125,48 @@ test('MUST-2: allowlisted command heads remain auto-allowable', async () => {
     assert.equal((await evaluateReadOnlyPermission(req, config)).action, 'allow', `${toolTitle} should be allowed`);
   }
 });
+
+test('MUST-2 (CR2): a bare file name after a pattern flag is never an opaque pattern', async () => {
+  const f = await fixture();
+  const config: ReadOnlyPolicyConfig = { enabled: true, dryRun: false, roots: [f.workspace] };
+  // The CR reproducer: `grep -e TZif localtime` — the pattern is consumed by `-e`, so the
+  // following bare file name is a FILE operand and must be declared. A symlink inside the
+  // root that points outside it must never be auto-allowed.
+  const link = join(f.workspace, 'localtime');
+  const outside = join(f.root, 'outside-target.md');
+  await writeFile(outside, 'outside');
+  await symlink(outside, link);
+  const repro = createProcessRequest({ ...base, kind: 'permission', toolTitle: 'grep', toolKind: 'read',
+    argv: ['grep', '-e', 'TZif', 'localtime'], paths: [join(f.workspace, 'hosts')], risk: 'low' }, at);
+  assert.equal((await evaluateReadOnlyPermission(repro, config)).action, 'escalate',
+    'grep -e <pattern> <undeclared file> must not auto-allow');
+  // The same shape with the file DECLARED still needs the real path inside a root.
+  const declaredLink = createProcessRequest({ ...base, kind: 'permission', toolTitle: 'grep', toolKind: 'read',
+    argv: ['grep', '-e', 'TZif', link], paths: [link], risk: 'low' }, at);
+  assert.equal((await evaluateReadOnlyPermission(declaredLink, config)).action, 'escalate',
+    'a declared symlink pointing outside the root must not auto-allow');
+  // A declared, in-root file with the same command shape is allowed.
+  const ok = createProcessRequest({ ...base, kind: 'permission', toolTitle: 'grep', toolKind: 'read',
+    argv: ['grep', '-e', 'TZif', f.file], paths: [f.file], risk: 'low' }, at);
+  assert.equal((await evaluateReadOnlyPermission(ok, config)).action, 'allow');
+});
+
+test('MUST-2 (CR2): a bare file name is a file operand for every file-taking command', async () => {
+  const f = await fixture();
+  const config: ReadOnlyPolicyConfig = { enabled: true, dryRun: false, roots: [f.workspace] };
+  const cases: Array<[string, string[]]> = [
+    ['cat', ['cat', 'a.md']],
+    ['ls', ['ls', 'sub']],
+    ['head', ['head', 'a.md']],
+    ['tail', ['tail', 'a.md']],
+    ['wc', ['wc', 'a.md']],
+    ['find', ['find', 'sub']],
+    ['grep', ['grep', 'pattern', 'a.md']],
+    ['rg', ['rg', 'pattern', 'a.md']],
+  ];
+  for (const [toolTitle, argv] of cases) {
+    const req = createProcessRequest({ ...base, kind: 'permission', toolTitle, toolKind: 'read', argv, paths: [f.file], risk: 'low' }, at);
+    assert.equal((await evaluateReadOnlyPermission(req, config)).action, 'escalate',
+      `${toolTitle} ${argv.join(' ')} reads an undeclared bare file name`);
+  }
+});

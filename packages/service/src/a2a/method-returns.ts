@@ -53,20 +53,20 @@ const executionStatus: JsonSchema = {
   type: 'string',
   enum: ['not_started', 'submitted', 'working', 'input_required', 'auth_required', 'completed', 'failed', 'canceled', 'rejected', 'unknown'],
 };
-const submissionStatus: JsonSchema = { type: 'string', enum: ['prepared', 'dispatching', 'accepted', 'known_not_submitted', 'submission_unknown'] };
-const reviewStatus: JsonSchema = { type: 'string', enum: [...REVIEW_STATUSES] };
-const sessionDeliveryStatus: JsonSchema = { type: 'string', enum: ['pending', 'dispatching', 'retrying', 'accepted', 'unknown', 'rejected'] };
-const sessionDeliveryMode: JsonSchema = { type: 'string', enum: [...SESSION_DELIVERY_MODES] };
-const ticketStatus: JsonSchema = { type: 'string', enum: ['drafting', 'in_revision', 'ready_for_review', 'in_review', 'closed', 'stopped'] };
-const ticketActor: JsonSchema = { type: 'string', enum: ['executor', 'qa', 'host', 'person', 'coach'] };
+const submissionStatus: JsonSchema = { enum: ['prepared', 'dispatching', 'accepted', 'known_not_submitted', 'submission_unknown'] };
+const reviewStatus: JsonSchema = { enum: [...REVIEW_STATUSES] };
+const sessionDeliveryStatus: JsonSchema = { enum: ['pending', 'dispatching', 'retrying', 'accepted', 'unknown', 'rejected'] };
+const sessionDeliveryMode: JsonSchema = { enum: [...SESSION_DELIVERY_MODES] };
+const ticketStatus: JsonSchema = { enum: ['drafting', 'in_revision', 'ready_for_review', 'in_review', 'closed', 'stopped'] };
+const ticketActor: JsonSchema = { enum: ['executor', 'qa', 'host', 'person', 'coach'] };
 
 /** Who acted: `person`, `coach` (naming its harness session) or an application holding the credential. */
 const ledgerActor = object({
-  kind: { type: 'string', enum: ['person', 'coach', 'application'] },
+  kind: { enum: ['person', 'coach', 'application'] },
   id: str,
   agent: str,
   sessionId: str,
-  via: { type: 'string', enum: ['page', 'relay'] },
+  via: { enum: ['page', 'relay'] },
 }, ['kind']);
 
 const backendRunRef = object({
@@ -136,11 +136,11 @@ const ledgerAttempt = object({
 
 const ledgerJob = object({
   sourceId: str, jobId: str, title: str, originSessionId: str, accessScopeRef: str,
-  originKind: { type: 'string', enum: ['session', 'legacy'] }, originRef: str, targetId: str, roleId: str,
+  originKind: { enum: ['session', 'legacy'] }, originRef: str, targetId: str, roleId: str,
   currentAttemptId: str, executionStatus, inFlightAttemptIds: array(str), unresolvedAttemptIds: array(str),
   parentJobRef: object({ sourceId: str, jobId: str }, ['sourceId', 'jobId']), parentAttemptId: str, purpose: str,
   resultRevision: str, replacesJobRef: object({ sourceId: str, jobId: str }, ['sourceId', 'jobId']), caseId: str,
-  jobVersion: num, createdAt: nullableStr, updatedAt: str, provenance: { type: 'string', enum: ['native', 'legacy'] },
+  jobVersion: num, createdAt: nullableStr, updatedAt: str, provenance: { enum: ['native', 'legacy'] },
   migratedAt: str, initiatedBy: ledgerActor,
 }, ['sourceId', 'jobId', 'originSessionId', 'accessScopeRef', 'originKind', 'originRef', 'targetId', 'currentAttemptId',
   'executionStatus', 'inFlightAttemptIds', 'unresolvedAttemptIds', 'jobVersion', 'updatedAt', 'provenance']);
@@ -166,9 +166,12 @@ const ledgerView = object({
   pendingApprovalId: nullableStr,
   pendingProcessRequest: object({
     requestId: str, jobId: str, attemptId: str, sessionId: str,
-    kind: { type: 'string', enum: ['question', 'plan', 'permission'] },
+    kind: { enum: ['question', 'plan', 'permission'] },
     toolTitle: str, toolDetail: str,
-    status: { type: 'string', enum: ['pending', 'answered', 'cancelled', 'expired'] },
+    // T1 structured permission facts, same vocabulary as the `processRequest` schema below.
+    toolKind: { enum: ['read', 'write', 'shell', 'network', 'unknown'] },
+    argv: array(str), paths: array(str), risk: { enum: ['low', 'medium', 'high'] },
+    status: { enum: ['pending', 'answered', 'cancelled', 'expired'] },
     createdAt: str, deadlineAt: str, updatedAt: str, canAnswer: bool,
   }, ['requestId', 'jobId', 'attemptId', 'sessionId', 'kind', 'status', 'createdAt', 'deadlineAt', 'updatedAt', 'canAnswer']),
   delegationMirror, remote: str, taskId: str, contextId: str, sessionId: nullableStr, resultMetadata: opaque,
@@ -187,15 +190,15 @@ const processQuestion = object({
 
 const processRequest = object({
   requestId: str, jobId: str, attemptId: str, sessionId: str,
-  kind: { type: 'string', enum: ['question', 'plan', 'permission'] },
+  kind: { enum: ['question', 'plan', 'permission'] },
   questions: array(processQuestion), planContent: str, toolTitle: str, toolDetail: str,
   // T1 structured permission facts, carried on the request itself.
   toolKind: { enum: ['read', 'write', 'shell', 'network', 'unknown'] },
   argv: array(str), paths: array(str), risk: { enum: ['low', 'medium', 'high'] },
-  status: { type: 'string', enum: ['pending', 'answered', 'cancelled', 'expired'] },
+  status: { enum: ['pending', 'answered', 'cancelled', 'expired'] },
   createdAt: str, deadlineAt: str, updatedAt: str,
   answer: object({
-    clientRequestId: str, outcome: { type: 'string', enum: ['accepted', 'cancelled', 'approved', 'rejected', 'abandoned'] },
+    clientRequestId: str, outcome: { enum: ['accepted', 'cancelled', 'approved', 'rejected', 'abandoned'] },
     answers: object({}), note: str,
     // `policy` / `system` are the gateway's own read-only decision identities; an external
     // caller can never assert them (the HTTP and RPC entry points reject them).
@@ -216,15 +219,15 @@ const executionNotice = object({
 const ticketLog = object({ round: num, by: ticketActor, action: str, note: str }, ['round', 'by', 'action']);
 
 const ticketItem = object({
-  id: str, source: { type: 'string', enum: ['qa', 'program'] }, raisedInRound: num,
-  severity: { type: 'string', enum: ['must', 'should'] }, where: str, problem: str, suggestion: str, checkId: str,
+  id: str, source: { enum: ['qa', 'program'] }, raisedInRound: num,
+  severity: { enum: ['must', 'should'] }, where: str, problem: str, suggestion: str, checkId: str,
   evidence: array(opaque),
-  state: { type: 'string', enum: ['open', 'done', 'disputed', 'verified', 'reopened', 'withdrawn'] },
+  state: { enum: ['open', 'done', 'disputed', 'verified', 'reopened', 'withdrawn'] },
   log: array(ticketLog),
   crossCheck: object({
-    kind: { type: 'string', enum: ['self_vs_program', 'self_vs_qa'] }, checkId: str,
-    claimedState: { type: 'string', enum: ['pending', 'pass', 'na'] }, claimedNote: str,
-    actualVerdict: { type: 'string', enum: ['fail', 'disagree'] }, actualNote: str,
+    kind: { enum: ['self_vs_program', 'self_vs_qa'] }, checkId: str,
+    claimedState: { enum: ['pending', 'pass', 'na'] }, claimedNote: str,
+    actualVerdict: { enum: ['fail', 'disagree'] }, actualNote: str,
   }, ['kind', 'checkId', 'claimedState', 'actualVerdict']),
 }, ['id', 'source', 'raisedInRound', 'severity', 'where', 'problem', 'state', 'log']);
 
@@ -233,21 +236,21 @@ const ticketProposal = object({
   // `check`/`role`/`qa`/`locked` plus the two-key governance kinds L0 keeps adding (`eval_change` …).
   kind: str,
   text: str, evidence: str, raisedInRound: num,
-  state: { type: 'string', enum: ['open', 'accepted', 'rejected', 'done'] }, note: str,
-  by: object({ kind: { type: 'string', enum: ['person', 'coach'] }, agent: str, sessionId: str, via: { type: 'string', enum: ['page', 'relay'] } }, ['kind']),
+  state: { enum: ['open', 'accepted', 'rejected', 'done'] }, note: str,
+  by: object({ kind: { enum: ['person', 'coach'] }, agent: str, sessionId: str, via: { enum: ['page', 'relay'] } }, ['kind']),
 }, ['id', 'kind', 'text', 'raisedInRound', 'state']);
 
 const ticketSelfCheck = object({
-  id: str, kind: { type: 'string', enum: ['self', 'self_and_qa', 'program'] },
-  severity: { type: 'string', enum: ['must', 'should'] }, rule: str, evidenceHint: str, recheckOnRevision: bool,
-  state: { type: 'string', enum: ['pending', 'pass', 'na'] }, checkedInRound: num, note: str, log: array(ticketLog),
+  id: str, kind: { enum: ['self', 'self_and_qa', 'program'] },
+  severity: { enum: ['must', 'should'] }, rule: str, evidenceHint: str, recheckOnRevision: bool,
+  state: { enum: ['pending', 'pass', 'na'] }, checkedInRound: num, note: str, log: array(ticketLog),
 }, ['id', 'kind', 'severity', 'rule', 'recheckOnRevision', 'state', 'log']);
 
 /** The executor's task ticket. Every `ticket_*` method returns this record itself. */
 const ticket = object({
   schemaVersion: num, roleId: str, caseId: str, outline: str, artifacts: array(str), selfChecks: array(ticketSelfCheck),
   status: ticketStatus, round: num, stopReason: str,
-  stoppedFrom: { type: 'string', enum: ['drafting', 'in_revision', 'ready_for_review', 'in_review'] },
+  stoppedFrom: { enum: ['drafting', 'in_revision', 'ready_for_review', 'in_review'] },
   exportPath: str, items: array(ticketItem), proposals: array(ticketProposal),
   history: array(object({ round: num, by: ticketActor, action: str, verdict: str, scores: object({}), summary: str, note: str },
     ['round', 'by', 'action'])),
@@ -258,7 +261,7 @@ const sessionBinding = object({ originSessionId: str, host: str, sessionId: str,
 
 const sessionDeliveryReceipt = object({
   originSessionId: str, host: str, sessionId: str, createdAt: str, messageId: str, fromSessionId: str, mode: sessionDeliveryMode,
-  notice: object({ form: { type: 'string', enum: ['notice', 'relay'] }, summary: str }, ['form']),
+  notice: object({ form: { enum: ['notice', 'relay'] }, summary: str }, ['form']),
   correlation: object({ ticket_id: str, team_id: str, job_id: str, a2a_task_id: str, pending_approval_id: str }),
   status: sessionDeliveryStatus, attempts: num, updatedAt: str, nextAttemptAt: str, hostReceiptId: str, error: str,
   processedAt: str, resolutionNote: str,
@@ -266,7 +269,7 @@ const sessionDeliveryReceipt = object({
 
 const targetDeliveryReceipt = object({
   targetKey: str, host: str, sessionId: str, messageId: str, fromSessionId: str, mode: sessionDeliveryMode,
-  notice: object({ form: { type: 'string', enum: ['notice', 'relay'] }, summary: str }, ['form']),
+  notice: object({ form: { enum: ['notice', 'relay'] }, summary: str }, ['form']),
   correlation: object({ ticket_id: str, team_id: str, job_id: str, a2a_task_id: str, pending_approval_id: str }),
   status: sessionDeliveryStatus, attempts: num, createdAt: str, updatedAt: str, nextAttemptAt: str, hostReceiptId: str,
   error: str, processedAt: str, resolutionNote: str,
@@ -275,10 +278,10 @@ const targetDeliveryReceipt = object({
 const sessionMessageReceipt = object({ messageId: str, host: str, sessionId: str, status: sessionDeliveryStatus },
   ['messageId', 'host', 'sessionId', 'status']);
 const sessionMessageThread = object({
-  messageId: str, lastMessageId: str, threadId: str, direction: { type: 'string', enum: ['sent', 'received'] },
+  messageId: str, lastMessageId: str, threadId: str, direction: { enum: ['sent', 'received'] },
   fromSessionId: str, fromHost: str, toSessionId: str, toHost: str,
   createdAt: str, updatedAt: str, expectsReply: bool, pending: bool, deliveryStatus: sessionDeliveryStatus,
-  replyState: { type: 'string', enum: ['awaiting_reply', 'replied', 'no_reply_expected', 'replied_unexpectedly'] },
+  replyState: { enum: ['awaiting_reply', 'replied', 'no_reply_expected', 'replied_unexpectedly'] },
   replyCount: num, firstReplyAt: str, lastReplyAt: str, closedAt: str, summary: str, preview: str,
 }, ['messageId', 'lastMessageId', 'threadId', 'direction', 'fromSessionId', 'toSessionId', 'toHost', 'createdAt', 'updatedAt', 'expectsReply', 'pending', 'deliveryStatus', 'replyState', 'replyCount']);
 
@@ -288,18 +291,18 @@ const deliveryCounts = object({
 
 const targetHealth = object({
   targetId: str, configVersion: num, connectionId: str, connectionVersion: num,
-  connectionStatus: { type: 'string', enum: ['unknown', 'reachable', 'unreachable', 'auth_required'] },
-  targetStatus: { type: 'string', enum: ['unknown', 'ready', 'misconfigured', 'unavailable'] },
+  connectionStatus: { enum: ['unknown', 'reachable', 'unreachable', 'auth_required'] },
+  targetStatus: { enum: ['unknown', 'ready', 'misconfigured', 'unavailable'] },
   checkedAt: str, validUntil: str, checkedScope: array(str),
   lastSuccessAt: str, reasonCode: str, failureCount: num, nextCheckAt: str,
-  capacity: { type: 'string', enum: ['busy', 'available', 'unknown'] },
+  capacity: { enum: ['busy', 'available', 'unknown'] },
 }, ['targetId', 'configVersion', 'connectionId', 'connectionVersion', 'connectionStatus', 'targetStatus', 'checkedScope']);
 
 const executionTargetView = object({
   targetId: str,
-  kind: { type: 'string', enum: ['agent_host', 'resident_agent', 'workflow'] },
+  kind: { enum: ['agent_host', 'resident_agent', 'workflow'] },
   name: str, description: str, connectionId: str, enabled: bool,
-  lifecycle: { type: 'string', enum: [...LIFECYCLE_MODES] },
+  lifecycle: { enum: [...LIFECYCLE_MODES] },
   domain: str, tags: array(str), metadata: object({}),
   capabilities: object({ query: bool, cancel: bool, continue: bool, reconcile: bool }),
   binding: object({
@@ -316,14 +319,14 @@ const discoveryCandidate = object({
   key: str, projectRoot: str, roleDirectory: str, profilePath: str,
   roleId: str, roleVersion: str,
   skillRefs: array(object({ key: str, name: str }, ['key', 'name'])),
-  status: { type: 'string', enum: ['candidate', 'invalid', 'missing', 'stale'] },
+  status: { enum: ['candidate', 'invalid', 'missing', 'stale'] },
   reasonCode: str, lastSeenAt: str,
 }, ['key', 'projectRoot', 'roleDirectory', 'profilePath', 'status']);
 
 const discoveryView = object({
-  config: object({ mode: { type: 'string', enum: ['manual', 'interval'] }, intervalMs: num }, ['mode']),
+  config: object({ mode: { enum: ['manual', 'interval'] }, intervalMs: num }, ['mode']),
   snapshot: object({
-    status: { type: 'string', enum: ['idle', 'complete', 'partial', 'error'] },
+    status: { enum: ['idle', 'complete', 'partial', 'error'] },
     scannedAt: str,
     candidates: array(discoveryCandidate),
     diagnostics: array(object({ code: str, path: str }, ['code'])),
@@ -332,7 +335,7 @@ const discoveryView = object({
 
 const exemplarSignalArtifact = object({
   name: str, sourcePath: str, bytes: num, sha256: str, copiedSnapshot: nullableStr,
-  origin: { type: 'string', enum: ['job_registered', 'caller'] },
+  origin: { enum: ['job_registered', 'caller'] },
 }, ['name', 'sourcePath', 'bytes', 'sha256', 'copiedSnapshot', 'origin']);
 
 /**
@@ -343,7 +346,7 @@ const exemplarSignalArtifact = object({
 const exemplarTrajectoryBrief = object({
   status: { type: 'string', enum: ['captured', 'unavailable'] },
   schemaVersion: str,
-  view: { type: 'string', enum: ['brief', 'full'] },
+  view: { enum: ['brief', 'full'] },
   redacted: bool,
   redactionCount: num,
   totalTurns: num,
@@ -375,10 +378,10 @@ const exemplarGateEvidence: JsonSchema = {
 
 const exemplarRecord = object({
   schemaVersion: str, exemplarId: str, capturedAt: str,
-  lifecycle: { type: 'string', enum: ['frozen_readonly'] },
+  lifecycle: { enum: ['frozen_readonly'] },
   businessLine: str, targetRoleId: str,
   source: object({
-    kind: { type: 'string', enum: ['job', 'dsh_session'] },
+    kind: { enum: ['job', 'dsh_session'] },
     jobId: str, originSessionId: str, targetId: str, roleId: str, resultRevision: str, resultDigest: str,
     sessionId: str, host: str, cwd: str, provider: str, model: str, agentPreset: str, title: str,
     sessionFileBytes: num, sessionFileSha256: str,
@@ -401,9 +404,9 @@ const exemplarRecord = object({
 
 const exemplarSummary = object({
   exemplarId: str, schemaVersion: str, capturedAt: str,
-  lifecycle: { type: 'string', enum: ['frozen_readonly'] },
+  lifecycle: { enum: ['frozen_readonly'] },
   businessLine: str, targetRoleId: str,
-  sourceKind: { type: 'string', enum: ['job', 'dsh_session'] },
+  sourceKind: { enum: ['job', 'dsh_session'] },
   signalArtifactCount: { type: 'integer', minimum: 0 },
   discardedNoiseCount: { type: 'integer', minimum: 0 },
   digest: str, whyWorthDistilling: str,
@@ -419,7 +422,7 @@ const caseWorkflowExportResult = object({
   workflow: object({}),
   json: str,
   digest: str,
-  lifecycle: { type: 'string', enum: ['trial'] },
+  lifecycle: { enum: ['trial'] },
   suggestedPath: str,
   summary: object({}),
 }, ['workflow', 'json', 'digest', 'lifecycle', 'suggestedPath', 'summary']);
@@ -488,13 +491,13 @@ const CORE_METHOD_RETURNS: Record<string, JsonSchema> = {
   session_message_send: object({
     messageId: str, fromSessionId: str, toHost: str, toSessionId: str, mode: sessionDeliveryMode, status: sessionDeliveryStatus,
     expectsReply: bool, threadId: str,
-    queuedOn: { type: 'string', enum: ['owner', 'target'] },
+    queuedOn: { enum: ['owner', 'target'] },
     correlation: object({ ticket_id: str, team_id: str, job_id: str, a2a_task_id: str, pending_approval_id: str }),
     receipt: sessionMessageReceipt,
   }, ['messageId', 'fromSessionId', 'toHost', 'toSessionId', 'mode', 'status', 'expectsReply', 'threadId', 'queuedOn', 'receipt']),
   session_message_reply: object({
     messageId: str, fromSessionId: str, fromHost: str, toHost: str, toSessionId: str, replyToMessageId: str, threadId: str, expectsReply: bool,
-    mode: sessionDeliveryMode, status: sessionDeliveryStatus, queuedOn: { type: 'string', enum: ['owner', 'target'] },
+    mode: sessionDeliveryMode, status: sessionDeliveryStatus, queuedOn: { enum: ['owner', 'target'] },
     correlation: object({ ticket_id: str, team_id: str, job_id: str, a2a_task_id: str, pending_approval_id: str }),
     receipt: sessionMessageReceipt,
   }, ['messageId', 'fromSessionId', 'fromHost', 'toHost', 'toSessionId', 'replyToMessageId', 'threadId', 'expectsReply', 'mode', 'status', 'queuedOn', 'receipt']),
