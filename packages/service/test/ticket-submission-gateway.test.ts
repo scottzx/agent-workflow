@@ -166,9 +166,9 @@ test('manifest stays at 257,960-byte baseline; P1-6 RPCs stay private', async t 
 });
 
 test('V4/V5: gateway RPC consumes execution single-A submissions, idempotency, forced resubmit and submission_update delivery', async t => {
-  // JSON backend: the SQLite ledger backend does not persist execution's `ticketSubmitRequests`
-  // idempotency domain yet (execution single-A gap, reported in the delivery report).
-  const f = await fixture(t, { storageBackend: 'json' });
+  // Default SQLite backend: execution single-A follow-up3 persists the `ticketSubmitRequests`
+  // idempotency domain in `ledger_ticket_submit_requests`, so the replay holds across processes.
+  const f = await fixture(t);
   await f.bindPm();
   const submitJob = await rpc(f.base, 'execution_submit', {
     originSessionId: f.origin, targetId: 'host:local', title: 'forwarding-fixture',
