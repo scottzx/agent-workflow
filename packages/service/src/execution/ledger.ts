@@ -268,6 +268,10 @@ export interface LedgerJob {
    */
   asyncTodoId?: string;
   asyncTodoQueueId?: string;
+  /** Previous owner session when migrated by `session_rotate` (audit provenance). */
+  rotatedFromOriginSessionId?: string;
+  /** Ordered chain of prior owner sessions across `session_rotate` hops. */
+  originHistory?: string[];
   /** The dynamic queue-tail contract version; absent on a horizontal single-todo job. */
   queueRevision?: number;
   /**
@@ -1223,6 +1227,163 @@ export class JobLedger {
     return { jobId: job.jobId, originSessionId: job.originSessionId, currentAttemptId: job.currentAttemptId,
       executionStatus: job.executionStatus, targetId: job.targetId, ...(job.title ? { title: job.title } : {}), updatedAt: job.updatedAt,
       ...(job.traceId ? { traceId: job.traceId } : {}) };
+  }
+  /** Current owner origin of a hot or archived job without throwing (used by read-only session succession). */
+  ownerOriginOfJob(jobId: string): string | undefined {
+    return (this.hotJob(jobId) ?? this.externalJob(jobId))?.originSessionId;
+  }
+  /** True when `originSessionId` already owns any hot job or non-deleted Async Todo item. */
+  hasActiveOwnershipForOrigin(originSessionId: string): boolean {
+    if (Object.values(this.state.jobs).some(job => job.originSessionId === originSessionId)) return true;
+    const board = this.state.asyncTodos && Object.hasOwn(this.state.asyncTodos, originSessionId)
+      ? this.state.asyncTodos[originSessionId] : undefined;
+    return Boolean(board && Object.keys(board.items).length > 0);
+  }
+  /**
+   * Collects every hot job owned by `originSessionId` that is active OR unsettled:
+   * non-terminal execution status, referenced by pending wrapper records (`extraUnsettledJobIds`),
+   * referenced by a non-terminal Async Todo item, or `completed` with an available result that has
+   * no matching `accepted` business acceptance.
+   */
+  listUnsettledJobIdsForOrigin(originSessionId: string, extraUnsettledJobIds: ReadonlySet<string> = new Set()): string[] {
+    const board = this.state.asyncTodos && Object.hasOwn(this.state.asyncTodos, originSessionId)
+      ? this.state.asyncTodos[originSessionId] : undefined;
+    const activeTodoJobIds = new Set<string>();
+    if (board) {
+      for (const todo of Object.values(board.items)) {
+        if (todo.lifecycle === 'terminal') continue;
+        for (const link of todo.jobs) activeTodoJobIds.add(link.jobId);
+      }
+    }
+    const result: string[] = [];
+    for (const job of Object.values(this.state.jobs)) {
+      if (job.originSessionId !== originSessionId) continue;
+      if (!terminal.has(job.executionStatus)) { result.push(job.jobId); continue; }
+      if (extraUnsettledJobIds.has(job.jobId) || activeTodoJobIds.has(job.jobId)) { result.push(job.jobId); continue; }
+      if (job.executionStatus === 'completed') {
+        const current = this.hotAttempt(job.currentAttemptId) ?? this.externalAttempt(job.currentAttemptId);
+        if (current?.result?.resultAvailable) {
+          const history = Object.hasOwn(this.state.acceptances, job.jobId) ? this.state.acceptances[job.jobId]! : [];
+          const accepted = history.some(item => item.reviewStatus === 'accepted'
+            && item.attemptId === current.attemptId
+            && item.resultRevision === current.result?.resultRevision
+            && item.resultDigest === current.result?.resultDigest);
+          if (!accepted) { result.push(job.jobId); continue; }
+        }
+      }
+    }
+    return result.sort();
+  }
+  /**
+   * Atomically migrate active/unsettled jobs, matching Async Todo items, enabled heartbeat config, and
+   * referenced cases from `fromOriginSessionId` to `toOriginSessionId`. Settled items stay immutably
+   * on `fromOriginSessionId` so SQLite/JSON parity and audit history remain intact.
+   */
+  rotateOriginOwnership(input: {
+    fromOriginSessionId: string;
+    toOriginSessionId: string;
+    jobIds: ReadonlySet<string>;
+    rotationId: string;
+    reason?: string;
+    now?: string;
+  }): { migratedJobIds: string[]; migratedTodoCount: number; migratedCaseCount: number; heartbeatMigrated: boolean } {
+    const from = input.fromOriginSessionId;
+    const to = input.toOriginSessionId;
+    const timestamp = input.now ?? now();
+    return this.mutate(state => {
+      const overlay = this.overlayOf.get(state as object);
+      const visibleJobs = overlay ? overlay.peekAllJobs() : Object.values(state.jobs);
+      const migratedJobIds = visibleJobs
+        .filter(job => job.originSessionId === from && input.jobIds.has(job.jobId))
+        .map(job => job.jobId)
+        .sort();
+      const migratedSet = new Set(migratedJobIds);
+      const migratedCaseIds = new Set<string>();
+      for (const jobId of migratedJobIds) {
+        const job = state.jobs[jobId]!;
+        job.originHistory = [...(job.originHistory ?? []), from];
+        job.rotatedFromOriginSessionId = from;
+        job.originSessionId = to;
+        job.accessScopeRef = to;
+        job.originRef = to;
+        if (job.caseId) migratedCaseIds.add(job.caseId);
+        this.event(state, job, undefined, 'job.origin_rotated', {
+          rotationId: input.rotationId,
+          fromOriginSessionId: from,
+          toOriginSessionId: to,
+          ...(input.reason ? { reason: input.reason } : {}),
+        });
+      }
+
+      let migratedTodoCount = 0;
+      let heartbeatMigrated = false;
+      const fromBoard = this.asyncTodoBoardIn(state, from);
+      if (fromBoard) {
+        const todoIdsToMove = Object.values(fromBoard.items)
+          .filter(todo => todo.lifecycle !== 'terminal' || todo.jobs.some(link => migratedSet.has(link.jobId)))
+          .map(todo => todo.todoId)
+          .sort();
+        let toBoard: AsyncTodoBoard | undefined;
+        if (todoIdsToMove.length > 0) {
+          toBoard = this.asyncTodoBoard(state, to, timestamp);
+          for (const todoId of todoIdsToMove) {
+            const moved = clone(fromBoard.items[todoId]!);
+            moved.originSessionId = to;
+            moved.contractDigest = computeTodoContractDigest({
+              todoId: moved.todoId,
+              originSessionId: to,
+              title: moved.title,
+              goal: moved.goal,
+              ...(moved.caseId !== undefined ? { caseId: moved.caseId } : {}),
+              dependsOn: moved.dependsOn,
+              advancePolicy: moved.advancePolicy,
+              submitMode: moved.submitMode,
+              gates: moved.gates,
+              acceptance: moved.acceptance,
+              ...(moved.atomicTaskId !== undefined ? { atomicTaskId: moved.atomicTaskId } : {}),
+            });
+            moved.updatedAt = timestamp;
+            if (moved.caseId) migratedCaseIds.add(moved.caseId);
+            toBoard.items[todoId] = moved;
+            if (moved.order + 1 > toBoard.orderCounter) toBoard.orderCounter = moved.order + 1;
+            delete fromBoard.items[todoId];
+            migratedTodoCount += 1;
+          }
+          this.recomputeAsyncTodoLifecycles(state, fromBoard, timestamp);
+          fromBoard.boardRevision += 1;
+          fromBoard.updatedAt = timestamp;
+          this.appendAsyncTodoEvent(state, fromBoard, 'async_todo.rotated_out', {
+            kind: 'async_todo.rotated_out', rotationId: input.rotationId, toOriginSessionId: to, count: migratedTodoCount,
+          }, timestamp);
+          this.recomputeAsyncTodoLifecycles(state, toBoard, timestamp);
+          toBoard.boardRevision += 1;
+          toBoard.updatedAt = timestamp;
+          this.appendAsyncTodoEvent(state, toBoard, 'async_todo.rotated_in', {
+            kind: 'async_todo.rotated_in', rotationId: input.rotationId, fromOriginSessionId: from, count: migratedTodoCount,
+          }, timestamp);
+        }
+        if (fromBoard.heartbeat && resolveHeartbeatConfig(fromBoard.heartbeat.config).enabled) {
+          toBoard ??= this.asyncTodoBoard(state, to, timestamp);
+          toBoard.heartbeat = clone(fromBoard.heartbeat);
+          fromBoard.heartbeat = { config: { ...fromBoard.heartbeat.config, enabled: false } };
+          heartbeatMigrated = true;
+        }
+      }
+
+      let migratedCaseCount = 0;
+      if (migratedCaseIds.size > 0 && state.cases) {
+        for (const caseId of migratedCaseIds) {
+          const fromKey = caseKey(from, caseId);
+          const toKey = caseKey(to, caseId);
+          if (!owns(state.cases, fromKey) || owns(state.cases, toKey)) continue;
+          const record = state.cases[fromKey]!;
+          state.cases[toKey] = { ...clone(record), originSessionId: to };
+          migratedCaseCount += 1;
+        }
+      }
+
+      return { migratedJobIds, migratedTodoCount, migratedCaseCount, heartbeatMigrated };
+    });
   }
   /** Trusted adapter use only; public reads must call scoped get/list. */
   getAttempt(attemptId: string): LedgerAttempt {

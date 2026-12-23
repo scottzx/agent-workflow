@@ -246,6 +246,14 @@ export const GATEWAY_TABLES: TableSpec[] = [
       { name: 'origin_session_id', type: 'TEXT', field: 'originSessionId', notNull: true },
     ],
   },
+  {
+    name: 'session_rotations', kind: 'map', pk: ['from_origin_session_id'], mapKeyColumn: 'from_origin_session_id',
+    columns: [
+      { name: 'from_origin_session_id', type: 'TEXT', external: true, notNull: true },
+      { name: 'to_origin_session_id', type: 'TEXT', field: 'toOriginSessionId', notNull: true },
+      { name: 'client_request_id', type: 'TEXT', field: 'clientRequestId', notNull: true },
+    ],
+  },
 
   // ----- session delivery (host-owned conversation queues) ---------------------------------------
   {

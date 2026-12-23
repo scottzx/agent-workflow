@@ -74,3 +74,28 @@ test('an invalid existing file is reported, not silently rewritten', t => {
   writeFileSync(f.file, '{"profiles": []}');
   assert.throws(() => addProfileDeclaration(f.file, { id: 'agy2', agent: 'antigravity' }), /must be an object/);
 });
+
+test('add validates and persists structured antigravity launch flags idempotently', t => {
+  const f = fixture(t);
+  const draft = {
+    id: 'agy2-pm',
+    agent: 'antigravity',
+    label: 'Antigravity · agy2 PM',
+    home: join(f.directory, 'home', 'agy2'),
+    launch: { customAgent: 'dsh-pm', appDataDir: 'antigravity-cli-pm' },
+  };
+  const first = addProfileDeclaration(f.file, draft);
+  assert.equal(first.existing, false);
+  const second = addProfileDeclaration(f.file, draft);
+  assert.equal(second.existing, true);
+  const onDisk = JSON.parse(readFileSync(f.file, 'utf8'));
+  assert.deepEqual(onDisk.profiles['agy2-pm'].launch, {
+    customAgent: 'dsh-pm',
+    appDataDir: 'antigravity-cli-pm',
+  });
+  assert.throws(() => addProfileDeclaration(f.file, {
+    id: 'codex-bad',
+    agent: 'codex',
+    launch: { customAgent: 'dsh-pm' },
+  }), /only supported for agent "antigravity"/);
+});

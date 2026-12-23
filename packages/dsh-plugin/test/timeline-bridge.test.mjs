@@ -12,7 +12,7 @@ import {
   dshToolToMcpInputSchema,
   isDshTimelineToolName,
 } from '../dist/timeline-bridge.js';
-import { ReviewHandBack, TIMELINE_MCP_PATH } from '../dist/review.js';
+import { PM_TIMELINE_DISABLED_ERROR, ReviewHandBack, TIMELINE_MCP_PATH } from '../dist/review.js';
 
 const ORIGIN = 'http://127.0.0.1:57111';
 const SESSION = 'sess-timeline-1';
@@ -338,4 +338,75 @@ test('stdio review-mcp fallback discovers and calls bridged timeline_* tools ove
   assert.match(called.result.content[0].text, /"tool":"timeline_pull"/);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].sessionId, SESSION);
+});
+
+test('PM sessions hide and fail-closed reject timeline_* on both HTTP MCP and stdio loopback', async t => {
+  const { review, token } = await openReview(t);
+  const calls = [];
+  const ctx = {
+    agents: {
+      get: id => ({
+        id,
+        ctx: {
+          tools: {
+            get: name => (DSH_TIMELINE_TOOL_NAMES.includes(name) ? makeTimelineTool(name, calls) : undefined),
+          },
+        },
+      }),
+    },
+  };
+  const bridge = createTimelineBridge(ctx);
+  let pmFlag = true;
+  const isPm = async () => pmFlag;
+
+  const httpHandler = review.mcpHttpHandler({
+    defaultHost: 'dsh-local',
+    origin: ORIGIN,
+    coordinatorPm: isPm,
+    runCoordinator: async () => '{"ok":true}',
+    listTimelineTools: id => bridge.listTools(id),
+    runTimelineTool: (id, tool, args) => bridge.callTool(id, tool, args),
+  });
+  const stdioHandler = review.timelineHandler(bridge, { isPm });
+  const headers = { authorization: `Bearer ${token}`, 'x-oneagents-session': SESSION, 'content-type': 'application/json' };
+
+  // PM=true: HTTP MCP hides timeline_* (keeps coordinator Layer B tools) and rejects calls without invoking bridge.
+  const pmHttpList = await invoke(httpHandler, { headers, body: { jsonrpc: '2.0', id: 1, method: 'tools/list' } });
+  assert.equal(pmHttpList.status, 200);
+  const pmHttpNames = pmHttpList.json.result.tools.map(item => item.name);
+  assert.ok(pmHttpNames.includes('todo'));
+  assert.ok(pmHttpNames.includes('task'));
+  for (const name of DSH_TIMELINE_TOOL_NAMES) assert.equal(pmHttpNames.includes(name), false, `HTTP PM should hide ${name}`);
+
+  const pmHttpCall = await invoke(httpHandler, {
+    headers,
+    body: { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'timeline_tasks', arguments: { action: 'set' } } },
+  });
+  assert.equal(pmHttpCall.status, 200);
+  assert.equal(pmHttpCall.json.result.isError, true);
+  assert.equal(pmHttpCall.json.result.content[0].text, PM_TIMELINE_DISABLED_ERROR);
+  assert.equal(calls.length, 0);
+
+  // PM=true: stdio loopback returns empty list and HTTP 403 on calls without invoking bridge.
+  const pmStdioList = await invoke(stdioHandler, { headers, body: { tool: '__timeline_list__', arguments: {} } });
+  assert.equal(pmStdioList.status, 200);
+  assert.deepEqual(JSON.parse(pmStdioList.json.text), { tools: [] });
+
+  const pmStdioCall = await invoke(stdioHandler, { headers, body: { tool: 'timeline_tasks', arguments: { action: 'set' } } });
+  assert.equal(pmStdioCall.status, 403);
+  assert.equal(pmStdioCall.json.error, PM_TIMELINE_DISABLED_ERROR);
+  assert.equal(calls.length, 0);
+
+  // PM=false: both surfaces continue exposing and executing timeline_*.
+  pmFlag = false;
+  const normalHttpList = await invoke(httpHandler, { headers, body: { jsonrpc: '2.0', id: 3, method: 'tools/list' } });
+  const normalHttpNames = normalHttpList.json.result.tools.map(item => item.name);
+  for (const name of DSH_TIMELINE_TOOL_NAMES) assert.ok(normalHttpNames.includes(name), `HTTP non-PM should keep ${name}`);
+
+  const normalStdioList = await invoke(stdioHandler, { headers, body: { tool: '__timeline_list__', arguments: {} } });
+  assert.equal(JSON.parse(normalStdioList.json.text).tools.length, DSH_TIMELINE_TOOL_NAMES.length);
+
+  const normalStdioCall = await invoke(stdioHandler, { headers, body: { tool: 'timeline_tasks', arguments: { action: 'set' } } });
+  assert.equal(normalStdioCall.status, 200);
+  assert.equal(calls.length, 1);
 });

@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { WebSocketServer } from "ws";
 import { attachAcpConnection } from "./acp-connection.js";
 import { createServiceAgentRegistry } from "./catalog.js";
-import { resolveAgentLaunchSafe, resolveAgentProfileSafe } from "./agent-profiles.js";
+import { resolveAgentLaunchSafe, resolveAgentProfileSafe, resolveProfileAgentArgv } from "./agent-profiles.js";
 import { unlockProfileKeychain } from "./profile-keychain.js";
 import { CapacityQueue } from "./capacity-queue.js";
 import { capacitySourceForOrigin, createCapacityLifecycle } from "./capacity-lifecycle.js";
@@ -267,6 +267,7 @@ const capacityLifecycle = createCapacityLifecycle({
 });
 /** Runtime session key -> the MCP servers its ensure_session asked for. */
 const sessionMcpServers = new Map();
+const serviceAgentRegistry = createServiceAgentRegistry();
 const runtime = createAcpRuntime({
   // Includes compatibility checks, probes and pre-warm launches. Native user
   // processes outside this service are not admitted through this governor.
@@ -354,7 +355,7 @@ const runtime = createAcpRuntime({
   },
   cwd: process.cwd(),
   sessionStore: createThinSessionStore(createRuntimeStore({ stateDir: DEFAULT_STATE_DIR })),
-  agentRegistry: createServiceAgentRegistry(),
+  agentRegistry: serviceAgentRegistry,
   mcpServers: ({ sessionKey }) => sessionMcpServers.get(sessionKey) ?? [],
   permissionMode: "approve-reads", // default, will be overridden by session or client options
   onPermissionRequest: handlePermissionRequestCallback,
@@ -2043,6 +2044,33 @@ export async function dispatchCommand(ws, payload) {
               sessionOptions.model = launch.model.trim();
             }
           }
+          const profileExtraArgs = Array.isArray(launchPlan.extraArgs) ? launchPlan.extraArgs : [];
+          let effectiveAgentArgv = launchArgv;
+          if (profileExtraArgs.length > 0) {
+            if (launchArgv.length > 0) {
+              sendError(
+                ws,
+                sessionId,
+                "INVALID_LAUNCH",
+                "Profile launch arguments cannot be combined with client launch.argv",
+              );
+              return;
+            }
+            const resolvedArgv = resolveProfileAgentArgv(
+              serviceAgentRegistry.resolve(agentLaunch),
+              profileExtraArgs,
+            );
+            if (!resolvedArgv) {
+              sendError(
+                ws,
+                sessionId,
+                "INVALID_LAUNCH",
+                `Unable to resolve base argv for agent "${agentLaunch}"`,
+              );
+              return;
+            }
+            effectiveAgentArgv = resolvedArgv;
+          }
           const transientCredentials =
             launch?.transientCredentials &&
             typeof launch.transientCredentials === "object" &&
@@ -2119,7 +2147,7 @@ export async function dispatchCommand(ws, payload) {
             if (!initializationSignal) notifySessionTakenOver(existingSession.ws, ws, sessionId);
             existingSession.ws = ws;
             let ensureArgvMs = 0;
-            if (launchArgv.length > 0) {
+            if (effectiveAgentArgv.length > 0) {
               const tArgv = performance.now();
               await runtime.ensureSession({
                 sessionKey: runtimeSessionKey,
@@ -2128,7 +2156,7 @@ export async function dispatchCommand(ws, payload) {
                 cwd: normalizedPath,
                 resumeSessionId: resumeId || undefined,
                 sessionOptions,
-                agentArgv: launchArgv,
+                agentArgv: effectiveAgentArgv,
                 authCredentials: transientCredentials,
               });
               ensureArgvMs = performance.now() - tArgv;
@@ -2423,7 +2451,7 @@ export async function dispatchCommand(ws, payload) {
             cwd: normalizedPath,
             resumeSessionId: resumeId || undefined,
             sessionOptions,
-            agentArgv: launchArgv.length > 0 ? launchArgv : undefined,
+            agentArgv: effectiveAgentArgv.length > 0 ? effectiveAgentArgv : undefined,
             authCredentials: transientCredentials,
           };
           let finishInitialization;

@@ -52,7 +52,7 @@ const STATE_FILES = ['gateway.json', 'gateway-archive.json', 'gateway-archived-r
 const WRAPPER_ARRAY_HOTCOLD = ['a2a_jobs', 'a2a_notices', 'execution_notices', 'process_requests'] as const;
 const WRAPPER_MAP_HOTCOLD = ['execution_cancellations', 'ppt_delivery_runs', 'report_review_runs'] as const;
 const WRAPPER_SINGLE_ARRAY = ['subscriptions'] as const;
-const WRAPPER_SINGLE_MAP = ['artifact_space_refusals', 'worktree_isolations', 'workspace_activity', 'task_health', 'session_aliases'] as const;
+const WRAPPER_SINGLE_MAP = ['artifact_space_refusals', 'worktree_isolations', 'workspace_activity', 'task_health', 'session_aliases', 'session_rotations'] as const;
 
 interface StorageHooks {
   transaction<T>(fn: () => T): T;
@@ -588,6 +588,7 @@ export class SqliteGatewayStorage implements GatewayStorage {
       workspaceActivity: this.readAllMap('workspace_activity').state,
       taskHealth: this.readAllMap('task_health').state,
       sessionAliases: this.readAllMap('session_aliases'),
+      sessionRotations: this.readAllMap('session_rotations'),
       ...(sessionOptionPreferences ? { sessionOptionPreferences } : {}),
       ...(reviewerSessionBindings ? { reviewerSessionBindings } : {}),
     };
@@ -736,6 +737,7 @@ export class SqliteGatewayStorage implements GatewayStorage {
     const activity = state.workspaceActivity ? { state: state.workspaceActivity as Record<string, unknown> } : {};
     const taskHealth = state.taskHealth ? { state: state.taskHealth as Record<string, unknown> } : {};
     const sessionAliases = state.sessionAliases ?? {};
+    const sessionRotations = state.sessionRotations ?? {};
     considerHotArray('a2a_jobs', jobs);
     considerHotArray('a2a_notices', notices);
     considerHotArray('execution_notices', executionNotices);
@@ -749,6 +751,7 @@ export class SqliteGatewayStorage implements GatewayStorage {
     consider('workspace_activity', activity, () => this.replaceAllMap('workspace_activity', activity));
     consider('task_health', taskHealth, () => this.replaceAllMap('task_health', taskHealth));
     consider('session_aliases', sessionAliases, () => this.replaceAllMap('session_aliases', sessionAliases));
+    consider('session_rotations', sessionRotations, () => this.replaceAllMap('session_rotations', sessionRotations));
     this.transaction(() => runStorage(() => {
       for (const item of pendingHotArrays) item.apply();
       for (const item of pendingFingerprints) item.apply();

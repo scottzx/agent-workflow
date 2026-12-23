@@ -657,7 +657,8 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
         track(webServer.register({ kind: 'exact', path: SESSION_BIND_PATH, auth: 'anonymous', handler: reviewServer.sessionBindHandler(runSessionBind) }));
       }
       const timelineBridge = createTimelineBridge(ctx);
-      track(webServer.register({ kind: 'exact', path: TIMELINE_MCP_PATH, auth: 'anonymous', handler: reviewServer.timelineHandler(timelineBridge) }));
+      track(webServer.register({ kind: 'exact', path: TIMELINE_MCP_PATH, auth: 'anonymous',
+        handler: reviewServer.timelineHandler(timelineBridge, coordinatorPm ? { isPm: coordinatorPm } : undefined) }));
       // HTTP-capable ACP agents (agy/claude/codex and their profiles) connect here without spawning review-mcp.js.
       track(webServer.register({ kind: 'exact', path: REVIEW_MCP_HTTP_PATH, auth: 'anonymous',
         handler: reviewServer.mcpHttpHandler({

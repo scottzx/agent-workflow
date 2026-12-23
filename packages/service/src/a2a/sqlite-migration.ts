@@ -183,7 +183,7 @@ interface SourceData {
 const GATEWAY_KNOWN_KEYS = new Set([
   'version', 'jobs', 'notices', 'ledger', 'executionNotices', 'executionCancellations',
   'pptDeliveries', 'reportReviews', 'processRequests', 'subscriptions', 'artifactSpaceRefusals',
-  'sessionAliases',
+  'sessionAliases', 'sessionRotations',
 ]);
 
 /**
@@ -342,6 +342,7 @@ function importGateway(db: GatewaySqliteDatabase, gateway: Record<string, any>):
   if (gateway.workspaceActivity) insertMap(db, 'workspace_activity', { state: gateway.workspaceActivity }, null);
   if (gateway.taskHealth) insertMap(db, 'task_health', { state: gateway.taskHealth }, null);
   if (gateway.sessionAliases) insertMap(db, 'session_aliases', gateway.sessionAliases, null);
+  if (gateway.sessionRotations) insertMap(db, 'session_rotations', gateway.sessionRotations, null);
   if (gateway.ledger) importLedger(db, gateway.ledger, null, true);
 }
 
@@ -477,6 +478,7 @@ function expectedTableCounts(source: SourceData): Record<string, number> {
     workspace_activity: source.gateway.workspaceActivity ? 1 : 0,
     task_health: source.gateway.taskHealth ? 1 : 0,
     session_aliases: keys(source.gateway.sessionAliases),
+    session_rotations: keys(source.gateway.sessionRotations),
     session_bindings: len(source.session?.bindings),
     session_deliveries: len(source.session?.deliveries),
     session_target_deliveries: len(source.session?.targetDeliveries),
@@ -1053,7 +1055,8 @@ function buildGatewayJson(db: GatewaySqliteDatabase, requests: RequestBuckets, l
       ...(countRows(db, 'worktree_isolations') > 0 ? ['worktreeIsolations'] : []),
       ...(countRows(db, 'workspace_activity') > 0 ? ['workspaceActivity'] : []),
       ...(countRows(db, 'task_health') > 0 ? ['taskHealth'] : []),
-      ...(countRows(db, 'session_aliases') > 0 ? ['sessionAliases'] : [])]
+      ...(countRows(db, 'session_aliases') > 0 ? ['sessionAliases'] : []),
+      ...(countRows(db, 'session_rotations') > 0 ? ['sessionRotations'] : [])]
     : parseMetaJson<string[]>(db, 'gateway_present_keys', ['version', 'jobs', 'notices']);
   const builders: Record<string, () => unknown> = {
     version: () => Number(getMeta(db, 'gateway_version') ?? 2),
@@ -1076,6 +1079,7 @@ function buildGatewayJson(db: GatewaySqliteDatabase, requests: RequestBuckets, l
     workspaceActivity: () => readMapRecords(db, 'workspace_activity').state,
     taskHealth: () => readMapRecords(db, 'task_health').state,
     sessionAliases: () => readMapRecords(db, 'session_aliases'),
+    sessionRotations: () => readMapRecords(db, 'session_rotations'),
   };
   const gateway: Record<string, unknown> = {};
   for (const key of presentKeys) {

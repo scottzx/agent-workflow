@@ -840,3 +840,59 @@ test('session_host_migrations round-trips through migrate -> verify -> export-js
     rmSync(outDir, { recursive: true, force: true });
   }
 });
+
+test('session_rotations round-trips through migrate -> verify -> export-json losslessly', () => {
+  const dir = makeTempDir('a2a-sqlite-rotations-');
+  const outDir = makeTempDir('a2a-sqlite-rotations-out-');
+  try {
+    const rotatedAt = iso(Date.parse('2026-12-24T00:00:00.000Z'));
+    const receipt = {
+      rotationId: 'rot-1',
+      fromOriginSessionId: 'session-old',
+      toOriginSessionId: 'session-new',
+      host: 'dsh-local',
+      rotatedAt,
+      reason: 'weekly quota hit',
+      migrated: {
+        jobs: ['job-1'],
+        todos: 1,
+        processRequests: 0,
+        executionNotices: 0,
+        remoteNotices: 1,
+        subscriptions: 0,
+        reviewerBindings: 0,
+        cases: 0,
+        heartbeatMigrated: true,
+      },
+      successionDepth: 1,
+    };
+    const gateway = {
+      version: 2,
+      jobs: [],
+      notices: [],
+      sessionRotations: {
+        'session-old': {
+          rotationId: 'rot-1',
+          fromOriginSessionId: 'session-old',
+          toOriginSessionId: 'session-new',
+          host: 'dsh-local',
+          clientRequestId: 'req-rot-1',
+          requestDigest: 'a'.repeat(64),
+          rotatedAt,
+          reason: 'weekly quota hit',
+          receipt,
+        },
+      },
+    };
+    writeFileSync(path.join(dir, 'gateway.json'), JSON.stringify(gateway));
+    const report = migrateJsonStateToSqlite(dir);
+    assert.equal(report.tableCounts.session_rotations, 1);
+    verifySqliteState(path.join(dir, 'gateway.sqlite'), dir);
+    exportSqliteToJson(path.join(dir, 'gateway.sqlite'), outDir);
+    assert.deepEqual(readJson(path.join(outDir, 'gateway.json')).sessionRotations, gateway.sessionRotations,
+      'sessionRotations survives migrate, verify and export with every field intact');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});

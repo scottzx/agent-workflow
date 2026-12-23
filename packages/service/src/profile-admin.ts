@@ -7,13 +7,14 @@
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { loadAgentProfiles } from './agent-profiles.js';
+import { loadAgentProfiles, type AgentProfileLaunch } from './agent-profiles.js';
 
 export interface ProfileDraft {
   id: string;
   agent: string;
   label?: string;
   home?: string;
+  launch?: AgentProfileLaunch;
 }
 
 export interface ProfileDeclarationResult {
@@ -55,6 +56,7 @@ export function addProfileDeclaration(file: string, draft: ProfileDraft): Profil
   const entry: Record<string, unknown> = { agent: draft.agent };
   if (draft.label) entry.label = draft.label;
   if (draft.home) entry.home = draft.home;
+  if (draft.launch) entry.launch = draft.launch;
   const current = data.profiles[draft.id];
   if (current !== undefined) {
     const same = JSON.stringify(current) === JSON.stringify(entry);
