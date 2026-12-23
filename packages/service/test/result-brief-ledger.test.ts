@@ -181,3 +181,48 @@ test('execution_get and the completion notice expose the ledger-frozen resultBri
   assert.match(rendered, /execution_get/);
   assert.match(rendered, new RegExp(`jobId=${view.jobId}`));
 });
+
+test('allowManualRecovery clears a frozen failure brief so a fresh completion brief can be frozen', () => {
+  const { ledger } = jsonLedger();
+  const prepared = ledger.prepare({ originSessionId: ORIGIN, targetSnapshot: target, input: { prompt: 'recover me' } });
+  const attemptId = prepared.attempt.attemptId;
+  ledger.markDispatching(attemptId);
+  ledger.accept(attemptId, { provider: 'a2a', taskId: attemptId }, { executionStatus: 'working' });
+  ledger.observe(attemptId, {
+    executionStatus: 'failed',
+    resultSummary: '任务失败。',
+    resultBrief: '旧失败 brief',
+    resultBriefMeta: { source: 'fallback', frozenAt: '2026-12-23T10:00:00.000Z' },
+  });
+  assert.equal(ledger.getAttempt(attemptId).result?.resultBrief, '旧失败 brief');
+
+  ledger.observe(attemptId, {
+    executionStatus: 'completed',
+    allowManualRecovery: true,
+    resultSummary: '人工恢复后完成。',
+  });
+  const recovered = ledger.getAttempt(attemptId);
+  assert.equal(recovered.executionStatus, 'completed');
+  assert.equal(recovered.result?.resultBrief, undefined, 'old failure brief must be cleared on manual recovery');
+  assert.equal(recovered.result?.resultBriefMeta, undefined);
+
+  const refrozen = ledger.observe(attemptId, {
+    resultBrief: '新完成 brief',
+    resultBriefMeta: { source: 'fallback', frozenAt: '2026-12-23T10:05:00.000Z' },
+  });
+  assert.equal(refrozen.persisted, true);
+  assert.equal(ledger.getAttempt(attemptId).result?.resultBrief, '新完成 brief');
+
+  // Also verify manual recovery without resultSummary clears the stale failure brief.
+  const bare = ledger.prepare({ originSessionId: ORIGIN, targetSnapshot: target, input: { prompt: 'recover bare' } });
+  ledger.markDispatching(bare.attempt.attemptId);
+  ledger.accept(bare.attempt.attemptId, { provider: 'a2a', taskId: bare.attempt.attemptId }, { executionStatus: 'working' });
+  ledger.observe(bare.attempt.attemptId, {
+    executionStatus: 'failed',
+    resultBrief: '旧失败 brief（无新 summary）',
+    resultBriefMeta: { source: 'fallback', frozenAt: '2026-12-23T10:00:00.000Z' },
+  });
+  ledger.observe(bare.attempt.attemptId, { executionStatus: 'completed', allowManualRecovery: true });
+  assert.equal(ledger.getAttempt(bare.attempt.attemptId).result?.resultBrief, undefined);
+  assert.equal(ledger.getAttempt(bare.attempt.attemptId).result?.resultBriefMeta, undefined);
+});

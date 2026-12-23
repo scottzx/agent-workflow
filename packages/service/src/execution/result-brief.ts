@@ -298,7 +298,6 @@ function summarizeViaSessionReader(executable: string, sessionId: string, versio
 
 function emptyBriefPlaceholder(executionStatus: string | undefined): string {
   switch (executionStatus) {
-    case undefined:
     case 'completed':
       return '任务已完成，详细结果请通过 execution_get 查询。';
     case 'failed':

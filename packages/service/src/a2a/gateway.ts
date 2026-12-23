@@ -5404,19 +5404,22 @@ export class RemoteAgentGateway {
     }
     const artifactLinks = links.map(item => ({ url: item.url, mediaType: item.mediaType, sha256: item.sha256, size: item.size }));
     let resultBrief: string | undefined;
-    try {
-      const attempt = this.ledger.getAttempt(run.attemptId);
-      resultBrief = attempt.result?.resultBrief;
-      if (!resultBrief && ledgerTerminalStatuses.has(attempt.executionStatus as ExecutionStatus)) {
-        const generated = generateResultBrief({
-          resultSummary,
-          sessionReaderExecutable: this.sessionReaderExecutable(),
-          now: () => new Date(this.now()).toISOString(),
-        });
-        this.ledger.observe(run.attemptId, { resultBrief: generated.resultBrief, resultBriefMeta: generated.meta });
-        resultBrief = generated.resultBrief;
-      }
-    } catch { /* optional brief */ }
+    if (run.executionStatus === 'completed') {
+      try {
+        const attempt = this.ledger.getAttempt(run.attemptId);
+        resultBrief = attempt.result?.resultBrief;
+        if (!resultBrief && attempt.executionStatus === 'completed') {
+          const generated = generateResultBrief({
+            executionStatus: attempt.executionStatus,
+            resultSummary,
+            sessionReaderExecutable: this.sessionReaderExecutable(),
+            now: () => new Date(this.now()).toISOString(),
+          });
+          this.ledger.observe(run.attemptId, { resultBrief: generated.resultBrief, resultBriefMeta: generated.meta });
+          resultBrief = generated.resultBrief;
+        }
+      } catch { /* optional brief */ }
+    }
     const reviewUrl = this.config.workbench?.publicBaseUrl ? new URL(this.config.workbench.publicBaseUrl) : undefined;
     if (reviewUrl && pendingReview) reviewUrl.hash = `acp/tasks/${encodeURIComponent(run.jobId)}?review=${encodeURIComponent(pendingReview.reviewId)}`;
     const reviewEntry = pendingReview ? `\n\n${reviewUrl ? `[打开文字稿审核](${reviewUrl.href})` : '请用户打开本机 A2A 网关的任务工作台页面（/workbench/ui/）→「待我确认」。'}\n审核版本：${pendingReview.revision}；审核请求：${pendingReview.reviewId}。\n人工决定必须在审核页记录，execution_review 和通知已读均不能替代。` : '';
@@ -5463,7 +5466,9 @@ export class RemoteAgentGateway {
     const noticeId = createHash('sha256').update(JSON.stringify([run.sourceId, run.jobId, run.attemptId, reportRevision(run), run.executionStatus])).digest('hex');
     if (this.state.executionNotices!.some(notice => notice.noticeId === noticeId)) return;
     const text = `[报告任务通知] ${run.executionStatus === 'completed' ? '人工已确认，任务完成' : '任务未完成'}\n${run.title}\n${run.resultSummary ?? ''}\n报告：${run.reportPath}\n请单次读取 execution_get 回执，记录结论后 execution_ack。\n---\n${JSON.stringify({ noticeId, sourceId: run.sourceId, jobId: run.jobId, attemptId: run.attemptId, originSessionId: run.originSessionId })}`;
-    const resultBrief = this.ledger.getAttempt(run.attemptId).result?.resultBrief;
+    const resultBrief = run.executionStatus === 'completed'
+      ? this.ledger.getAttempt(run.attemptId).result?.resultBrief
+      : undefined;
     this.state.executionNotices!.push({ noticeId, messageId: `execution-notice:${noticeId}`, originSessionId: run.originSessionId,
       jobId: run.jobId, attemptId: run.attemptId, executionStatus: run.executionStatus, resultSummary: run.resultSummary ?? '',
       ...(resultBrief ? { resultBrief } : {}), artifactLinks: [], createdAt: new Date().toISOString(), text });

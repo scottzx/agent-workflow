@@ -12,6 +12,7 @@ import {
   summarizeCapable,
 } from '../src/execution/result-brief.js';
 import { attemptFailureNoticeResult, formatNotice, type RemoteAgentNotice } from '../src/a2a/notices.js';
+import { RemoteAgentGateway } from '../src/a2a/gateway.js';
 import { readableErrorDigest } from '../src/safe-error-summary.js';
 
 const baseNotice: RemoteAgentNotice = {
@@ -239,6 +240,9 @@ exit 1
   assert.doesNotMatch(canceled.resultBrief, /已完成/);
   assert.match(rejected.resultBrief, /被拒绝/);
   assert.doesNotMatch(rejected.resultBrief, /已完成/);
+  const unknownStatus = generateResultBrief({ sessionReaderExecutable: '/definitely/missing/1session' });
+  assert.match(unknownStatus.resultBrief, /已结束/);
+  assert.doesNotMatch(unknownStatus.resultBrief, /已完成/);
   await assert.rejects(() => readFile(marker, 'utf8'));
 
   const failedNotice = formatNotice({
@@ -249,6 +253,38 @@ exit 1
   });
   assert.ok(failedNotice.includes('原始失败说明'));
   assert.ok(!failedNotice.includes('不应覆盖失败原因的 brief'));
+});
+
+test('M2: PPT executionNotice on non-completed state preserves full partial summary and omits resultBrief', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'result-brief-ppt-'));
+  const gateway = new RemoteAgentGateway({ stateDirectory: dir, port: 0, remotes: {} });
+  t.after(async () => { await gateway.close(); await rm(dir, { recursive: true, force: true }); });
+  const prepared = gateway.ledger.prepare({
+    originSessionId: 'origin-ppt',
+    targetSnapshot: { targetId: 'ppt-host' },
+    input: { prompt: 'make ppt' },
+  });
+  gateway.ledger.markDispatching(prepared.attempt.attemptId);
+  gateway.ledger.accept(prepared.attempt.attemptId, { provider: 'a2a', taskId: prepared.attempt.attemptId }, { executionStatus: 'failed' });
+  const partialSummary = '渲染失败。\n\n已完成：文字稿已保存\n未完成：最终 PPT 未通过验收';
+  (gateway as any).executionNotice({
+    sourceId: gateway.ledger.sourceId,
+    jobId: prepared.job.jobId,
+    attemptId: prepared.attempt.attemptId,
+    originSessionId: 'origin-ppt',
+    revision: 'r1',
+    executionStatus: 'failed',
+    phase: 'failed',
+    children: [],
+    input: { projectName: 'Demo' },
+    humanReviews: [],
+  }, partialSummary, []);
+  assert.equal(gateway.ledger.getAttempt(prepared.attempt.attemptId).result?.resultBrief, undefined);
+  const notices = (gateway as any).state.executionNotices as Array<{ text: string; resultBrief?: string; resultSummary: string }>;
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0]!.resultBrief, undefined);
+  assert.ok(notices[0]!.text.includes(partialSummary));
+  assert.doesNotMatch(notices[0]!.text, /任务已完成/);
 });
 
 test('M3: readBoundedTextFile enforces strict realpath cwd boundary and refuses missing cwd, prefix bypass, and symlinks', async t => {

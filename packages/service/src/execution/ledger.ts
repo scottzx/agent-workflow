@@ -3341,10 +3341,11 @@ export class JobLedger {
       };
       return false;
     }
+    let manualRecovery = false;
     if (input.executionStatus !== undefined) {
       if (!statuses.has(input.executionStatus)) throw new Error('Unknown execution status');
       const previous = attempt.executionStatus, next = input.executionStatus;
-      const manualRecovery = Boolean(input.allowManualRecovery && previous === 'failed' && next === 'completed');
+      manualRecovery = Boolean(input.allowManualRecovery && previous === 'failed' && next === 'completed');
       if ((!manualRecovery && terminal.has(previous) && next !== previous) || previous === 'working' && ['not_started', 'submitted'].includes(next)
         || previous !== 'not_started' && next === 'not_started') {
         attempt.diagnostic = `Conflicting execution observation: ${previous} -> ${next}`; conflict = true;
@@ -3369,6 +3370,11 @@ export class JobLedger {
     if (input.metrics !== undefined) mergeAttemptMetrics(attempt, input.metrics);
     // A non-conflicting transition into a non-failed status carries no failure facts.
     if (!conflict && input.executionStatus !== undefined && !failedExecutionStatuses.has(input.executionStatus)) delete attempt.error;
+    // Manual recovery (failed -> completed) invalidates any previously frozen failure brief so a fresh completion brief can be frozen.
+    if (!conflict && manualRecovery && attempt.result && input.resultBrief === undefined) {
+      delete attempt.result.resultBrief;
+      delete attempt.result.resultBriefMeta;
+    }
     attempt.stale = input.stale ?? false; attempt.checkedAt = timestamp; attempt.updatedAt = timestamp;
     // PR-T1: fill the write-once timing anchors the new status implies. A conflicting observation is
     // ignored (it does not move the round forward), and `??=` keeps a repeated poll from rewriting them.
@@ -3387,7 +3393,14 @@ export class JobLedger {
         ...(input.resultArtifacts !== undefined ? { resultArtifacts: clone(input.resultArtifacts) } : {}),
         ...(input.resultDigest !== undefined ? { resultDigest: input.resultDigest } : {}),
         ...(input.resultRevision !== undefined ? { resultRevision: input.resultRevision } : {}) };
-      if (previous?.resultBrief) {
+      if (manualRecovery) {
+        delete result.resultBrief;
+        delete result.resultBriefMeta;
+        if (input.resultBrief !== undefined) {
+          result.resultBrief = input.resultBrief;
+          result.resultBriefMeta = input.resultBriefMeta;
+        }
+      } else if (previous?.resultBrief) {
         result.resultBrief = previous.resultBrief;
         result.resultBriefMeta = previous.resultBriefMeta;
       } else if (input.resultBrief !== undefined) {
