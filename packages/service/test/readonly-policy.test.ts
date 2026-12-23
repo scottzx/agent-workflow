@@ -117,7 +117,9 @@ test('MUST-2: allowlisted command heads remain auto-allowable', async () => {
   const allowed: Array<[string, string[]]> = [
     ['cat', ['cat', f.file]],
     ['sed', ['sed', '-n', '1,10p', f.file]],
-    ['git', ['git', 'show', 'HEAD', '--', f.file]],
+    ['git', ['git', 'show', 'HEAD']],
+    ['git', ['git', 'show', '--', f.file]],
+    ['git', ['git', 'status', '--short']],
     ['read', [f.file]],
   ];
   for (const [toolTitle, argv] of allowed) {
@@ -185,8 +187,10 @@ test('MUST-2-A (CR3): a path-like token in the pattern/script slot never shifts 
   for (const [toolTitle, argv] of cases) {
     const req = createProcessRequest({ ...base, kind: 'permission', toolTitle, toolKind: 'read',
       argv, paths: [f.file], risk: 'low' }, at);
-    assert.equal((await evaluateReadOnlyPermission(req, config)).action, 'escalate',
-      `${toolTitle} ${argv.join(' ')} must not auto-allow`);
+    const decision = await evaluateReadOnlyPermission(req, config);
+    assert.equal(decision.action, 'escalate', `${toolTitle} ${argv.join(' ')} must not auto-allow`);
+    assert.equal(decision.action === 'escalate' ? decision.reason : undefined, 'opaque_slot_looks_like_path',
+      `${toolTitle} ${argv.join(' ')} reason`);
   }
 });
 
@@ -201,7 +205,54 @@ test('MUST-2-B (CR3): tokens after `--` are file operands, never flags or patter
   for (const [toolTitle, argv] of cases) {
     const req = createProcessRequest({ ...base, kind: 'permission', toolTitle, toolKind: 'read',
       argv, paths: [f.file], risk: 'low' }, at);
-    assert.equal((await evaluateReadOnlyPermission(req, config)).action, 'escalate',
-      `${toolTitle} ${argv.join(' ')} must not auto-allow`);
+    const decision = await evaluateReadOnlyPermission(req, config);
+    assert.equal(decision.action, 'escalate', `${toolTitle} ${argv.join(' ')} must not auto-allow`);
+    assert.equal(decision.action === 'escalate' ? decision.reason : undefined, 'argv_path_not_declared',
+      `${toolTitle} ${argv.join(' ')} reason`);
   }
+});
+
+test('MUST-1 (CR4): a `-` token after the first positional operand is refused', async () => {
+  const f = await fixture();
+  const config: ReadOnlyPolicyConfig = { enabled: true, dryRun: false, roots: [f.workspace] };
+  const cases: Array<[string, string[]]> = [
+    ['cat', ['cat', f.file, '-n']],
+    ['ls', ['ls', f.file, '-l']],
+    ['wc', ['wc', f.file, '-l']],
+    ['head', ['head', f.file, '-n', '1']],
+    ['tail', ['tail', f.file, '-n', '1']],
+    ['sed', ['sed', '-n', '1p', f.file, '-n']],
+  ];
+  for (const [toolTitle, argv] of cases) {
+    const req = createProcessRequest({ ...base, kind: 'permission', toolTitle, toolKind: 'read',
+      argv, paths: [f.file], risk: 'low' }, at);
+    const decision = await evaluateReadOnlyPermission(req, config);
+    assert.equal(decision.action, 'escalate', `${toolTitle} ${argv.join(' ')} must not auto-allow`);
+    assert.equal(decision.action === 'escalate' ? decision.reason : undefined, 'flag_after_positional_not_allowed');
+  }
+});
+
+test('MUST-2 (CR4): a second `--` or a `--` after an operand is a file operand, not a separator', async () => {
+  const f = await fixture();
+  const config: ReadOnlyPolicyConfig = { enabled: true, dryRun: false, roots: [f.workspace] };
+  const afterOperand = createProcessRequest({ ...base, kind: 'permission', toolTitle: 'cat', toolKind: 'read',
+    argv: ['cat', f.file, '--'], paths: [f.file], risk: 'low' }, at);
+  const afterSeparator = createProcessRequest({ ...base, kind: 'permission', toolTitle: 'cat', toolKind: 'read',
+    argv: ['cat', '--', f.file, '--'], paths: [f.file], risk: 'low' }, at);
+  const first = await evaluateReadOnlyPermission(afterOperand, config);
+  const second = await evaluateReadOnlyPermission(afterSeparator, config);
+  assert.equal(first.action, 'escalate');
+  assert.equal(first.action === 'escalate' ? first.reason : undefined, 'flag_after_positional_not_allowed');
+  assert.equal(second.action, 'escalate');
+  assert.equal(second.action === 'escalate' ? second.reason : undefined, 'argv_path_not_declared');
+});
+
+test('S1 (CR4): sed without a file operand fails closed instead of reading stdin', async () => {
+  const f = await fixture();
+  const config: ReadOnlyPolicyConfig = { enabled: true, dryRun: false, roots: [f.workspace] };
+  const req = createProcessRequest({ ...base, kind: 'permission', toolTitle: 'sed', toolKind: 'read',
+    argv: ['sed', '-n', '1p'], paths: [f.file], risk: 'low' }, at);
+  const decision = await evaluateReadOnlyPermission(req, config);
+  assert.equal(decision.action, 'escalate');
+  assert.equal(decision.action === 'escalate' ? decision.reason : undefined, 'file_operand_missing');
 });

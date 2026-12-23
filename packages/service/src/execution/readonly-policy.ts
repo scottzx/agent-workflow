@@ -147,7 +147,7 @@ function looksLikePath(value: string): boolean {
  * - a tool named after a command must run exactly that command;
  * - every path argument must be one of the declared paths.
  */
-function checkArgv(tool: string, argv: readonly string[], declaredSet: ReadonlySet<string>): string | undefined {
+function checkArgv(tool: string, argv: readonly string[], declaredSet: ReadonlySet<string>, argvFiles: string[]): string | undefined {
   if (NATIVE_READ_TOOL_NAMES.includes(tool)) {
     // Native read tools take paths only: no command head, no flags.
     for (const value of argv) {
@@ -170,6 +170,7 @@ function checkArgv(tool: string, argv: readonly string[], declaredSet: ReadonlyS
   let opaque = 0;
   let patternSeen = false;
   let afterSeparator = false;
+  let positionalSeen = false;
   let fileOperands = 0;
   // `rg --files <dir>` takes a path, not a pattern: with that flag the positional role is
   // a file operand and no pattern slot is required.
@@ -180,14 +181,22 @@ function checkArgv(tool: string, argv: readonly string[], declaredSet: ReadonlyS
   const positionalMode: 'files' | 'pattern-files' | 'script-files' | 'refs' = patternOptional ? 'files' : spec.positional;
   for (let index = start; index < argv.length; index++) {
     const value = argv[index]!;
-    // MUST-2-B: `--` ends option parsing. Every token after it is a FILE operand, even
-    // `-e`, `--regexp` or `-n`; it must never be consumed as a flag or a pattern flag.
-    if (value === '--') { afterSeparator = true; continue; }
+    // MUST-2 (CR4): only the FIRST `--` that appears before any positional is a separator.
+    // A later `--` (or a `--` after an operand) is a FILE operand for BSD tools.
+    if (value === '--' && !afterSeparator && !positionalSeen) { afterSeparator = true; continue; }
+    // MUST-2-B: after the separator every token is a FILE operand, even `-e`/`--regexp`
+    // or a second `--`; it must never be consumed as a flag or a pattern flag.
     if (afterSeparator) {
       if (!declaredSet.has(resolve(value))) return 'argv_path_not_declared';
       fileOperands++;
+      positionalSeen = true;
+      argvFiles.push(resolve(value));
       continue;
     }
+    // MUST-1 (CR4): BSD tools stop option parsing at the first positional operand. Any
+    // `-` token after that would be read as a FILE named e.g. `-n`; refuse it instead of
+    // treating it as a flag.
+    if (positionalSeen && value.startsWith('-')) return 'flag_after_positional_not_allowed';
     if (spec.valueFlags.has(value)) {
       // A pattern flag (`grep -e`) consumes the NEXT argv entry as the PATTERN. That entry is
       // never a file operand, and no positional pattern slot stays open afterwards.
@@ -212,6 +221,8 @@ function checkArgv(tool: string, argv: readonly string[], declaredSet: ReadonlyS
     if (!wantsOpaque) {
       if (!declaredSet.has(resolve(value))) return 'argv_path_not_declared';
       fileOperands++;
+      positionalSeen = true;
+      argvFiles.push(resolve(value));
       continue;
     }
     opaque++;
@@ -219,11 +230,12 @@ function checkArgv(tool: string, argv: readonly string[], declaredSet: ReadonlyS
     if (positionalMode === 'script-files' && !/^\d+(,\d+)?[pd]$/.test(value)) return 'sed_script_not_allowed';
     if (positionalMode === 'refs' && !/^[A-Za-z0-9._^~/-]+$/.test(value)) return 'git_ref_not_allowed';
     if (positionalMode === 'pattern-files') patternSeen = true;
+    positionalSeen = true;
   }
   if (positionalMode === 'pattern-files' && !patternSeen) return 'pattern_missing';
   // A file-taking command without a file operand would read STDIN instead of a declared
   // file, which is not a declared read at all.
-  if ((positionalMode === 'files' || positionalMode === 'pattern-files') && fileOperands === 0) return 'file_operand_missing';
+  if ((positionalMode === 'files' || positionalMode === 'pattern-files' || positionalMode === 'script-files') && fileOperands === 0) return 'file_operand_missing';
   if (spec.require && !spec.require(argv)) return 'command_requirements_not_met';
   return undefined;
 }
@@ -246,6 +258,9 @@ export async function evaluateReadOnlyPermission(request: ProcessRequest, config
   if (!argv.length || argv.length > 64 || !argv.every(value => typeof value === 'string' && value.length > 0 && noControl(value) && !SHELL_META.test(value))) {
     return escalate('argv_invalid');
   }
+  // S3 (CR4): no argv token may carry a `..` path segment; the file operands are also
+  // resolved through realpath below, not merely compared lexically.
+  if (argv.some(value => TRAVERSAL.test(value))) return escalate('argv_path_traversal');
   const paths = request.paths ?? [];
   if (!paths.length || paths.length > 32) return escalate('paths_invalid');
   if (!paths.every(value => typeof value === 'string' && isAbsolute(value) && noControl(value) && !TRAVERSAL.test(value))) {
@@ -257,8 +272,17 @@ export async function evaluateReadOnlyPermission(request: ProcessRequest, config
   // The argv must be a known read-only invocation: the command head is whitelisted and every
   // flag is on that command's allowlist. A caller cannot declare a safe file and then run a
   // different (or write-capable) command against it.
-  const argvProblem = checkArgv(toolKey, argv, declaredSet);
+  const argvFiles: string[] = [];
+  const argvProblem = checkArgv(toolKey, argv, declaredSet, argvFiles);
   if (argvProblem) return escalate(argvProblem);
+  // Every file operand taken from argv must resolve through the filesystem to inside an
+  // allowed root (not just match a declared path string).
+  for (const file of argvFiles) {
+    let real: string;
+    try { real = await realpath(resolve(file)); }
+    catch { return escalate('argv_path_does_not_exist'); }
+    if (!roots.some(root => within(root, real))) return escalate('argv_symlink_or_path_escape');
+  }
   for (const declared of paths) {
     let real: string;
     try { real = await realpath(resolve(declared)); }
