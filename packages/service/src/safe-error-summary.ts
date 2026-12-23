@@ -33,12 +33,16 @@ const control = /[\u0000-\u001f\u007f\u0085\u2028\u2029]+/gu;
 const GENERIC_FAILURE_MESSAGE = 'ACP execution failed.';
 
 const CODE_FALLBACK_MESSAGES: Readonly<Record<string, string>> = {
+  UNKNOWN_AGENT_PRESET: 'The requested agent preset is not supported by this host.',
   UNKNOWN_MODEL_OR_GROUP: 'Unknown model or routing group.',
+  UNKNOWN_REASONING_EFFORT: 'The requested reasoning effort is not supported for this model.',
   MODEL_UNAVAILABLE: 'The requested model is not in the DSH model catalog.',
   MODEL_SELECTION_UNSUPPORTED: 'provider and model apply only to standard presets',
   PRESET_UNSUPPORTED: 'The requested agent preset is not supported by this host.',
   OPTION_UNAVAILABLE: 'The requested ACP option is not advertised by this agent.',
   OPTION_KIND_MISMATCH: 'The requested ACP option does not match this agent preset.',
+  INVALID_ACP_MODE: 'The requested ACP mode is not advertised by this agent.',
+  INVALID_ACP_OPTION: 'The requested ACP option is not advertised by this agent.',
 };
 
 /** Static human-readable fallback message for whitelisted host validation codes. */

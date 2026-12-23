@@ -222,12 +222,20 @@ export class A2ADispatchRejectedError extends Error {
   }
 }
 
+/** Read-only query input for a host's live option catalog (standard or ACP preset). */
+export interface A2AOptionCatalogInput {
+  agentPreset?: string;
+  cwd?: string;
+}
+
 /** Implementations own session admission, execution and precise cancellation. */
 export interface A2ABackend {
   /** Does not allocate a session or submit a model prompt. */
   preflight?(input: A2APreflightInput): Promise<A2APreflightReport>;
   /** Standard preset routes on this host. Does not allocate a session or submit a prompt. */
   modelCatalog?(): Promise<A2AModelCatalog>;
+  /** Optional read-only option catalog for a standard or ACP preset. Does not allocate a session or submit a prompt. */
+  optionCatalog?(input: A2AOptionCatalogInput): Promise<A2AOptionCatalog>;
   /** Optional dispatch-boundary route/quota admission check run before allocating a Task. Throw `A2ADispatchRejectedError` (e.g. 429/quota) to reject cleanly at admission. */
   checkRouteAvailability?(input: { provider?: string; model?: string; agentPreset?: string; cwd?: string; signal?: AbortSignal }): Promise<void> | void;
   /** Optional read-only reconciliation; never resumes or repeats execution. */

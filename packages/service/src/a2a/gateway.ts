@@ -28,6 +28,17 @@ import { artifactLinks, attemptFailureNoticeResult, buildAttemptFailureContext, 
 import { generateResultBrief } from '../execution/result-brief.js';
 import { materializeSubscription, notificationListSchema, notificationSubscribeSchema, notificationSubscriptionSchema, notificationUnsubscribeSchema, notifySubscriptionInputSchema, subscriberMessageId, subscriberTargetKey, type NotificationSubscription, type NotifySubscriptionInput } from './notifications.js';
 import { a2aModelCatalogSchema } from './model-catalog.js';
+import {
+  a2aOptionCatalogSchema,
+  classifyUnknownPresetError,
+  DEFAULT_OPTION_CATALOG_CACHE_TTL_MS,
+  DEFAULT_OPTION_CATALOG_TIMEOUT_MS,
+  DispatchPreflightError,
+  OptionCatalogCache,
+  optionCatalogCacheKey,
+  validateDispatchOptionsAgainstCatalog,
+  type OptionCatalogLookupResult,
+} from './dispatch-preflight.js';
 import { a2aPreflightInputSchema, a2aPreflightRequirementsSchema, a2aPreflightReportSchema, validateReadOnlyPaths } from './preflight.js';
 import { a2aResultContractSchema, type A2AResultContract, type A2AResultMetadata } from './result-metadata.js';
 import { ARTIFACT_CONTENT_LIMIT } from './artifact-content.js';
@@ -239,6 +250,10 @@ const configSchema = z.object({
   refreshTimeoutMs: z.number().int().min(50).max(10 * 60_000).default(15_000),
   /** Per-request HTTP transport timeout for remote A2A client calls (default 10s; tests may inject a shorter bound). */
   clientTimeoutMs: z.number().int().min(100).max(10 * 60_000).default(10_000),
+  /** Short TTL in-memory cache for remote option-catalog preflight validation (0 disables caching). */
+  optionCatalogCacheTtlMs: z.number().int().min(0).max(10 * 60_000).default(DEFAULT_OPTION_CATALOG_CACHE_TTL_MS),
+  /** Per-request timeout for remote option-catalog preflight queries before safely degrading. */
+  optionCatalogTimeoutMs: z.number().int().min(50).max(60_000).default(DEFAULT_OPTION_CATALOG_TIMEOUT_MS),
   /**
    * Staleness threshold for the `/health` reconcile watchdog. Omitted, it derives from the poll cadence:
    * `Math.max(60_000, pollIntervalMs * 10)`. Exceeding it while a round is in flight (or after the last
@@ -1469,6 +1484,8 @@ export class RemoteAgentGateway {
   private readonly snapshots: SnapshotStore;
   private readonly state: State;
   private readonly clients = new Map<string, Promise<Client>>();
+  /** Short-TTL in-memory cache for remote option-catalog lookups used by dispatch/continue preflight. */
+  private readonly optionCatalogCache: OptionCatalogCache;
   private readonly probeCards = new Map<string, { until: number; result: Promise<unknown> }>();
   private readonly probeFailures = new Map<string, number>();
   /** Rate limit for dispatch-time forced re-probes of cached-unavailable targets (see `probeRecovery`). */
@@ -1591,6 +1608,7 @@ export class RemoteAgentGateway {
     onInvokeRejected?: (audit: { status: 400; method: string; originSessionId?: string; kind: string; issues?: { path: string; code: string }[]; summary?: string }) => void } = {}) {
     this.config = configSchema.parse(input);
     this.now = options.now ?? Date.now;
+    this.optionCatalogCache = new OptionCatalogCache({ ttlMs: this.config.optionCatalogCacheTtlMs, now: this.now });
     this.startedAtMs = this.now();
     this.attemptFailedBackfillLimit = Math.max(1, Math.floor(options.attemptFailedBackfillLimit ?? 5));
     this.workbenchEvents = new WorkbenchEventHub({ ...(options.workbenchEvents ?? {}), now: this.now });
@@ -4533,19 +4551,11 @@ export class RemoteAgentGateway {
     if (reportRequest !== undefined && (options.jobId || resolved.target.kind !== 'agent_host' || !this.config.reportReview || !this.config.workbench)) throw new Error('Report review requires a new temporary agent_host task and configured report/workbench policy');
     if (reportRequest !== undefined) reportReviewInputSchema.parse(reportRequest);
 
-    // Pre-validate unified two-step option selection (`optionMode` / `selectedOptions`) BEFORE ledger.prepare
-    // so kind mismatches or conflicts never persist an orphan attempt.
+    // Pre-validate unified two-step option selection (`optionMode` / `selectedOptions`) and dynamic
+    // host preset/model/option validity BEFORE ledger.prepare so invalid parameters fail fast with
+    // zero orphan jobs/attempts, zero todo mutations, and zero async failure notices.
     const effectiveIsAcp = isAcpAgentPreset(resolved.agentPreset);
     const effectivePresetName = resolved.agentPreset ?? 'standard';
-    if (optionSelectionInput.selectedOptions !== undefined) {
-      const expectedKind = effectiveIsAcp ? 'acp' : 'standard';
-      if (optionSelectionInput.selectedOptions.kind !== expectedKind) {
-        throw Object.assign(
-          new Error(`selectedOptions.kind "${optionSelectionInput.selectedOptions.kind}" does not match preset "${effectivePresetName}" (expected "${expectedKind}")`),
-          { code: 'OPTION_KIND_MISMATCH' },
-        );
-      }
-    }
     let awaitOptions = false;
     let effectiveSelectedOptions: A2ASelectedOptions | undefined;
     let optionSource: 'session_saved' | 'explicit_selected' | undefined;
@@ -4573,20 +4583,94 @@ export class RemoteAgentGateway {
       effectiveSelectedOptions = optionSelectionInput.selectedOptions
         ?? (effectiveIsAcp ? { kind: 'acp', confirmDefault: true } : { kind: 'standard', confirmDefault: true });
       optionSource = 'explicit_selected';
+    } else if (optionSelectionInput.selectedOptions !== undefined) {
+      effectiveSelectedOptions = optionSelectionInput.selectedOptions;
+      optionSource = 'explicit_selected';
     }
+
+    const isDynamicHost = resolved.target.kind === 'agent_host'
+      && !resolved.target.binding.agentFile
+      && resolved.target.binding.driver !== 'ppt_delivery'
+      && reportRequest === undefined;
+    const directProvider = typeof resolved.input.provider === 'string' && resolved.input.provider.trim()
+      ? resolved.input.provider.trim()
+      : undefined;
+    const directModel = typeof resolved.input.model === 'string' && resolved.input.model.trim()
+      ? resolved.input.model.trim()
+      : undefined;
+    const directReasoning = typeof resolved.input.reasoning === 'string' && resolved.input.reasoning.trim()
+      ? resolved.input.reasoning.trim()
+      : undefined;
+
     let selectedAcpOptions: A2AAcpOptions | undefined;
-    if (!awaitOptions && effectiveSelectedOptions) {
-      if (effectiveSelectedOptions.kind === 'standard' && !effectiveSelectedOptions.confirmDefault) {
-        if (effectiveSelectedOptions.provider && effectiveSelectedOptions.model) {
-          resolved.input.provider = effectiveSelectedOptions.provider;
-          resolved.input.model = effectiveSelectedOptions.model;
-          if (effectiveSelectedOptions.reasoning !== undefined) resolved.input.reasoning = effectiveSelectedOptions.reasoning;
+    const shouldRunRemoteOptionPreflight = isDynamicHost
+      && !awaitOptions
+      && effectiveSelectedOptions?.confirmDefault !== true
+      && (
+        resolved.agentPreset !== undefined
+        || effectiveSelectedOptions !== undefined
+        || (directProvider !== undefined && directModel !== undefined)
+      );
+
+    if (shouldRunRemoteOptionPreflight) {
+      const previousCatalog = options.previous?.task
+        ? (Task.fromJSON(options.previous.task).metadata?.['1agents'] as { result?: A2AResultMetadata } | undefined)?.result?.optionCatalog
+        : undefined;
+      const lookup = await this.fetchOptionCatalogForPreflight(
+        resolved.remote,
+        resolved.endpoint,
+        resolved.agentPreset,
+        resolved.cwd,
+        previousCatalog,
+      );
+      const validated = validateDispatchOptionsAgainstCatalog({
+        remote: resolved.remote,
+        agentPreset: resolved.agentPreset,
+        selectedOptions: effectiveSelectedOptions,
+        provider: directProvider,
+        model: directModel,
+        reasoning: directReasoning,
+        lookup,
+      });
+      if (validated.normalizedSelectedOptions !== undefined) {
+        effectiveSelectedOptions = validated.normalizedSelectedOptions;
+      }
+      if (validated.normalizedProvider !== undefined && validated.normalizedModel !== undefined) {
+        resolved.input.provider = validated.normalizedProvider;
+        resolved.input.model = validated.normalizedModel;
+        if (validated.normalizedReasoning !== undefined) resolved.input.reasoning = validated.normalizedReasoning;
+        else if (effectiveSelectedOptions?.kind === 'standard' && effectiveSelectedOptions.provider !== undefined) {
+          delete resolved.input.reasoning;
         }
-      } else if (effectiveSelectedOptions.kind === 'acp' && !effectiveSelectedOptions.confirmDefault) {
-        selectedAcpOptions = {
-          ...(effectiveSelectedOptions.modeId ? { modeId: effectiveSelectedOptions.modeId } : {}),
-          ...(effectiveSelectedOptions.options?.length ? { options: effectiveSelectedOptions.options } : {}),
-        };
+      }
+      if (validated.normalizedAcpOptions !== undefined) {
+        selectedAcpOptions = validated.normalizedAcpOptions;
+      }
+    } else {
+      if (optionSelectionInput.selectedOptions !== undefined) {
+        const expectedKind = effectiveIsAcp ? 'acp' : 'standard';
+        if (optionSelectionInput.selectedOptions.kind !== expectedKind) {
+          throw new DispatchPreflightError(
+            'OPTION_KIND_MISMATCH',
+            `selectedOptions.kind "${optionSelectionInput.selectedOptions.kind}" does not match preset "${effectivePresetName}" (expected "${expectedKind}")`,
+            { preset: effectivePresetName, expectedKind, actualKind: optionSelectionInput.selectedOptions.kind },
+          );
+        }
+      }
+      if (!awaitOptions && effectiveSelectedOptions) {
+        if (effectiveSelectedOptions.kind === 'standard' && !effectiveSelectedOptions.confirmDefault) {
+          if (effectiveSelectedOptions.provider && effectiveSelectedOptions.model) {
+            resolved.input.provider = effectiveSelectedOptions.provider;
+            resolved.input.model = effectiveSelectedOptions.model;
+            if (effectiveSelectedOptions.reasoning !== undefined) resolved.input.reasoning = effectiveSelectedOptions.reasoning;
+            else delete resolved.input.reasoning;
+          }
+        } else if (effectiveSelectedOptions.kind === 'acp' && !effectiveSelectedOptions.confirmDefault) {
+          selectedAcpOptions = {
+            ...(effectiveSelectedOptions.modeId ? { modeId: effectiveSelectedOptions.modeId } : {}),
+            ...(effectiveSelectedOptions.options?.length ? { options: effectiveSelectedOptions.options } : {}),
+          };
+        }
       }
     }
 
@@ -6133,6 +6217,122 @@ export class RemoteAgentGateway {
       return a2aPreflightReportSchema.parse(await response.json());
     } finally { this.controllers.delete(controller); }
   }
+  /** Clear the short-TTL in-memory remote option-catalog cache used by dispatch/continue preflight. */
+  clearOptionCatalogCache(): void {
+    this.optionCatalogCache.clear();
+  }
+
+  /**
+   * Query the remote host's read-only option catalog with a short TTL cache and safe degradation.
+   * - Explicit unknown/unsupported preset responses are returned as `unknown_preset` (never degraded).
+   * - Route-unsupported (404-plain/405/501) falls back to `/model-catalog` for `standard`, or to a
+   *   previously observed task `optionCatalog` on `execution_continue`.
+   * - Timeouts, network errors, and 5xx responses safely degrade to `unavailable` so normal dispatches proceed.
+   */
+  private async fetchOptionCatalogForPreflight(
+    remote: string,
+    pinnedEndpoint: string | undefined,
+    agentPreset: string | undefined,
+    cwd: string | undefined,
+    previousCatalog?: A2AOptionCatalog,
+  ): Promise<OptionCatalogLookupResult> {
+    const configured = this.config.remotes[remote];
+    if (!configured) return { status: 'unavailable', reason: 'unknown_remote' };
+    const endpointUrl = pinnedEndpoint ?? configured.url;
+    const presetKey = agentPreset ?? 'standard';
+    const key = optionCatalogCacheKey(remote, endpointUrl, agentPreset);
+    const result = await this.optionCatalogCache.getOrFetch(key, async () => {
+      const timeoutMs = this.config.optionCatalogTimeoutMs;
+      const controller = new AbortController();
+      this.controllers.add(controller);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const deadline = new Promise<OptionCatalogLookupResult>(resolve => {
+        timer = setTimeout(() => {
+          controller.abort();
+          resolve({ status: 'unavailable', reason: 'timeout' });
+        }, timeoutMs);
+        timer.unref?.();
+      });
+      const attempt = (async (): Promise<OptionCatalogLookupResult> => {
+        try {
+          if (this.closed || controller.signal.aborted) return { status: 'unavailable', reason: 'aborted' };
+          const optionUrl = await this.hostRoute(remote, endpointUrl, '/option-catalog');
+          if (this.closed || controller.signal.aborted) return { status: 'unavailable', reason: 'aborted' };
+          const response = await fetch(optionUrl, {
+            method: 'POST',
+            redirect: 'error',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${configured.token}` },
+            body: JSON.stringify({
+              ...(agentPreset !== undefined ? { agentPreset } : {}),
+              ...(cwd !== undefined ? { cwd } : {}),
+            }),
+            signal: controller.signal,
+          });
+          if (response.ok) {
+            const parsed = a2aOptionCatalogSchema.safeParse(await response.json().catch(() => undefined));
+            if (parsed.success) return { status: 'ok', catalog: parsed.data };
+            return { status: 'unavailable', reason: 'invalid_catalog_payload' };
+          }
+          if (response.status === 400 || response.status === 404 || response.status === 422) {
+            const payload = await response.json().catch(() => undefined);
+            const classified = classifyUnknownPresetError(payload);
+            if (classified.isUnknownPreset) {
+              return {
+                status: 'unknown_preset',
+                preset: presetKey,
+                ...(classified.message ? { message: classified.message } : {}),
+                ...(classified.availablePresets ? { availablePresets: classified.availablePresets } : {}),
+              };
+            }
+          } else {
+            await response.body?.cancel().catch(() => {});
+          }
+          const unsupportedRoute = response.status === 404 || response.status === 405 || response.status === 501;
+          if (!unsupportedRoute || presetKey !== 'standard') {
+            return { status: 'unavailable', reason: `http_${response.status}` };
+          }
+          if (this.closed || controller.signal.aborted) return { status: 'unavailable', reason: 'aborted' };
+          const modelUrl = await this.hostRoute(remote, endpointUrl, '/model-catalog');
+          const modelResp = await fetch(modelUrl, {
+            method: 'POST',
+            redirect: 'error',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${configured.token}` },
+            body: '{}',
+            signal: controller.signal,
+          });
+          if (!modelResp.ok) {
+            await modelResp.body?.cancel().catch(() => {});
+            return { status: 'unavailable', reason: `model_catalog_http_${modelResp.status}` };
+          }
+          const parsedModel = a2aModelCatalogSchema.safeParse(await modelResp.json().catch(() => undefined));
+          if (!parsedModel.success) return { status: 'unavailable', reason: 'invalid_model_catalog_payload' };
+          return {
+            status: 'ok',
+            catalog: {
+              kind: 'standard',
+              preset: 'standard',
+              default: parsedModel.data.default,
+              groups: parsedModel.data.groups,
+            },
+          };
+        } catch {
+          return { status: 'unavailable', reason: 'network_or_timeout' };
+        }
+      })();
+      void attempt.catch(() => {});
+      try {
+        return await Promise.race([attempt, deadline]);
+      } finally {
+        if (timer) clearTimeout(timer);
+        this.controllers.delete(controller);
+      }
+    });
+    if (result.status === 'unavailable' && previousCatalog && previousCatalog.preset === presetKey) {
+      return { status: 'ok', catalog: structuredClone(previousCatalog), fromCache: true };
+    }
+    return result;
+  }
+
   /** Standard routes on the execution host. Does not create a session or send a prompt. */
   private async modelCatalog(remote: string) {
     const config = this.config.remotes[remote];
@@ -13437,7 +13637,9 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
       } catch { /* auditing must never change the response */ }
       return json(res, 400, isZod
         ? { error: 'Invalid method parameters', message: `参数校验失败：${describeInvokeIssues(error.issues as readonly InvokeIssueLike[], rejectedCallerStrings)}`, ...(issues ? { issues } : {}) }
-        : { error: error instanceof Error ? error.message : 'Invocation failed' });
+        : (error instanceof DispatchPreflightError
+          ? { error: error.message, code: error.code, message: error.message, ...(error.details ? { details: error.details } : {}) }
+          : { error: error instanceof Error ? error.message : 'Invocation failed' }));
     } finally {
       // Workbench/bearer routes mutate state directly; persist any pending coalesced write once the request is done.
       try { gateway.flush(); } catch { /* best effort at the request boundary */ }
