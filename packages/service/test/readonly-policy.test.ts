@@ -170,3 +170,38 @@ test('MUST-2 (CR2): a bare file name is a file operand for every file-taking com
       `${toolTitle} ${argv.join(' ')} reads an undeclared bare file name`);
   }
 });
+
+test('MUST-2-A (CR3): a path-like token in the pattern/script slot never shifts roles', async () => {
+  const f = await fixture();
+  const config: ReadOnlyPolicyConfig = { enabled: true, dryRun: false, roots: [f.workspace] };
+  // The first positional of grep/rg is the PATTERN, not a file. A path-like token there
+  // must be refused outright; it must not be treated as a file operand so the following
+  // bare file name becomes the pattern.
+  const cases: Array<[string, string[]]> = [
+    ['grep', ['grep', f.file, 'localtime']],
+    ['rg', ['rg', f.file, 'localtime']],
+    ['sed', ['sed', '-n', f.file, '1p']],
+  ];
+  for (const [toolTitle, argv] of cases) {
+    const req = createProcessRequest({ ...base, kind: 'permission', toolTitle, toolKind: 'read',
+      argv, paths: [f.file], risk: 'low' }, at);
+    assert.equal((await evaluateReadOnlyPermission(req, config)).action, 'escalate',
+      `${toolTitle} ${argv.join(' ')} must not auto-allow`);
+  }
+});
+
+test('MUST-2-B (CR3): tokens after `--` are file operands, never flags or pattern flags', async () => {
+  const f = await fixture();
+  const config: ReadOnlyPolicyConfig = { enabled: true, dryRun: false, roots: [f.workspace] };
+  const cases: Array<[string, string[]]> = [
+    ['grep', ['grep', '--', '-e', 'localtime', f.file]],
+    ['grep', ['grep', '--', '--regexp', 'x', f.file]],
+    ['cat', ['cat', '--', '-n', f.file]],
+  ];
+  for (const [toolTitle, argv] of cases) {
+    const req = createProcessRequest({ ...base, kind: 'permission', toolTitle, toolKind: 'read',
+      argv, paths: [f.file], risk: 'low' }, at);
+    assert.equal((await evaluateReadOnlyPermission(req, config)).action, 'escalate',
+      `${toolTitle} ${argv.join(' ')} must not auto-allow`);
+  }
+});

@@ -173,11 +173,21 @@ function checkArgv(tool: string, argv: readonly string[], declaredSet: ReadonlyS
   let fileOperands = 0;
   // `rg --files <dir>` takes a path, not a pattern: with that flag the positional role is
   // a file operand and no pattern slot is required.
+  // Only flags BEFORE `--` count: after `--` every token is a file operand.
+  const separatorAt = argv.indexOf('--', start);
   const patternOptional = spec.noPatternFlags !== undefined
-    && argv.some(value => spec.noPatternFlags!.has(value));
+    && argv.slice(start, separatorAt < 0 ? undefined : separatorAt).some(value => spec.noPatternFlags!.has(value));
   const positionalMode: 'files' | 'pattern-files' | 'script-files' | 'refs' = patternOptional ? 'files' : spec.positional;
   for (let index = start; index < argv.length; index++) {
     const value = argv[index]!;
+    // MUST-2-B: `--` ends option parsing. Every token after it is a FILE operand, even
+    // `-e`, `--regexp` or `-n`; it must never be consumed as a flag or a pattern flag.
+    if (value === '--') { afterSeparator = true; continue; }
+    if (afterSeparator) {
+      if (!declaredSet.has(resolve(value))) return 'argv_path_not_declared';
+      fileOperands++;
+      continue;
+    }
     if (spec.valueFlags.has(value)) {
       // A pattern flag (`grep -e`) consumes the NEXT argv entry as the PATTERN. That entry is
       // never a file operand, and no positional pattern slot stays open afterwards.
@@ -185,31 +195,19 @@ function checkArgv(tool: string, argv: readonly string[], declaredSet: ReadonlyS
       index++;
       continue;
     }
-    if (value === '--') { afterSeparator = true; continue; }
     if (value.startsWith('-')) {
       if (!spec.flags.has(value)) return 'flag_not_allowed';
       continue;
     }
-    if (afterSeparator) {
-      if (!declaredSet.has(resolve(value))) return 'argv_path_not_declared';
-      fileOperands++;
-      continue;
-    }
-    // Positional roles are explicit per command, never guessed from the token's shape:
-    // a bare file name is a FILE operand for every file-taking command, so it must be
-    // declared. Only the single documented non-file slot (a search pattern, a sed
-    // script, a git ref) may hold an opaque value, and only when no pattern flag
-    // already supplied it.
+    // Positional roles are fixed by position, never by the token's shape. A path-like
+    // token in the single pattern/ref/script slot is REFUSED outright instead of being
+    // reclassified as a file operand (which would shift the next bare token into the
+    // pattern slot — MUST-2-A).
     const wantsOpaque = positionalMode === 'pattern-files' ? !patternSeen
       : positionalMode === 'script-files' ? opaque === 0
       : positionalMode === 'refs';
     if (wantsOpaque && looksLikePath(value)) {
-      // Even in the opaque slot, a token that reads like a location is a FILE operand and
-      // must be declared — otherwise `git log /etc/passwd` or `rg --files /etc` would read
-      // outside the declared roots.
-      if (!declaredSet.has(resolve(value))) return 'argv_path_not_declared';
-      fileOperands++;
-      continue;
+      return 'opaque_slot_looks_like_path';
     }
     if (!wantsOpaque) {
       if (!declaredSet.has(resolve(value))) return 'argv_path_not_declared';
