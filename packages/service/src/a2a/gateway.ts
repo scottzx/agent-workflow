@@ -24,7 +24,8 @@ import { A2AAutomation, automationConfigSchema, createAutomationServer } from '.
 import { sessionHostSchema } from './session-hosts.js';
 import { formatSessionMessageMetadata, messagePreview, isReservedMessageId, RESERVED_MESSAGE_ID_PREFIXES, SessionDelivery, sessionBindSchema, sessionCapabilityDeclareSchema, sessionCapabilityGetSchema, sessionOriginSchema, sessionSendSchema, sessionMessageSchema, sessionResolveSchema, sessionHostMigrateSchema } from './session-delivery.js';
 import { messageCorrelationSchema, normalizeCorrelation, SESSION_DELIVERY_MODES, type MessageCorrelation } from './session-hosts.js';
-import { artifactLinks, attemptFailureNoticeResult, buildAttemptFailureContext, formatNotice, formatNoticeSummary, formatProcessRequestNotice, formatProcessRequestSummary, formatSubscriberNotice, formatSubscriberNoticeSummary, formatTodoSnapshotBlock, type RemoteAgentNotice, type SubscriberNotice } from './notices.js';
+import { artifactLinks, attemptFailureNoticeResult, buildAttemptFailureContext, formatExecutionNoticeText, formatNotice, formatNoticeSummary, formatProcessRequestNotice, formatProcessRequestSummary, formatSubscriberNotice, formatSubscriberNoticeSummary, formatTodoSnapshotBlock, type RemoteAgentNotice, type SubscriberNotice } from './notices.js';
+import { generateResultBrief } from '../execution/result-brief.js';
 import { materializeSubscription, notificationListSchema, notificationSubscribeSchema, notificationSubscriptionSchema, notificationUnsubscribeSchema, notifySubscriptionInputSchema, subscriberMessageId, subscriberTargetKey, type NotificationSubscription, type NotifySubscriptionInput } from './notifications.js';
 import { a2aModelCatalogSchema } from './model-catalog.js';
 import { a2aPreflightInputSchema, a2aPreflightRequirementsSchema, a2aPreflightReportSchema, validateReadOnlyPaths } from './preflight.js';
@@ -2970,6 +2971,7 @@ export class RemoteAgentGateway {
       backendRunRef: attempt.backendRunRef, phase: attempt.phase, stale: attempt.stale,
       ...(attempt.routing ? { routing: structuredClone(attempt.routing) } : {}),
       resultSummary: view.result?.resultSummary, artifactLinks: view.result?.artifactLinks ?? [],
+      ...(view.result?.resultBrief ? { resultBrief: view.result.resultBrief, resultBriefMeta: view.result.resultBriefMeta } : {}),
       resultDigest: view.result?.resultDigest, resultRevision: view.result?.resultRevision ?? view.resultRevision,
       pendingProcessRequestCount: pendingRequests.length,
       // `sourceJobId` names the task that really waits, so a top-level reader can answer on the child's
@@ -5204,10 +5206,25 @@ export class RemoteAgentGateway {
       if (!links.length) links = partial.artifacts;
     }
     const artifactLinks = links.map(item => ({ url: item.url, mediaType: item.mediaType, sha256: item.sha256, size: item.size }));
+    let resultBrief: string | undefined;
+    try {
+      const attempt = this.ledger.getAttempt(run.attemptId);
+      resultBrief = attempt.result?.resultBrief;
+      if (!resultBrief && ledgerTerminalStatuses.has(attempt.executionStatus as ExecutionStatus)) {
+        const generated = generateResultBrief({
+          resultSummary,
+          sessionReaderExecutable: this.sessionReaderExecutable(),
+          now: () => new Date(this.now()).toISOString(),
+        });
+        this.ledger.observe(run.attemptId, { resultBrief: generated.resultBrief, resultBriefMeta: generated.meta });
+        resultBrief = generated.resultBrief;
+      }
+    } catch { /* optional brief */ }
     const reviewUrl = this.config.workbench?.publicBaseUrl ? new URL(this.config.workbench.publicBaseUrl) : undefined;
     if (reviewUrl && pendingReview) reviewUrl.hash = `acp/tasks/${encodeURIComponent(run.jobId)}?review=${encodeURIComponent(pendingReview.reviewId)}`;
     const reviewEntry = pendingReview ? `\n\n${reviewUrl ? `[打开文字稿审核](${reviewUrl.href})` : '请用户打开本机 A2A 网关的任务工作台页面（/workbench/ui/）→「待我确认」。'}\n审核版本：${pendingReview.revision}；审核请求：${pendingReview.reviewId}。\n人工决定必须在审核页记录，execution_review 和通知已读均不能替代。` : '';
-    const text = `[任务交付通知] ${pendingReview ? '文字稿待人工确认' : run.executionStatus === 'completed' ? '任务已完成' : run.executionStatus === 'canceled' ? '任务已取消' : '任务需要处理'}\n${run.input.projectName} PPT\n\n${resultSummary}\n\n` +
+    const briefBlock = resultBrief ? `${resultBrief}\n\n` : `${resultSummary}\n\n`;
+    const text = `[任务交付通知] ${pendingReview ? '文字稿待人工确认' : run.executionStatus === 'completed' ? '任务已完成' : run.executionStatus === 'canceled' ? '任务已取消' : '任务需要处理'}\n${run.input.projectName} PPT\n\n${briefBlock}` +
       artifactLinks.map(item => `[${item.mediaType?.includes('presentation') ? (run.executionStatus === 'completed' ? '最终 PPT' : '已有 PPT（未完成最终验收）') : '预览产物'}](${item.url})`).join('\n') +
       reviewEntry +
       `\n\n请通过 a2a-gateway 的 execution_get 或 execution_inbox 读取交付回执；业务接受调用 execution_review，通知处理调用 execution_ack，两者分别记录。\n---\n任务定位信息：\n${JSON.stringify({ noticeId, sourceId: run.sourceId, jobId: run.jobId, attemptId: run.attemptId, originSessionId: run.originSessionId })}`;
@@ -6200,18 +6217,23 @@ export class RemoteAgentGateway {
     const stepIncomplete = this.stepJobIncomplete(job);
     /** A newly persisted, owner-bound notice that must be queued on the main path, not left to `reconcile()`. */
     let immediateDelivery: { notice: RemoteAgentNotice; deliveryId: string } | undefined;
-    if (!stepIncomplete) {
-      const emitted = this.emitSingleRoundTerminalNotice(job, task, state);
-      if (emitted.created) dirty = true;
-      immediateDelivery = emitted.delivery;
-    }
     if (job.attemptId) {
       const observed = { ...this.resultObservation(task), stale: false, ...(job.routing ? { routing: job.routing } : {}),
         ...(job.sessionId ? { backendSessionId: job.sessionId } : {}) };
       if (this.ledger.getAttempt(job.attemptId).submissionStatus !== 'accepted') this.ledger.accept(job.attemptId,
         { provider: 'a2a', remote: job.remote, endpoint: job.remoteEndpoint, taskId: task.id, contextId: task.contextId, sessionId: job.sessionId ?? task.metadata?.['1agents']?.sessionId }, observed);
       else this.ledger.observe(job.attemptId, observed);
-      if (job.ledgerJobId) this.safeReconcileCaseNodeForJob(job.originSessionId, job.ledgerJobId);
+      if (job.ledgerJobId) {
+        this.freezeResultBriefForAttempt(job, observed);
+        this.safeReconcileCaseNodeForJob(job.originSessionId, job.ledgerJobId);
+      }
+    }
+    if (!stepIncomplete) {
+      const emitted = this.emitSingleRoundTerminalNotice(job, task, state);
+      if (emitted.created) dirty = true;
+      immediateDelivery = emitted.delivery;
+    }
+    if (job.attemptId && job.ledgerJobId) {
       const attemptFailedDelivery = this.emitAttemptFailedNoticeIfNeeded(job, task, { enqueue: false });
       if (attemptFailedDelivery) {
         immediateDelivery = attemptFailedDelivery;
@@ -6253,6 +6275,39 @@ export class RemoteAgentGateway {
    * Returns `created: false` when the state is not actionable or an identical notice already exists;
    * `delivery` is populated only for an owner-bound notice that the caller should enqueue immediately.
    */
+  private sessionReaderExecutable(): string | undefined {
+    return this.config.projectDiscovery?.readerExecutable;
+  }
+
+  /** Write-once `resultBrief` on a terminal ledger attempt (best-effort; never blocks task completion). */
+  private freezeResultBriefForAttempt(job: Job, observation: ReturnType<RemoteAgentGateway['resultObservation']>): string | undefined {
+    if (!job.attemptId || !job.ledgerJobId) return undefined;
+    let attempt: LedgerAttempt;
+    try { attempt = this.ledger.getAttempt(job.attemptId); } catch { return undefined; }
+    if (attempt.result?.resultBrief) return attempt.result.resultBrief;
+    if (attempt.submissionStatus !== 'accepted') return undefined;
+    if (!ledgerTerminalStatuses.has(attempt.executionStatus)) return undefined;
+    const { resultBrief, meta } = generateResultBrief({
+      cwd: job.cwd,
+      resultSummary: observation.resultSummary,
+      sessionId: job.sessionId ?? (typeof observation.backendSessionId === 'string' ? observation.backendSessionId : undefined),
+      resultArtifacts: observation.resultArtifacts,
+      structuredResultRef: observation.structuredResultRef,
+      sessionReaderExecutable: this.sessionReaderExecutable(),
+      now: () => new Date(this.now()).toISOString(),
+    });
+    try {
+      const updated = this.ledger.observe(job.attemptId, { resultBrief, resultBriefMeta: meta });
+      if (!updated.persisted) return resultBrief;
+    } catch { return resultBrief; }
+    return resultBrief;
+  }
+
+  private noticeResultBriefForJob(job: Job): string | undefined {
+    if (!job.attemptId) return undefined;
+    try { return this.ledger.getAttempt(job.attemptId).result?.resultBrief; } catch { return undefined; }
+  }
+
   private emitSingleRoundTerminalNotice(job: Job, task: Task, state: string): {
     created: boolean; delivery?: { notice: RemoteAgentNotice; deliveryId: string };
   } {
@@ -6267,8 +6322,15 @@ export class RemoteAgentGateway {
     const ownerBound = this.sessions.hasBinding(job.originSessionId);
     if (this.state.notices.some(value => value.notice.noticeId === noticeId)) return { created: false };
     const singleStepSnapshot = this.asyncTodoSnapshotForJob(job.originSessionId, job.ledgerJobId, ledgerStatusOfWireState(state));
+    const meta = task.metadata?.['1agents'] as { sessionId?: unknown } | undefined;
+    const sessionId = job.sessionId ?? (typeof meta?.sessionId === 'string' ? meta.sessionId : undefined);
+    const resultBrief = this.noticeResultBriefForJob(job);
     const notice: RemoteAgentNotice = { noticeId, originSessionId: job.originSessionId, remote: job.remote, taskId: job.taskId, contextId: job.contextId,
       cwd: job.cwd, agentPreset: job.agentPreset, title: job.title, state, result: reason ? `${reason}\n\n${resultText(task)}`.trim() : resultText(task),
+      ...(job.ledgerJobId ? { jobId: job.ledgerJobId } : {}),
+      ...(job.attemptId ? { attemptId: job.attemptId } : {}),
+      ...(sessionId ? { sessionId } : {}),
+      ...(resultBrief ? { resultBrief } : {}),
       ...(artifactLinks(task).length ? { artifactLinks: artifactLinks(task) } : {}),
       ...(atomicOutcome?.atomicTaskReceipt ? { atomicTaskReceipt: atomicOutcome.atomicTaskReceipt } : {}),
       // The gate verdict is the gateway's own conclusion (execution status + frozen spec), so the
@@ -6878,6 +6940,30 @@ export class RemoteAgentGateway {
               }
             }
           }
+        }
+      }, phaseTimeoutMs);
+      await this.runReconcilePhase('freezeResultBriefs', () => {
+        const attempts = Object.values(this.ledger.readonlyState().attempts);
+        for (const attempt of attempts) {
+          if (attempt.result?.resultBrief || attempt.submissionStatus !== 'accepted') continue;
+          if (!ledgerTerminalStatuses.has(attempt.executionStatus)) continue;
+          const wrapper = this.state.jobs.find(item => item.attemptId === attempt.attemptId);
+          const stub: Job = wrapper ?? {
+            remote: String(attempt.targetSnapshot?.remote ?? ''),
+            originSessionId: this.ledger.originOf(attempt.jobId) ?? '',
+            taskId: attempt.backendRunRef?.taskId ?? '',
+            contextId: attempt.backendRunRef?.contextId ?? '',
+            cwd: String(attempt.targetSnapshot?.cwd ?? ''),
+            task: {}, checkedAt: '',
+            ledgerJobId: attempt.jobId, attemptId: attempt.attemptId,
+            sessionId: typeof attempt.backendRunRef?.sessionId === 'string' ? attempt.backendRunRef.sessionId : undefined,
+          };
+          this.freezeResultBriefForAttempt(stub, {
+            resultSummary: attempt.result?.resultSummary,
+            resultArtifacts: attempt.result?.resultArtifacts,
+            structuredResultRef: attempt.result?.structuredResultRef,
+            backendSessionId: typeof attempt.backendRunRef?.sessionId === 'string' ? attempt.backendRunRef.sessionId : undefined,
+          });
         }
       }, phaseTimeoutMs);
       await this.runReconcilePhase('enqueueNotices', () => {

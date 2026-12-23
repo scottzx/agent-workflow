@@ -79,7 +79,8 @@ const targetSnapshot = object({
 }, ['targetId']);
 
 const ledgerResult = object({
-  attemptId: str, resultSummary: str, resultDigest: str, resultRevision: str,
+  attemptId: str, resultSummary: str, resultBrief: str, resultDigest: str, resultRevision: str,
+  resultBriefMeta: object({ source: str, sessionReaderVersion: str, frozenAt: str }),
   artifactLinks: array(opaque), resultArtifacts: array(opaque), resultAvailable: bool, observedAt: str,
 }, ['attemptId', 'artifactLinks', 'resultAvailable', 'observedAt']);
 
@@ -204,7 +205,7 @@ const workbenchProcessRequest = object({ ...processRequest.properties as Record<
 
 const executionNotice = object({
   noticeId: str, messageId: str, originSessionId: str, jobId: str, attemptId: str, executionStatus: str,
-  resultSummary: str, artifactLinks: array(opaque), createdAt: str, processedAt: str,
+  resultSummary: str, resultBrief: str, artifactLinks: array(opaque), createdAt: str, processedAt: str,
 }, ['noticeId', 'messageId', 'originSessionId', 'jobId', 'attemptId', 'executionStatus', 'resultSummary', 'artifactLinks', 'createdAt']);
 
 const ticketLog = object({ round: num, by: ticketActor, action: str, note: str }, ['round', 'by', 'action']);

@@ -82,6 +82,9 @@ export interface BackendRunRef {
 export interface LedgerResult {
   attemptId: string;
   resultSummary?: string;
+  /** Optional bounded completion brief for owner notifications; frozen once written. */
+  resultBrief?: string;
+  resultBriefMeta?: { source: string; sessionReaderVersion?: string; textArtifactPaths?: string[]; warnings?: string[]; frozenAt: string };
   structuredResultRef?: unknown;
   resultDigest?: string;
   resultRevision?: string;
@@ -349,6 +352,8 @@ export interface LedgerPrepareInput {
 export interface LedgerObservation {
   executionStatus?: ExecutionStatus; providerState?: string; phase?: string; checkedAt?: string; stale?: boolean;
   resultSummary?: string; structuredResultRef?: unknown; resultDigest?: string; resultRevision?: string;
+  resultBrief?: string;
+  resultBriefMeta?: LedgerResult['resultBriefMeta'];
   artifactLinks?: unknown[]; resultArtifacts?: unknown[]; resultAvailable?: boolean; diagnostic?: string;
   /** Actual selected route & fallback trail recorded at dispatch acceptance. */
   routing?: AttemptRoutingRecord;
@@ -1278,7 +1283,7 @@ export class JobLedger {
     for (const step of job.steps ?? []) {
       if (step.status !== 'passed') continue;
       for (const artifact of step.frozenArtifacts ?? []) {
-        const key = `${artifact.path} ${artifact.digest}`;
+        const key = `${artifact.path}${artifact.digest}`;
         if (seenArtifacts.has(key)) continue;
         seenArtifacts.add(key);
         artifacts.push(clone(artifact));
@@ -3233,7 +3238,8 @@ export class JobLedger {
       if (terminal.has(attempt.executionStatus)) stampAttemptTiming(attempt, { terminalAt: timestamp });
     }
     if (!conflict && (input.resultSummary !== undefined || input.structuredResultRef !== undefined || input.resultDigest !== undefined
-      || input.artifactLinks !== undefined || input.resultArtifacts !== undefined || input.resultAvailable !== undefined || input.resultRevision !== undefined)) {
+      || input.artifactLinks !== undefined || input.resultArtifacts !== undefined || input.resultAvailable !== undefined || input.resultRevision !== undefined
+      || input.resultBrief !== undefined)) {
       const previous = attempt.result;
       const result: LedgerResult = { ...previous, attemptId: attempt.attemptId, artifactLinks: clone(input.artifactLinks ?? previous?.artifactLinks ?? []),
         resultAvailable: input.resultAvailable ?? previous?.resultAvailable ?? true, observedAt: timestamp,
@@ -3242,6 +3248,13 @@ export class JobLedger {
         ...(input.resultArtifacts !== undefined ? { resultArtifacts: clone(input.resultArtifacts) } : {}),
         ...(input.resultDigest !== undefined ? { resultDigest: input.resultDigest } : {}),
         ...(input.resultRevision !== undefined ? { resultRevision: input.resultRevision } : {}) };
+      if (previous?.resultBrief) {
+        result.resultBrief = previous.resultBrief;
+        result.resultBriefMeta = previous.resultBriefMeta;
+      } else if (input.resultBrief !== undefined) {
+        result.resultBrief = input.resultBrief;
+        result.resultBriefMeta = input.resultBriefMeta;
+      }
       if (attempt.executionStatus === 'completed' && result.resultAvailable) {
         if (input.resultRevision !== undefined) nonempty(input.resultRevision, 'resultRevision');
         const content = resultContent(result), unchanged = previous && resultContent(previous) === content;

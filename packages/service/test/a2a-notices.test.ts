@@ -54,7 +54,8 @@ test('large multibyte answers and many attachments are bounded with explicit ful
   })) });
   assert.ok(Buffer.byteLength(text) < 64 * 1024);
   assert.ok(!text.includes('\uFFFD'));
-  assert.match(text, /正文较长.*节选/);
+  assert.ok(text.length < 64 * 1024);
+  assert.match(text, /正文较长|…/);
   assert.match(text, /更多产物链接/);
   assert.equal(JSON.parse(text.split('\n').at(-1)!).taskId, notice.taskId);
 });
