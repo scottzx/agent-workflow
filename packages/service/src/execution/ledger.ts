@@ -624,6 +624,15 @@ export const latestTimestampMs = (...values: Array<string | null | undefined>): 
   values.reduce((max, value) => { const t = value ? Date.parse(value) : NaN; return Number.isFinite(t) && t > max ? t : max; }, 0);
 const resultContent = (result: LedgerResult) => canonical({ resultSummary: result.resultSummary,
   structuredResultRef: result.structuredResultRef, artifactLinks: result.artifactLinks, resultArtifacts: result.resultArtifacts ?? [] });
+/** A derived write-once brief attach carries no execution/result fact and must not emit events or re-anchor quiet clocks. */
+const isResultBriefOnlyObservation = (input: LedgerObservation): boolean =>
+  (input.resultBrief !== undefined || input.resultBriefMeta !== undefined)
+  && input.executionStatus === undefined && input.providerState === undefined && input.phase === undefined
+  && input.checkedAt === undefined && input.stale === undefined && input.resultSummary === undefined
+  && input.structuredResultRef === undefined && input.resultDigest === undefined && input.resultRevision === undefined
+  && input.artifactLinks === undefined && input.resultArtifacts === undefined && input.resultAvailable === undefined
+  && input.diagnostic === undefined && input.routing === undefined && input.error === undefined
+  && input.metrics === undefined && input.backendSessionId === undefined && input.allowManualRecovery === undefined;
 function nonempty(value: unknown, name: string): asserts value is string {
   if (typeof value !== 'string' || !value.trim()) throw new Error(`${name} must be a nonempty string`);
 }
@@ -3322,6 +3331,16 @@ export class JobLedger {
   }
   private applyObservation(attempt: LedgerAttempt, input: LedgerObservation): boolean {
     const timestamp = input.checkedAt ?? now(), completedBefore = attempt.executionStatus === 'completed'; let conflict = false;
+    if (isResultBriefOnlyObservation(input)) {
+      if (attempt.result?.resultBrief || input.resultBrief === undefined) return false;
+      const previous = attempt.result;
+      attempt.result = {
+        ...(previous ?? { attemptId: attempt.attemptId, artifactLinks: [], resultAvailable: true, observedAt: timestamp }),
+        resultBrief: input.resultBrief,
+        ...(input.resultBriefMeta !== undefined ? { resultBriefMeta: clone(input.resultBriefMeta) } : {}),
+      };
+      return false;
+    }
     if (input.executionStatus !== undefined) {
       if (!statuses.has(input.executionStatus)) throw new Error('Unknown execution status');
       const previous = attempt.executionStatus, next = input.executionStatus;
@@ -3416,17 +3435,24 @@ export class JobLedger {
       throw new Error('Attempt not found');
     }
     if (existing.submissionStatus !== 'accepted') throw new Error('Observe requires confirmed backend acceptance');
+    const briefOnly = isResultBriefOnlyObservation(input);
+    if (briefOnly && (existing.result?.resultBrief || input.resultBrief === undefined)) {
+      return { attempt: clone(existing), persisted: false };
+    }
     // Dry-run the observation on a single-attempt clone: only a real fact change is worth cloning the whole
     // ledger and rewriting the (multi-megabyte) state file. Repeated idle polling just refreshes checkedAt.
     const candidate = clone(existing), conflict = this.applyObservation(candidate, input);
     if (canonical(this.observationFacts(existing)) === canonical(this.observationFacts(candidate))) {
-      existing.checkedAt = candidate.checkedAt;
+      if (!briefOnly) existing.checkedAt = candidate.checkedAt;
       return { attempt: clone(existing), persisted: false };
     }
     const attempt = this.mutate(state => {
       const live = this.attempt(state, attemptId);
       const previous = clone(live);
       this.applyObservation(live, input);
+      // Freezing a derived resultBrief is metadata-only: persist it without emitting an event,
+      // advancing resultRevision/resultDigest, or resetting the Async Todo watchdog quiet clock.
+      if (briefOnly) return live;
       const statusChanged = previous.executionStatus !== live.executionStatus;
       const resultChanged = previous.result?.resultRevision !== live.result?.resultRevision
         || previous.result?.resultDigest !== live.result?.resultDigest;

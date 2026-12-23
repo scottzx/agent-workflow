@@ -54,6 +54,22 @@ test('the ledger freezes resultBrief on the first terminal observation and never
   assert.equal(afterRepeat.result?.resultBrief, 'frozen-brief', 'a repeated observe keeps the frozen brief');
   assert.equal(afterRepeat.result?.resultSummary, '另一段说明。', 'the summary still follows the new observation');
 
+  // A brief-only attach on a completed round with no result must not synthesize resultRevision/digest or emit an event.
+  const bare = ledger.prepare({ originSessionId: ORIGIN, targetSnapshot: target, input: { prompt: 'bare' } });
+  ledger.markDispatching(bare.attempt.attemptId);
+  ledger.accept(bare.attempt.attemptId, { provider: 'a2a', taskId: bare.attempt.attemptId }, { executionStatus: 'completed' });
+  const seqBefore = ledger.readonlyState().events.length;
+  const attached = ledger.observe(bare.attempt.attemptId, {
+    resultBrief: 'bare-brief',
+    resultBriefMeta: { source: 'fallback', frozenAt: '2026-12-23T10:01:00.000Z' },
+  });
+  assert.equal(attached.persisted, true);
+  assert.equal(attached.attempt.result?.resultBrief, 'bare-brief');
+  assert.equal(attached.attempt.result?.resultRevision, undefined, 'brief-only attach never synthesizes resultRevision');
+  assert.equal(attached.attempt.result?.resultDigest, undefined, 'brief-only attach never synthesizes resultDigest');
+  assert.equal(ledger.readonlyState().events.length, seqBefore, 'brief-only attach emits no ledger event');
+  assert.equal(ledger.observe(bare.attempt.attemptId, { resultBrief: 'ignored' }).persisted, false);
+
   // A new round of the same job freezes its OWN brief; the old round keeps its own.
   const prepared = ledger.prepare({ originSessionId: ORIGIN, targetSnapshot: target, input: { prompt: 'retry' } });
   ledger.markDispatching(prepared.attempt.attemptId);
