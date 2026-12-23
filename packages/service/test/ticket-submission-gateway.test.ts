@@ -294,6 +294,7 @@ test('CLI ticket_submit over gateway HTTP resolves {jobId, via: "cli"} to the cu
   assert.equal(submitted?.data?.attemptId, submitJob.body.attemptId);
   assert.equal(submitted?.data?.via, 'cli');
   assert.equal(submitted?.data?.callerUnverified, true);
+  assert.equal(submitted?.data?.sessionId, undefined);
 });
 
 test('terminal or closed ticket blocks ticket_submit', async t => {
