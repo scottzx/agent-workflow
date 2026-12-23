@@ -257,6 +257,13 @@ const configSchema = z.object({
    * and an attempt carrying a remote reference is never converged at all.
    */
   unknownConvergenceTimeoutMs: z.number().int().positive().default(24 * 60 * 60 * 1000),
+  /**
+   * Minimal observability: after a step's `passedAt`, warn (once per attempt) when the job has folded
+   * terminal but no owner notice exists yet. This is the silent-emission safety net for the
+   * "wrapper terminal before step passed" race (a real incident waited 9h44m for an explicit query).
+   * Configurable so tests can shrink the window; a non-positive value disables the check.
+   */
+  stepNoticeMissingAlertMs: z.number().int().min(0).max(24 * 60 * 60 * 1000).default(5 * 60 * 1000),
   pptDelivery: pptDeliveryPolicySchema.optional(),
   reportReview: reportReviewPolicySchema.optional(),
   /**
@@ -1470,6 +1477,8 @@ export class RemoteAgentGateway {
   private idleScannedAt = Number.NEGATIVE_INFINITY;
   /** taskId and status timestamp of INPUT_REQUIRED turns already warned about. */
   private readonly inputRequiredAlerts = new Map<string, { sessionId?: string; contextId: string; since: string }>();
+  /** Attempt ids whose "step passed but no terminal notice" warning has already been logged (noise suppression). */
+  private readonly stepNoticeMissingAlerts = new Set<string>();
   private closeFailures = 0;
   /**
    * Automatic-close bookkeeping per context: the job-state signature, the last warn time, and the
@@ -6196,39 +6205,10 @@ export class RemoteAgentGateway {
     const stepIncomplete = this.stepJobIncomplete(job);
     /** A newly persisted, owner-bound notice that must be queued on the main path, not left to `reconcile()`. */
     let immediateDelivery: { notice: RemoteAgentNotice; deliveryId: string } | undefined;
-    if (actionable.has(state) && !stepIncomplete) {
-      const reason = state === 'TASK_STATE_CANCELED' && job.attemptId ? this.state.executionCancellations?.[job.attemptId]?.reason : undefined;
-      const failure = failureOf(task);
-      // An atomic task's terminal notice carries its gate verdict and gated next steps. Both come from
-      // the frozen pre-dispatch spec, never from the worker's own text.
-      const atomicOutcome = this.atomicTaskOutcomeOf(job, this.standardState(state), task);
-      const noticeId = createHash('sha256').update(JSON.stringify([job.remote, job.taskId, state, task.status?.timestamp])).digest('hex');
-      const deliveryId = `a2a-notice:${noticeId}`;
-      const ownerBound = this.sessions.hasBinding(job.originSessionId);
-      if (!this.state.notices.some(value => value.notice.noticeId === noticeId)) {
-        const singleStepSnapshot = this.asyncTodoSnapshotForJob(job.originSessionId, job.ledgerJobId, ledgerStatusOfWireState(state));
-        const notice: RemoteAgentNotice = { noticeId, originSessionId: job.originSessionId, remote: job.remote, taskId: job.taskId, contextId: job.contextId,
-          cwd: job.cwd, agentPreset: job.agentPreset, title: job.title, state, result: reason ? `${reason}\n\n${resultText(task)}`.trim() : resultText(task),
-          ...(artifactLinks(task).length ? { artifactLinks: artifactLinks(task) } : {}),
-          ...(atomicOutcome?.atomicTaskReceipt ? { atomicTaskReceipt: atomicOutcome.atomicTaskReceipt } : {}),
-          // The gate verdict is the gateway's own conclusion (execution status + frozen spec), so the
-          // notice can never render "门禁：通过" for a failed round that merely carries `ok: true` in text.
-          ...(atomicOutcome ? { atomicTaskGate: atomicOutcome.gate } : {}),
-          ...(atomicOutcome ? { suggestedNextSteps: atomicOutcome.suggestedNextSteps } : {}),
-          ...(failure ? { error: noticeErrorSummary(failure) } : {}), ...(singleStepSnapshot ? { asyncTodoSnapshot: singleStepSnapshot } : {}),
-          createdAt: new Date().toISOString() };
-        this.state.notices.push({
-          ...(ownerBound ? { sessionDeliveryId: deliveryId } : { target: job.notificationTarget }),
-          notice,
-        });
-        // P1: a terminal owner notice is a wake in its own right. Record it as a quiet anchor so the
-        // Watchdog waits a FULL quietGraceMs after the wake (not only after the Job completion).
-        if (ownerBound) this.ledger.recordAsyncTodoOwnerWake(job.originSessionId, new Date(this.now()).toISOString());
-        // Main-path decoupling: a bound owner is served here and now. `reconcile()` stays the backfill path for
-        // every other record, but a stalled background loop can no longer strand a finished single-step task.
-        if (ownerBound) immediateDelivery = { notice, deliveryId };
-        dirty = true;
-      }
+    if (!stepIncomplete) {
+      const emitted = this.emitSingleRoundTerminalNotice(job, task, state);
+      if (emitted.created) dirty = true;
+      immediateDelivery = emitted.delivery;
     }
     if (job.attemptId) {
       const observed = { ...this.resultObservation(task), stale: false, ...(job.routing ? { routing: job.routing } : {}),
@@ -6262,6 +6242,51 @@ export class RemoteAgentGateway {
     }
     if (oneShotShouldClose(job.lifecycle, state, this.taskAcknowledged(job, state))) this.releaseOneShot(job);
     try { this.notifyTaskSubscribers(job, task); } catch { /* subscriber fan-out must not block the owner */ }
+  }
+  /**
+   * Build and persist the single-round terminal notice for a wrapper Job. This is the ONE formula for
+   * the per-attempt notice: `update()` owns it on the normal path, and `emitStepJobTerminalNoticeIfReady()`
+   * calls it for a `continue` round whose step flow became terminal AFTER the wrapper task was already
+   * terminal (the 9h44m silent-emission incident). Both paths share the same deterministic noticeId, so
+   * whichever runs first wins and a later replay is deduped — exactly one notice per attempt.
+   *
+   * Returns `created: false` when the state is not actionable or an identical notice already exists;
+   * `delivery` is populated only for an owner-bound notice that the caller should enqueue immediately.
+   */
+  private emitSingleRoundTerminalNotice(job: Job, task: Task, state: string): {
+    created: boolean; delivery?: { notice: RemoteAgentNotice; deliveryId: string };
+  } {
+    if (!actionable.has(state)) return { created: false };
+    const reason = state === 'TASK_STATE_CANCELED' && job.attemptId ? this.state.executionCancellations?.[job.attemptId]?.reason : undefined;
+    const failure = failureOf(task);
+    // An atomic task's terminal notice carries its gate verdict and gated next steps. Both come from
+    // the frozen pre-dispatch spec, never from the worker's own text.
+    const atomicOutcome = this.atomicTaskOutcomeOf(job, this.standardState(state), task);
+    const noticeId = createHash('sha256').update(JSON.stringify([job.remote, job.taskId, state, task.status?.timestamp])).digest('hex');
+    const deliveryId = `a2a-notice:${noticeId}`;
+    const ownerBound = this.sessions.hasBinding(job.originSessionId);
+    if (this.state.notices.some(value => value.notice.noticeId === noticeId)) return { created: false };
+    const singleStepSnapshot = this.asyncTodoSnapshotForJob(job.originSessionId, job.ledgerJobId, ledgerStatusOfWireState(state));
+    const notice: RemoteAgentNotice = { noticeId, originSessionId: job.originSessionId, remote: job.remote, taskId: job.taskId, contextId: job.contextId,
+      cwd: job.cwd, agentPreset: job.agentPreset, title: job.title, state, result: reason ? `${reason}\n\n${resultText(task)}`.trim() : resultText(task),
+      ...(artifactLinks(task).length ? { artifactLinks: artifactLinks(task) } : {}),
+      ...(atomicOutcome?.atomicTaskReceipt ? { atomicTaskReceipt: atomicOutcome.atomicTaskReceipt } : {}),
+      // The gate verdict is the gateway's own conclusion (execution status + frozen spec), so the
+      // notice can never render "门禁：通过" for a failed round that merely carries `ok: true` in text.
+      ...(atomicOutcome ? { atomicTaskGate: atomicOutcome.gate } : {}),
+      ...(atomicOutcome ? { suggestedNextSteps: atomicOutcome.suggestedNextSteps } : {}),
+      ...(failure ? { error: noticeErrorSummary(failure) } : {}), ...(singleStepSnapshot ? { asyncTodoSnapshot: singleStepSnapshot } : {}),
+      createdAt: new Date().toISOString() };
+    this.state.notices.push({
+      ...(ownerBound ? { sessionDeliveryId: deliveryId } : { target: job.notificationTarget }),
+      notice,
+    });
+    // P1: a terminal owner notice is a wake in its own right. Record it as a quiet anchor so the
+    // Watchdog waits a FULL quietGraceMs after the wake (not only after the Job completion).
+    if (ownerBound) this.ledger.recordAsyncTodoOwnerWake(job.originSessionId, new Date(this.now()).toISOString());
+    // Main-path decoupling: a bound owner is served here and now. `reconcile()` stays the backfill path for
+    // every other record, but a stalled background loop can no longer strand a finished single-step task.
+    return { created: true, ...(ownerBound ? { delivery: { notice, deliveryId } } : {}) };
   }
   /** True when this wrapper job belongs to a multi-step ledger job that has not yet passed every step. */
   /**
@@ -6299,10 +6324,37 @@ export class RemoteAgentGateway {
     const status = view.executionStatus;
     if (!['completed', 'canceled', 'failed', 'rejected'].includes(status)) return;
     const currentAttempt = view.attempts.find(item => item.attemptId === view.currentAttemptId);
+    // Prefer the wrapper job that belongs to the current attempt: after a `continue` the same ledger
+    // job has several wrapper rows, and the old round's taskId/contextId/remote must not leak into the
+    // new terminal notice. Fall back to any wrapper for older single-attempt records.
+    const raw = this.state.jobs.find(item => item.ledgerJobId === jobId && item.attemptId === view.currentAttemptId)
+      ?? this.state.jobs.find(item => item.ledgerJobId === jobId);
     // A continue round on a terminal step flow is NOT a step-flow completion: its wrapper `update()`
-    // owns the single-round terminal notice. Emitting the generic step-job notice here would duplicate
-    // it and, for a history that contains a canceled step, would claim the wrong "全部步骤已通过" text.
-    if (currentAttempt?.operation === 'continue' && stepFlowIsTerminal(view.steps)) return;
+    // owns the single-round terminal notice (latest reply text, artifact links), never the generic
+    // all-passed text. Historically this path just returned, but the wrapper task often goes terminal
+    // BEFORE the step is marked passed: `update()` then suppressed the notice (step flow not terminal
+    // yet) and `refreshJobs` never revisits a terminal wrapper — the notice was stranded until an
+    // explicit query. Emit the SAME single-round notice here, deduped by the identical noticeId, so
+    // exactly one notice is produced whichever path gets there first.
+    if (currentAttempt?.operation === 'continue' && stepFlowIsTerminal(view.steps)) {
+      if (raw && terminal.has(taskState(raw))) {
+        const emitted = this.emitSingleRoundTerminalNotice(raw, Task.fromJSON(raw.task), taskState(raw));
+        if (emitted.created) {
+          this.save();
+          if (emitted.delivery && this.sessions.healthy && this.sessions.hasBinding(originSessionId)) {
+            try {
+              if (!this.sessions.hasDelivery(originSessionId, emitted.delivery.deliveryId)) {
+                this.sessions.enqueue({ originSessionId, messageId: emitted.delivery.deliveryId,
+                  notice: { form: 'notice', summary: formatNoticeSummary(emitted.delivery.notice) },
+                  text: formatNotice(emitted.delivery.notice) });
+              }
+            } catch { /* durable notice is already persisted; reconcile() backfills it */ }
+            void this.sessions.reconcile().catch(() => {});
+          }
+        }
+      }
+      return;
+    }
     // Async Todo v1: a vertical queue's terminal notice is bound to its AGGREGATE delivery revision, so
     // a person rollback → re-run (d1 → d2) produces a fresh notice while a traditional multi-step job
     // keeps its historical `['step-job-terminal', sourceId, jobId, status]` identity byte for byte.
@@ -6311,11 +6363,6 @@ export class RemoteAgentGateway {
       : ['step-job-terminal', this.ledger.sourceId, jobId, status];
     const noticeId = createHash('sha256').update(JSON.stringify(noticeKey)).digest('hex');
     if (this.state.notices.some(record => record.notice.noticeId === noticeId)) return;
-    // Prefer the wrapper job that belongs to the current attempt: after a `continue` the same ledger
-    // job has several wrapper rows, and the old round's taskId/contextId/remote must not leak into the
-    // new terminal notice. Fall back to any wrapper for older single-attempt records.
-    const raw = this.state.jobs.find(item => item.ledgerJobId === jobId && item.attemptId === view.currentAttemptId)
-      ?? this.state.jobs.find(item => item.ledgerJobId === jobId);
     const attempt = currentAttempt;
     const snap = attempt?.targetSnapshot as { remote?: unknown; cwd?: unknown } | undefined;
     const result = status === 'completed' ? '全部步骤已通过' : status === 'canceled' ? '任务已中止' : '任务失败';
@@ -6355,6 +6402,43 @@ export class RemoteAgentGateway {
     } catch { /* subscriber fan-out must never break the terminal emission */ }
     this.safeReconcileCaseNodeForJob(originSessionId, jobId);
     this.flush();
+  }
+  /**
+   * Minimal observability for the silent-emission class of bugs: a step flow that has fully passed,
+   * whose job folded terminal, but with NO terminal notice at all after `stepNoticeMissingAlertMs`
+   * is a defect worth surfacing (a real incident waited 9h44m for an explicit query). Warn ONCE per
+   * (job, current attempt, status) via the existing console.warn channel; the in-memory set keeps the
+   * ~3s reconcile loop from flooding the log.
+   */
+  private reconcileStepNoticeMissing(): void {
+    const threshold = this.config.stepNoticeMissingAlertMs;
+    if (!Number.isFinite(threshold) || threshold <= 0) return;
+    const nowMs = this.now();
+    for (const job of Object.values(this.ledger.readonlyState().jobs)) {
+      if (!job.steps?.length || !stepFlowIsTerminal(job.steps)) continue;
+      if (!['completed', 'canceled', 'failed', 'rejected'].includes(job.executionStatus)) continue;
+      const key = `${job.jobId}:${job.currentAttemptId}:${job.executionStatus}`;
+      if (this.stepNoticeMissingAlerts.has(key)) continue;
+      const passedAts = job.steps.filter(step => step.status === 'passed')
+        .map(step => Date.parse(step.passedAt ?? '')).filter(value => Number.isFinite(value));
+      if (!passedAts.length) continue;
+      const firstPassedAt = Math.min(...passedAts);
+      const elapsedMs = nowMs - firstPassedAt;
+      if (elapsedMs < threshold) continue;
+      const genericNoticeId = createHash('sha256').update(JSON.stringify(job.queueDelivery
+        ? ['step-job-terminal', this.ledger.sourceId, job.jobId, job.executionStatus, job.queueDelivery.resultRevision]
+        : ['step-job-terminal', this.ledger.sourceId, job.jobId, job.executionStatus])).digest('hex');
+      if (this.state.notices.some(record => record.notice.noticeId === genericNoticeId)) continue;
+      const wrapper = this.state.jobs.find(item => item.ledgerJobId === job.jobId && item.attemptId === job.currentAttemptId);
+      if (wrapper && terminal.has(taskState(wrapper))) {
+        const singleId = createHash('sha256').update(JSON.stringify([wrapper.remote, wrapper.taskId,
+          taskState(wrapper), Task.fromJSON(wrapper.task).status?.timestamp])).digest('hex');
+        if (this.state.notices.some(record => record.notice.noticeId === singleId)) continue;
+      }
+      this.stepNoticeMissingAlerts.add(key);
+      console.warn(`[a2a-gateway] step notice missing: job=${job.jobId} attempt=${job.currentAttemptId} `
+        + `status=${job.executionStatus} passedAt=${new Date(firstPassedAt).toISOString()} elapsedMs=${elapsedMs}`);
+    }
   }
   /**
    * Emit a deterministic per-step `progress` subscriber event while a multi-step job is still active.
@@ -6653,6 +6737,8 @@ export class RemoteAgentGateway {
           if (!['completed', 'canceled', 'failed', 'rejected'].includes(job.executionStatus)) continue;
           this.emitStepJobTerminalNoticeIfReady(job.originSessionId, job.jobId);
         }
+        // Silent-emission safety net: warn once when a passed step flow has no notice after the threshold.
+        this.reconcileStepNoticeMissing();
       }, phaseTimeoutMs);
       await this.runReconcilePhase('reconcileCaseNodes', () => this.reconcileCaseNodesForTerminalJobs(), phaseTimeoutMs);
       await this.runReconcilePhase('reconcileCancellations', async () => {
