@@ -491,6 +491,20 @@ test('every core cross-repository RPC returns a value its declared returns schem
   expectReturns('ticket_submit', ticketSubmitted);
   assert.equal(ticketSubmitted.status, 'ready_for_review');
 
+  const submissionProjection = await invoke('ticket_submission_get', { originSessionId: origin, jobId });
+  expectReturns('ticket_submission_get', submissionProjection);
+  assert.equal(submissionProjection.history.length, 1);
+
+  const reviewerBinding = await invoke('reviewer_session_bind', {
+    originSessionId: origin, jobId, bindByOriginSessionId: origin,
+    reviewerHost: 'dsh', reviewerSessionId: 'owner-session',
+  });
+  expectReturns('reviewer_session_bind', reviewerBinding);
+
+  const reviewerRead = await invoke('reviewer_session_get', { originSessionId: origin, jobId });
+  expectReturns('reviewer_session_get', reviewerRead);
+  assert.equal(reviewerRead.bound, true);
+
   const checkedTicket = await invoke('ticket_checks', {
     originSessionId: origin, jobId, results: [{ itemId: 'C1', pass: true, evidence: ['ok'] }],
   });

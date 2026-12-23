@@ -54,6 +54,12 @@ import {
 import { JobLedger, latestTimestampMs, stepFlowIsTerminal, type AttemptMetrics, type AttemptRoutingRecord, type BusinessAcceptance, type LedgerState, type ExecutionStatus, type LedgerPrepareInput, type LedgerObservation, type LedgerEvent, type LedgerJob, type LedgerJobView, type LedgerAttempt, type RequestRecord } from '../execution/ledger.js';
 import { invokeTicket, reopenForContinue, TicketError, TICKET_METHODS, type Ticket } from '../execution/ticket.js';
 import {
+  assertReviewerBindAuthorized, assertTicketSubmitGatewayAllowed, commitTicketSubmissionRecord, ensureSubmissionLedger,
+  ledgerKey, prepareTicketSubmissionRecord, projectTicketSubmission, reviewerSessionBindSchema, reviewerSessionGetSchema,
+  splitGatewayTicketParams, submissionFanoutEventKey, snapshotPendingWork, ticketSubmissionGetSchema,
+  TicketSubmissionError, type ReviewerSessionBinding, type TicketSubmissionLedger, type TicketSubmissionRecord,
+} from './ticket-submission-gateway.js';
+import {
   aggregateSessionSpectrum, causedByInputSchema, compareTraceSummaryRecency, makeEdgeId,
   projectTraceTopology as projectTraceTopologyView, RoutingReturnTracker,
   sanitizeTopologyEdge, summarizeSessionSpectrum, summarizeTraceTopology, TelemetryEdgeStore, telemetryTraceIdSchema,
@@ -1109,6 +1115,41 @@ const ticketProposalDecideSchema = z.object({
   expectedRound: z.number().int().min(0).optional(),
 }).strict();
 
+const GATEWAY_TICKET_OPTIONAL_PROPERTY_SCHEMA: Record<string, Record<string, unknown>> = {
+  clientRequestId: { type: 'string', maxLength: 512 },
+  guidanceMessageId: { type: 'string', maxLength: 512 },
+  forceResubmit: { type: 'boolean' },
+  questions: {
+    type: 'array', maxItems: 20,
+    items: {
+      type: 'object', additionalProperties: false,
+      properties: { id: { type: 'string' }, answer: { type: 'string', maxLength: 8000 } },
+      required: ['id', 'answer'] as string[],
+    },
+  },
+};
+
+/** Manifest overlay: optional P1-6 gateway fields on executor ticket RPCs (stripped before execution parsers). */
+function gatewayTicketMethods(): typeof TICKET_METHODS {
+  const optionalNames = new Set(['ticket_submit']);
+  const out = { ...TICKET_METHODS };
+  for (const name of Object.keys(out) as (keyof typeof TICKET_METHODS)[]) {
+    if (!optionalNames.has(name)) continue;
+    const entry = out[name];
+    const parameters = entry.parameters as { type?: string; properties?: Record<string, unknown> };
+    if (!parameters || parameters.type !== 'object') continue;
+    out[name] = {
+      ...entry,
+      parameters: {
+        ...parameters,
+        properties: { ...(parameters.properties ?? {}), ...GATEWAY_TICKET_OPTIONAL_PROPERTY_SCHEMA },
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      } as any,
+    };
+  }
+  return out;
+}
+
 const EXECUTION_METHODS = attachMethodReturns({
   ...TARGET_METHODS,
   ...DISCOVERY_METHODS,
@@ -1142,7 +1183,10 @@ const EXECUTION_METHODS = attachMethodReturns({
   case_route_propose: { description: 'Propose a route.', parameters: caseMethodParameters(caseRouteProposeSchema), returns: CASE_RETURNS.case_route_propose },
   case_route_decide: { description: 'Coach route decision; people use the workbench.', parameters: caseMethodParameters(caseRouteDecideSchema), returns: CASE_RETURNS.case_route_decide },
   ticket_proposal_decide: { description: '教练：coordinator MCP/DSH 的 ticket_proposal 兼容别名；decidedBy 必须是 coach，可用 expectedAttemptId/expectedRound 做乐观锁；person 身份只能走工作台页面。', parameters: z.toJSONSchema(ticketProposalDecideSchema) },
-  ...TICKET_METHODS,
+  ...gatewayTicketMethods(),
+  ticket_submission_get: { description: '只读 ticket submission 投影（revision/history、reviewer 绑定、session_asserted）。', parameters: z.toJSONSchema(ticketSubmissionGetSchema) },
+  reviewer_session_bind: { description: '绑定 reviewer 会话；仅 job origin 或其 parent origin。', parameters: z.toJSONSchema(reviewerSessionBindSchema) },
+  reviewer_session_get: { description: '只读 reviewer 绑定。', parameters: z.toJSONSchema(reviewerSessionGetSchema) },
   ...HANDOFF_METHODS,
 });
 
@@ -1229,6 +1273,9 @@ interface ExecutionCancellation { jobId: string; attemptId: string; originSessio
 interface State { version: 1 | 2; jobs: Job[]; notices: NoticeRecord[]; ledger?: LedgerState; executionNotices?: ExecutionNotice[]; executionCancellations?: Record<string, ExecutionCancellation>; pptDeliveries?: any; reportReviews?: Record<string, ReportReviewRun>; processRequests?: ProcessRequest[];
   /** Read-only subscribers. Absent on gateway files written before multi-session notifications. */
   subscriptions?: NotificationSubscription[];
+  /** P1-6 gateway-side ticket submission revisions (never written to execution ledger). */
+  ticketSubmissions?: Record<string, TicketSubmissionLedger>;
+  reviewerSessionBindings?: Record<string, ReviewerSessionBinding>;
   /** A shared space or role directory the host refused for a job; the task ran without it. */
   artifactSpaceRefusals?: Record<string, { at: string; path: string; reason: string }>;
   /** Declarative git-worktree isolations, keyed by opaque token. Private gateway state, never /manifest. */
@@ -3332,6 +3379,51 @@ export class RemoteAgentGateway {
     });
   }
   /** Merge job and case subscriptions, skip the owner session, and isolate each target queue. */
+  private fanoutTicketSubmissionUpdate(originSessionId: string, jobId: string, record: TicketSubmissionRecord): void {
+    let view: ReturnType<JobLedger['get']>;
+    try { view = this.ledger.get(originSessionId, jobId); }
+    catch { return; }
+    this.fanoutSubscribers({
+      originSessionId, jobId, caseId: view.caseId, purpose: view.purpose, targetId: view.targetId, title: view.title,
+      event: 'submission_update', eventKey: submissionFanoutEventKey(jobId, record.revision),
+      status: `ticket_submission:r${record.revision}`,
+      summary: `任务单提交 revision ${record.revision}（round ${record.ticketRound}）`,
+    });
+  }
+  /**
+   * Gateway wrapper around execution `ticket_*`: strips gateway-only params, records submission revisions,
+   * and fans out `submission_update` subscriber notices (ticket nudges stay off the subscription channel).
+   */
+  private invokeGatewayTicketMethod(method: string, params: unknown): Ticket {
+    const { executionParams, gateway } = splitGatewayTicketParams(params);
+    if (method === 'ticket_submit') {
+      const jobId = typeof executionParams.jobId === 'string' ? executionParams.jobId : '';
+      if (!jobId) throw new Error('ticket_submit requires jobId');
+      const attemptId = typeof executionParams.attemptId === 'string' ? executionParams.attemptId : '';
+      const sessionId = typeof executionParams.sessionId === 'string' ? executionParams.sessionId : undefined;
+      const origin = this.ledger.executorOrigin(jobId, attemptId, sessionId ?? '');
+      const view = this.ledger.get(origin, jobId);
+      const ticket = this.ledger.ticket(origin, jobId);
+      assertTicketSubmitGatewayAllowed(view.executionStatus, ticket);
+      const stepId = typeof executionParams.stepId === 'string' ? executionParams.stepId : view.currentStepId;
+      const snap = snapshotPendingWork(ticket, stepId);
+      const { map, ledger } = ensureSubmissionLedger(this.state.ticketSubmissions, origin, jobId);
+      this.state.ticketSubmissions = map;
+      const prepared = prepareTicketSubmissionRecord({
+        ledger, gateway, attemptId: view.currentAttemptId, sessionId, stepId, ticket,
+        pendingItemIds: snap.pendingItemIds, unsettledMustIds: snap.unsettledMustIds,
+      });
+      if (prepared.replay) return this.ledger.ticket(origin, jobId);
+      const ticketAfter = invokeTicket(this.ledger, method, executionParams, { rejectPersonRpc: true });
+      if (prepared.record) {
+        commitTicketSubmissionRecord(ledger, prepared.record);
+        this.save();
+        this.fanoutTicketSubmissionUpdate(origin, jobId, prepared.record);
+      }
+      return ticketAfter;
+    }
+    return invokeTicket(this.ledger, method, executionParams, { rejectPersonRpc: true });
+  }
   private fanoutSubscribers(input: {
     originSessionId: string; jobId?: string; caseId?: string; purpose?: string; targetId?: string;
     event: SubscriberNotice['event']; eventKey: string; status: string; title?: string; summary?: string;
@@ -7927,6 +8019,46 @@ export class RemoteAgentGateway {
       await this.scheduleAcceptedProposal(settled, input.jobId, input.proposalId);
       return settled;
     }
+    if (method === 'ticket_submission_get') {
+      const input = ticketSubmissionGetSchema.parse(params);
+      this.ledger.get(input.originSessionId, input.jobId);
+      return projectTicketSubmission(this.state.ticketSubmissions, this.state.reviewerSessionBindings, input.originSessionId, input.jobId);
+    }
+    if (method === 'reviewer_session_bind') {
+      const input = reviewerSessionBindSchema.parse(params);
+      const view = this.ledger.get(input.originSessionId, input.jobId);
+      const parent = this.ancestorJobsOf(input.jobId)[0];
+      assertReviewerBindAuthorized({
+        bindByOriginSessionId: input.bindByOriginSessionId,
+        jobOriginSessionId: view.originSessionId,
+        parentOriginSessionId: parent?.originSessionId,
+      });
+      const resolved = this.sessions.resolveTarget({ host: input.reviewerHost, sessionId: input.reviewerSessionId });
+      const key = ledgerKey(input.originSessionId, input.jobId);
+      const bindings = this.state.reviewerSessionBindings ?? {};
+      const binding: ReviewerSessionBinding = {
+        originSessionId: input.originSessionId, jobId: input.jobId,
+        reviewerHost: resolved.host, reviewerSessionId: resolved.sessionId,
+        boundByOriginSessionId: input.bindByOriginSessionId, boundAt: new Date().toISOString(),
+      };
+      bindings[key] = binding;
+      this.state.reviewerSessionBindings = bindings;
+      this.save();
+      this.flush();
+      return binding;
+    }
+    if (method === 'reviewer_session_get') {
+      const input = reviewerSessionGetSchema.parse(params);
+      this.ledger.get(input.originSessionId, input.jobId);
+      const binding = this.state.reviewerSessionBindings?.[ledgerKey(input.originSessionId, input.jobId)];
+      return {
+        originSessionId: input.originSessionId, jobId: input.jobId, bound: Boolean(binding),
+        ...(binding ? { binding: {
+          reviewerHost: binding.reviewerHost, reviewerSessionId: binding.reviewerSessionId,
+          boundByOriginSessionId: binding.boundByOriginSessionId, boundAt: binding.boundAt,
+        } } : {}),
+      };
+    }
     if (Object.hasOwn(TICKET_METHODS, method)) {
       // Fail closed: an RPC/agent caller must never settle a proposal as a person. `ticket_proposal` is the
       // one method a human decides (governance proposals are two-key, human-only), so only the workbench page
@@ -7936,7 +8068,7 @@ export class RemoteAgentGateway {
       // by.kind === 'person' or an omitted `by` as forbidden (HTTP 403), so a real permission denial stays 403
       // while a bad body is 400. The coordinator MCP / DSH `ticket_proposal_decide` alias above maps its
       // `decidedBy` to an explicit coach `by` before reaching this same ticket path.
-      const ticket = invokeTicket(this.ledger, method, params, { rejectPersonRpc: true });
+      const ticket = this.invokeGatewayTicketMethod(method, params);
       const body = params && typeof params === 'object' ? params as { originSessionId?: string; jobId?: string; status?: string; proposalId?: string } : {};
       // Any accepted proposal (via /invoke or workbench) schedules one open backlog row when workbench.projectRoot is configured.
       if (method === 'ticket_proposal' && body.jobId && body.proposalId) await this.scheduleAcceptedProposal(ticket, body.jobId, body.proposalId);
@@ -12516,6 +12648,14 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
             return json(res, status, { error: error.code, message: error.message });
           }
           if (error instanceof TicketError) return json(res, error.code === 'forbidden' ? 403 : 409, { error: error.code === 'forbidden' ? 'forbidden' : 'conflict', message: error.message });
+          if (error instanceof TicketSubmissionError) {
+            const status = error.code === 'forbidden' ? 403 : error.code === 'blocked' ? 409 : 409;
+            return json(res, status, {
+              error: error.code,
+              message: error.message,
+              ...(error.replay ? { submission: error.replay } : {}),
+            });
+          }
           // A step transition that is illegal for the step's current state is a 409 conflict; an unknown
           // step id is a 404. A parameter-validation failure (missing candidate / note / artifacts) is a
           // 400 bad request, never a missing route.
@@ -12565,6 +12705,14 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
       // Align /invoke with the workbench: deterministic policy/parameter failures are 4xx, never retryable 5xx.
       if ((error instanceof ProcessRequestError || error instanceof HumanReviewError || error instanceof TicketError) && error.code === 'forbidden') {
         return json(res, 403, { error: 'forbidden', message: error.message });
+      }
+      if (error instanceof TicketSubmissionError) {
+        const status = error.code === 'forbidden' ? 403 : 409;
+        return json(res, status, {
+          error: error.code,
+          message: error.message,
+          ...(error.replay ? { submission: error.replay } : {}),
+        });
       }
       if (error instanceof RoomError) {
         const status = error.code === 'not_found' ? 404 : error.code === 'forbidden' ? 403 : error.code === 'conflict' || error.code === 'full' ? 409 : 400;

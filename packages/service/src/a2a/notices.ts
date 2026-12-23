@@ -343,7 +343,7 @@ export function formatProcessRequestNotice(notice: ProcessRequestNotice): string
 }
 
 export type SubscriberRole = 'coordinator' | 'downstream' | 'observer';
-export type SubscriberEventName = 'terminal' | 'handoff' | 'progress' | 'process_request' | 'process_request_resolved';
+export type SubscriberEventName = 'terminal' | 'handoff' | 'progress' | 'process_request' | 'process_request_resolved' | 'submission_update';
 
 /** Read-only fan-out. It does not replace the owner's approval or the owner's ack. */
 export interface SubscriberNotice {
@@ -376,6 +376,7 @@ const eventLabels: Record<SubscriberEventName, string> = {
   progress: '进度',
   process_request: '过程请求',
   process_request_resolved: '过程请求已决',
+  submission_update: '任务单提交',
 };
 
 function oneLine(text: string): string {

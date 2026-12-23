@@ -124,6 +124,8 @@ export interface GatewayWrapperState {
   sessionAliases?: Record<string, unknown>;
   /** Per-origin-session saved option preferences for unified two-step optionMode="last". */
   sessionOptionPreferences?: Record<string, unknown>;
+  ticketSubmissions?: Record<string, unknown>;
+  reviewerSessionBindings?: Record<string, unknown>;
 }
 
 /**
