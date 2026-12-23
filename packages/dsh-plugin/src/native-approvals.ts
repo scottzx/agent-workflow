@@ -10,6 +10,7 @@ import type {} from '@deepseek-ai/dsh-user-approval';
 import type { MessageId, UserMessage } from '@deepseek-ai/dsh-llm';
 import { currentA2AExecution } from '@1agents/acp-service/a2a';
 import type { ProcessRequestClient, ProcessRequestView } from './process-requests.js';
+import { canonicalPermissionToolTitle, normalizeNativeToolFacts, type PermissionFacts } from './permission-facts.js';
 import { NOTICE_SOURCE_KIND, boundNoticeSummary } from './session-notice.js';
 
 type Outcome = 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable';
@@ -23,6 +24,43 @@ export type BypassApprovalMode = 'workbench' | 'native';
 export interface NativeApprovalOptions {
   /** Defaults to `'workbench'`: bypass requests still open a workbench gate carrying `escalation: true`. */
   bypassApprovalMode?: BypassApprovalMode;
+  /** Short TTL for single-call `tools/pre-execute` fact correlation. Defaults to 10s. */
+  approvalFactsTtlMs?: number;
+}
+
+interface CachedToolFacts {
+  facts: PermissionFacts;
+  toolName: string;
+  toolTitle?: string;
+  expiresAt: number;
+}
+
+const FACT_CACHE_TTL_MS = 10_000;
+const FACT_CACHE_MAX = 256;
+
+/** Session/agent identities that can correlate `tools/pre-execute` with `approval/request`. */
+function agentIds(agent: unknown): string[] {
+  const value = agent as { id?: unknown; session?: { id?: unknown } } | undefined;
+  const ids = [value?.session?.id, value?.id];
+  return [...new Set(ids.filter((id): id is string => typeof id === 'string' && id.length > 0))];
+}
+
+/** Single-call, short-TTL fact cache keyed by agentId+callId. Consumed once so facts never leak across calls. */
+function consumeCachedFacts(cache: Map<string, CachedToolFacts>, ids: readonly string[], callId: string | undefined,
+  toolName: string): CachedToolFacts | undefined {
+  if (!callId || !ids.length) return undefined;
+  const now = Date.now();
+  const keys = ids.map(id => `${id}\0${callId}`);
+  let found: CachedToolFacts | undefined;
+  for (const key of keys) {
+    const entry = cache.get(key);
+    if (!entry) continue;
+    if (entry.expiresAt <= now) { cache.delete(key); continue; }
+    if (!found) found = entry;
+  }
+  if (!found) return undefined;
+  for (const [key, entry] of cache) if (entry === found) cache.delete(key);
+  return found.toolName.trim().toLowerCase() === toolName.trim().toLowerCase() ? found : undefined;
 }
 
 const NATIVE_BYPASS_PATTERNS = [
@@ -120,7 +158,39 @@ export function steerApprovalRejectionNote(agent: unknown, input: ApprovalReject
 /** Runs ahead of the host UI answerer for every agent; agents outside an A2A task pass straight through. */
 export function registerNativeApprovals(ctx: Context, client: ProcessRequestClient, options: NativeApprovalOptions = {}): () => void {
   const mode: BypassApprovalMode = options.bypassApprovalMode === 'native' ? 'native' : 'workbench';
-  return ctx.on('approval/request', async (req, next): Promise<Outcome> => {
+  const ttlMs = Math.max(100, Math.min(60_000, options.approvalFactsTtlMs ?? FACT_CACHE_TTL_MS));
+  const factCache = new Map<string, CachedToolFacts>();
+  // Passive observer: `approval/request` carries no argv/paths, so real tool arguments are correlated here.
+  // Registered first so the approval listener stays the last registration for existing harnesses.
+  const offPreExecute = ctx.on('tools/pre-execute', async (exec, next) => {
+    try {
+      const callId = typeof exec?.callId === 'string' && exec.callId ? exec.callId : undefined;
+      const name = typeof exec?.name === 'string' ? exec.name : '';
+      const ids = agentIds(exec?.agent);
+      const keys = callId && ids.length ? ids.map(id => `${id}\0${callId}`) : [];
+      const facts = name ? normalizeNativeToolFacts(name, exec?.arguments) : undefined;
+      const now = Date.now();
+      for (const [key, entry] of factCache) if (entry.expiresAt <= now) factCache.delete(key);
+      if (facts && keys.length) {
+        const entry: CachedToolFacts = {
+          facts, toolName: name,
+          toolTitle: canonicalPermissionToolTitle(name, undefined, facts.argv),
+          expiresAt: now + ttlMs,
+        };
+        for (const key of keys) factCache.set(key, entry);
+        while (factCache.size > FACT_CACHE_MAX) {
+          const oldest = factCache.keys().next().value;
+          if (oldest === undefined) break;
+          factCache.delete(oldest);
+        }
+      } else {
+        // A new pre-execute without usable facts must never inherit an older call's facts for the same key.
+        for (const key of keys) factCache.delete(key);
+      }
+    } catch { /* Never alter or block the fence decision. */ }
+    return next();
+  });
+  const offApproval = ctx.on('approval/request', async (req, next): Promise<Outcome> => {
     const binding = currentA2AExecution(req.agent.id);
     // ACP presets open their own request in the adapter, and that request's host-UI answer passes through here.
     if (!binding || String(req.agent.session.header.agentPreset ?? '').startsWith('oneagents-acp-')) return next();
@@ -129,13 +199,19 @@ export function registerNativeApprovals(ctx: Context, client: ProcessRequestClie
     // Mode B: hand a bypass/escalation request to DSH's own prompt so a person confirms it directly; no gateway gate.
     const bypass = isNativeBypassRequest({ toolName: req.toolName, reason, displayReason: req.displayReason });
     if (mode === 'native' && bypass) return next();
+    const cached = consumeCachedFacts(factCache, agentIds(req.agent), req.callId, req.toolName);
+    const facts = cached?.facts;
+    const toolTitle = cached?.toolTitle ?? req.toolName.slice(0, 500);
     // The call id keeps each call its own request; without one, a later identical command must not reuse an earlier answer.
-    const body = [req.callId ?? randomUUID(), req.toolName, reason];
+    const body: unknown[] = [req.callId ?? randomUUID(), req.toolName, reason];
+    // Include structured facts in the idempotency hash so the same callId with different argv never collides.
+    if (facts) body.push([facts.toolKind, facts.argv ?? null, facts.paths ?? null, facts.risk ?? null]);
     const requestId = `prc-${createHash('sha256').update(JSON.stringify([binding.jobId, binding.attemptId, 'permission', body])).digest('hex').slice(0, 32)}`;
     let opened: { requestId: string };
     try {
       opened = await client.open({ requestId, jobId: binding.jobId, attemptId: binding.attemptId, sessionId: req.agent.id,
-        kind: 'permission', toolTitle: req.toolName.slice(0, 500), toolDetail: reason.slice(0, 16 * 1024),
+        kind: 'permission', toolTitle, toolDetail: reason.slice(0, 16 * 1024),
+        ...(facts ? { toolKind: facts.toolKind, ...(facts.argv ? { argv: facts.argv } : {}), ...(facts.paths ? { paths: facts.paths } : {}), ...(facts.risk ? { risk: facts.risk } : {}) } : {}),
         ...(mode === 'workbench' && bypass ? { escalation: true } : {}) });
     } catch {
       // Best-effort idempotent cancel: a slow server may still persist the gate after our open timed out;
@@ -159,4 +235,5 @@ export function registerNativeApprovals(ctx: Context, client: ProcessRequestClie
       throw error;
     }
   }, { prepend: true });
+  return () => { offApproval?.(); offPreExecute?.(); factCache.clear(); };
 }

@@ -37,6 +37,7 @@ import { toSafeError } from '@1agents/acp-service/runtime';
 import { capacityPendingOf, noteProcessCapacity, noteProcessReady, noteSessionRestore, requestWhenAdmitted } from './process-admission.js';
 import { acpFromProcessView, buildLocalAnswerPayload, LocalAnswerError, type ProcessAnswerDetail,
   type ProcessQuestionInput, type ProcessRequestClient } from './process-requests.js';
+import { canonicalPermissionToolTitle, normalizeAcpToolFacts, type PermissionRisk, type PermissionToolKind } from './permission-facts.js';
 import { steerApprovalRejectionNote } from './native-approvals.js';
 import type { A2AAcpConfigOption, A2AAcpConfigOptionChoice, A2AAcpOptionItem, A2AAcpOptions, A2AOptionCatalog } from '@1agents/acp-service/a2a';
 import { AgentSessionSettings, migrateOptionId, pinnedModeError, pinnedOptionError, replayPinnedOptions } from './session-settings.js';
@@ -941,12 +942,18 @@ export class AcpAdapter implements LlmAdapter {
     if (this.ctx.sessionProjections.stateOf(agent.session, 'sandboxMode') === 'danger-full-access') {
       return { outcome: { outcome: 'selected', optionId: allow.optionId } };
     }
-    const toolName = params.toolCall.title || 'ACP tool';
-    const reason = JSON.stringify(params.toolCall.rawInput ?? params.toolCall.content ?? {}, null, 2);
+    const toolCall = params.toolCall;
+    // ACP tool calls carry their own structured facts; never correlate with DSH `tools/pre-execute`.
+    const facts = normalizeAcpToolFacts(toolCall);
+    const toolName = (canonicalPermissionToolTitle(toolCall.name, toolCall.kind, facts?.argv) ?? toolCall.title) || 'ACP tool';
+    const reason = JSON.stringify(toolCall.rawInput ?? toolCall.content ?? {}, null, 2);
     // An A2A turn also offers the approval to the workbench; the first answer wins. The tool call id keeps
     // each call its own request, so an earlier approval never covers a later identical command.
-    const { value: result, requestId } = await this.withProcessRequest(agent, signal, { kind: 'permission', body: [params.toolCall.toolCallId, toolName, reason],
+    const body: unknown[] = [toolCall.toolCallId, toolName, reason];
+    if (facts) body.push([facts.toolKind, facts.argv ?? null, facts.paths ?? null, facts.risk ?? null]);
+    const { value: result, requestId } = await this.withProcessRequest(agent, signal, { kind: 'permission', body,
       toolTitle: toolName.slice(0, 500), toolDetail: reason.slice(0, 16 * 1024),
+      ...(facts ? { toolKind: facts.toolKind, ...(facts.argv ? { argv: facts.argv } : {}), ...(facts.paths ? { paths: facts.paths } : {}), ...(facts.risk ? { risk: facts.risk } : {}) } : {}),
       local: async localSignal => {
         const decision = await this.ctx.approval.request({ agent, toolName, reason, signal: localSignal });
         return { outcome: decision === 'allowed-once' ? 'approved' : decision === 'rejected' ? 'rejected' : 'cancelled' };
@@ -1107,6 +1114,7 @@ export class AcpAdapter implements LlmAdapter {
   private async withProcessRequest(agent: Agent, signal: AbortSignal, spec: {
     kind: 'question' | 'plan' | 'permission'; body: unknown; questions?: ProcessQuestionInput[]; planContent?: string;
     toolTitle?: string; toolDetail?: string;
+    toolKind?: PermissionToolKind; argv?: string[]; paths?: string[]; risk?: PermissionRisk;
     local: (signal: AbortSignal) => Promise<JsonObject>;
   }): Promise<{ value: JsonObject; requestId?: string }> {
     const fallback = spec.kind === 'plan' ? 'abandoned' : 'cancelled';
@@ -1116,7 +1124,8 @@ export class AcpAdapter implements LlmAdapter {
     const requestId = `prc-${createHash('sha256').update(JSON.stringify([binding.jobId, binding.attemptId, spec.kind, spec.body])).digest('hex').slice(0, 32)}`;
     let opened: { requestId: string };
     try { opened = await this.processRequests.open({ requestId, jobId: binding.jobId, attemptId: binding.attemptId, sessionId: agent.id, kind: spec.kind, questions: spec.questions, planContent: spec.planContent,
-      ...(spec.toolTitle ? { toolTitle: spec.toolTitle, toolDetail: spec.toolDetail } : {}) }); }
+      ...(spec.toolTitle ? { toolTitle: spec.toolTitle, toolDetail: spec.toolDetail,
+        ...(spec.toolKind ? { toolKind: spec.toolKind, ...(spec.argv ? { argv: spec.argv } : {}), ...(spec.paths ? { paths: spec.paths } : {}), ...(spec.risk ? { risk: spec.risk } : {}) } : {}) } : {}) }); }
     catch { return { value: await spec.local(signal) }; }
     if (signal.aborted) {
       try { await this.reportProcess(binding.jobId, opened.requestId, fallback, undefined, `dsh-cancel:${opened.requestId}`); }

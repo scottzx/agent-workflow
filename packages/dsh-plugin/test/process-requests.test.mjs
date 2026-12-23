@@ -6,9 +6,14 @@ import { createWorkbenchProcessClient } from '../dist/process-requests.js';
 async function recorder(t) {
   const seen = [];
   const server = createServer((req, res) => {
-    seen.push({ authorization: req.headers.authorization, relay: req.headers['x-workbench-page-relay'] });
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ requestId: 'prc-1', deadlineAt: '2026-10-28T03:00:00.000Z', status: 'pending' }));
+    const chunks = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8');
+      seen.push({ authorization: req.headers.authorization, relay: req.headers['x-workbench-page-relay'], method: req.method, url: req.url, body: body ? JSON.parse(body) : undefined });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ requestId: 'prc-1', deadlineAt: '2026-10-28T03:00:00.000Z', status: 'pending' }));
+    });
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => server.close());
@@ -33,6 +38,93 @@ test('a person answer from the DSH desktop UI carries the page relay secret; a c
   await createWorkbenchProcessClient({ url: open.url, token: 'workbench-secret' }).report({ ...answer, asPerson: true });
   assert.deepEqual(open.seen.map(item => item.relay), ['relay-secret', undefined, undefined]);
   assert.deepEqual(open.seen.map(item => item.authorization), ['Bearer workbench-secret', 'Bearer workbench-secret', 'Bearer workbench-secret']);
+});
+
+test('open() posts structured permission facts verbatim, and omits them for legacy callers', async t => {
+  const open = await recorder(t);
+  const client = createWorkbenchProcessClient({ url: open.url });
+  const facts = { toolKind: 'read', argv: ['cat', '/tmp/demo.txt'], paths: ['/tmp/demo.txt'], risk: 'low' };
+  await client.open({ ...request, ...facts });
+  await client.open(request);
+  assert.equal(open.seen[0].method, 'POST');
+  assert.equal(open.seen[0].url, '/workbench/tasks/job-1/process-requests');
+  assert.deepEqual(open.seen[0].body, { ...request, ...facts });
+  assert.deepEqual(open.seen[1].body, request);
+  assert.equal('toolKind' in open.seen[1].body, false);
+  assert.equal('argv' in open.seen[1].body, false);
+  assert.equal('paths' in open.seen[1].body, false);
+  assert.equal('risk' in open.seen[1].body, false);
+});
+
+async function strictOpenRecorder(t, handler) {
+  const seen = [];
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8');
+      const input = body ? JSON.parse(body) : undefined;
+      seen.push({ method: req.method, url: req.url, body: input });
+      const result = handler(input, seen.length);
+      res.writeHead(result.status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(result.body ?? {}));
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  return { url: `http://127.0.0.1:${server.address().port}`, seen };
+}
+const OPEN_OK = { requestId: 'prc-1', deadlineAt: '2026-10-28T03:00:00.000Z', status: 'pending' };
+const STRICT_400 = { status: 400, body: { error: 'Invalid workbench parameters' } };
+const FACT_KEYS = ['toolKind', 'argv', 'paths', 'risk'];
+const facts = { toolKind: 'read', argv: ['cat', '/tmp/demo.txt'], paths: ['/tmp/demo.txt'], risk: 'low' };
+const strictLegacyGateway = input => FACT_KEYS.some(key => key in input) ? STRICT_400 : { status: 200, body: OPEN_OK };
+
+test('M1: strict schema 400 with structured facts retries once without facts, keeping requestId and the human card', async t => {
+  const gateway = await strictOpenRecorder(t, strictLegacyGateway);
+  const client = createWorkbenchProcessClient({ url: gateway.url });
+  const input = { ...request, requestId: 'prc-strict', escalation: true, ...facts };
+  const opened = await client.open(input);
+  assert.deepEqual(opened, { requestId: 'prc-1', deadlineAt: OPEN_OK.deadlineAt, status: 'pending' });
+  assert.equal(gateway.seen.length, 2, 'the structured open fails 400 and the legacy open succeeds once');
+  assert.deepEqual(gateway.seen[0].body, input);
+  const legacy = { ...input };
+  for (const key of FACT_KEYS) delete legacy[key];
+  assert.deepEqual(gateway.seen[1].body, legacy, 'requestId, idempotency fields, escalation and tool details are preserved');
+  assert.equal(gateway.seen[1].body.requestId, 'prc-strict');
+
+  // Backwards compatibility: no facts means a single direct open on the same strict gateway.
+  const before = gateway.seen.length;
+  await client.open({ ...legacy, requestId: 'prc-legacy' });
+  assert.equal(gateway.seen.length, before + 1);
+  assert.deepEqual(gateway.seen[before].body, { ...legacy, requestId: 'prc-legacy' });
+});
+
+test('M1: only an explicit strict/unknown-key 400 triggers the legacy retry; other failures keep their semantics', async t => {
+  const failures = [
+    { status: 500, body: { error: 'internal' } },
+    { status: 503, body: { error: 'unavailable' } },
+    { status: 409, body: { error: 'idempotency_conflict' } },
+    { status: 403, body: { error: 'forbidden' } },
+    { status: 400, body: { error: 'invalid', message: 'Process request attempt was not found' } },
+  ];
+  for (const failure of failures) {
+    const gateway = await strictOpenRecorder(t, () => failure);
+    await assert.rejects(createWorkbenchProcessClient({ url: gateway.url }).open({ ...request, ...facts }),
+      new RegExp(`Process request POST failed \\(${failure.status}\\)`));
+    assert.equal(gateway.seen.length, 1, `status ${failure.status} must not trigger a retry`);
+  }
+  const unknownKey = await strictOpenRecorder(t, input => FACT_KEYS.some(key => key in input)
+    ? { status: 400, body: { error: 'Unrecognized key(s) in object', issues: [{ code: 'unrecognized_keys', keys: ['toolKind'] }] } }
+    : { status: 200, body: OPEN_OK });
+  await createWorkbenchProcessClient({ url: unknownKey.url }).open({ ...request, ...facts });
+  assert.equal(unknownKey.seen.length, 2, 'explicit unrecognized_keys 400 also falls back once');
+  // A strict rejection that persists on the legacy body must not loop: exactly one fallback attempt.
+  const alwaysStrict = await strictOpenRecorder(t, () => STRICT_400);
+  await assert.rejects(createWorkbenchProcessClient({ url: alwaysStrict.url }).open({ ...request, ...facts }), /400/);
+  assert.equal(alwaysStrict.seen.length, 2);
+  // A network failure is never retried either.
+  await assert.rejects(createWorkbenchProcessClient({ url: 'http://127.0.0.1:1', openTimeoutMs: 1000 }).open({ ...request, ...facts }));
 });
 
 // M1: the local answer channel and the gateway must agree on which option is "other, please specify".

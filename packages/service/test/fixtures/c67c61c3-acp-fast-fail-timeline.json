@@ -1,0 +1,11 @@
+{
+  "structuredError": {
+    "category": "unknown",
+    "message": "ACP execution failed.",
+    "origin": "a2a",
+    "retryable": false,
+    "code": "ACP_DISPATCH_FAILED",
+    "detailCode": "SESSION_LOST"
+  },
+  "dispatchDiagnostic": "ECONNREFUSED companion dispatch"
+}
