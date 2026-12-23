@@ -95,6 +95,13 @@ import { SnapshotError, SnapshotStore } from '../execution/snapshots.js';
 import { decideHumanReview, HumanReviewError, humanReviewDecisionSchema } from '../execution/human-review.js';
 import { answerProcessRequest, createProcessRequest, expireProcessRequest, processRequestAnswerSchema, processRequestCreateSchema, processRequestSchema, ProcessRequestError, projectProcessRequest, QUESTION_REQUIRES_PERSON, sameProcessRequest, type ProcessRequest } from '../execution/process-request.js';
 import { answerPreviewFromAnswer } from '../execution/process-answer-view.js';
+import { redactPermissionAudit } from '../execution/permission-facts.js';
+import { declaredReadOnlyPaths, evaluateReadOnlyPermission, type ReadOnlyPolicyConfig } from '../execution/readonly-policy.js';
+
+/** How long a policy decision stays resolvable for its waiting caller. */
+const AUTO_DECISION_TTL_MS = 5 * 60 * 1000;
+/** Upper bound on remembered policy decisions (oldest are evicted first). */
+const AUTO_DECISION_LIMIT = 256;
 import { chatItems, pageChat } from '../execution/workbench-chat.js';
 import { listWorkbenchTasksFromSource, listScopedWorkbenchTasksFromSource, filterWorkbenchSummariesFromSource, listWorkbenchAgentsFromSource, projectWorkbenchTask, resolveActiveStepIndex, listWorkbenchTodos, getWorkbenchTodo,
   WORKBENCH_TODO_LIMIT_MAX, type AcpTaskSummary, type WorkbenchListQuery, type WorkbenchTodoQuery } from '../execution/workbench.js';
@@ -1466,6 +1473,8 @@ export class RemoteAgentGateway {
   private readonly canceling = new Map<string, Promise<void>>();
   private readonly closingSessions = new Map<string, Promise<void>>();
   private readonly automaticCloseStopped = new Set<string>();
+  /** In-flight policy decisions that deliberately skipped the pending-card queue. Never persisted as a pending request. */
+  private readonly autoDecisions = new Map<string, { request: ProcessRequest; expiresAt: number }>();
   private readonly now: () => number;
   /**
    * Optional, injectable observer for a rejected `/invoke` (P1). It is handed the SAME redacted audit
@@ -8704,10 +8713,16 @@ export class RemoteAgentGateway {
     const next = items.slice();
     if (index < 0) next.push(request); else next[index] = request;
     this.state.processRequests = next;
-    const { requestId, kind, toolTitle, status, answer } = request;
-    this.ledger.processEvent(request.jobId, request.attemptId, index < 0 ? 'process.opened' : status === 'expired' ? 'process.expired' : 'process.answered', {
-      requestId, kind, ...(toolTitle ? { toolTitle } : {}), status,
-      ...(answer ? { outcome: answer.outcome, ...(answer.note ? { note: answer.note } : {}), ...(answer.stopTask ? { stopTask: true } : {}), ...(answer.decidedBy ? { decidedBy: answer.decidedBy } : {}) } : {}) });
+    // T1: the timeline audit is redacted metadata only. Never persist raw toolDetail, argv or a person's
+    // note here; the workbench card itself keeps the text a person must see to decide.
+    const status = request.status;
+    this.ledger.processEvent(request.jobId, request.attemptId, index < 0 ? 'process.opened' : status === 'expired' ? 'process.expired' : 'process.answered',
+      redactPermissionAudit({
+        requestId: request.requestId, jobId: request.jobId, attemptId: request.attemptId, kind: request.kind,
+        toolTitle: request.toolTitle, toolDetail: request.toolDetail, toolKind: request.toolKind, argv: request.argv,
+        paths: request.paths, risk: request.risk, escalation: request.escalation,
+        outcome: request.answer?.outcome, decidedBy: request.answer?.decidedBy, note: request.answer?.note,
+      }, this.auditRootForAttempt(request.attemptId)));
     this.save();
     // A process request (open/answer/expire) is a strong-persistence approval fact: land it before returning.
     this.flush();
@@ -11250,6 +11265,40 @@ export class RemoteAgentGateway {
       return this.workbenchTask(jobId);
     });
   }
+  /**
+   * T2: the feature flag and dry-run are off unless explicitly enabled in the process environment.
+   * Roots are the attempting job's own cwd plus the owner-declared readOnlyPaths; no project-wide
+   * allow-rules file and no ambient filesystem roots are consulted.
+   */
+  private readonlyPolicyConfigFor(attempt: { input: unknown; targetSnapshot?: unknown }): ReadOnlyPolicyConfig {
+    const flag = (value: string | undefined) => value === '1' || value?.toLowerCase() === 'true';
+    const input = attempt.input;
+    const snapshot = attempt.targetSnapshot as { cwd?: unknown } | undefined;
+    const snapshotCwd = typeof snapshot?.cwd === 'string' ? snapshot.cwd : undefined;
+    const inputCwd = input && typeof input === 'object' && typeof (input as { cwd?: unknown }).cwd === 'string'
+      ? (input as { cwd: string }).cwd : undefined;
+    const cwd = snapshotCwd ?? inputCwd;
+    return {
+      enabled: flag(process.env.ONEAGENTS_A2A_READONLY_AUTO_ALLOW),
+      dryRun: flag(process.env.ONEAGENTS_A2A_READONLY_DRY_RUN),
+      roots: [...(cwd ? [cwd] : []), ...declaredReadOnlyPaths(input)],
+    };
+  }
+  /**
+   * The audit root for one attempt: the attempt's own cwd (target snapshot, else its declared
+   * input), never the gateway process cwd. A relative audit path must be relative to the
+   * workspace the request actually ran in.
+   */
+  private auditRootForAttempt(attemptId: string): string {
+    try {
+      const attempt = this.ledger.getAttempt(attemptId);
+      const snapshot = attempt.targetSnapshot as { cwd?: unknown } | undefined;
+      if (typeof snapshot?.cwd === 'string' && snapshot.cwd) return snapshot.cwd;
+      const input = attempt.input as { cwd?: unknown } | undefined;
+      if (typeof input?.cwd === 'string' && input.cwd) return input.cwd;
+    } catch { /* The attempt may be pruned; fall back to the gateway's own cwd. */ }
+    return process.cwd();
+  }
   /** Records a question or plan approval against the running attempt. The workbench token never travels in A2A metadata. */
   async openProcessRequest(jobId: string, input: unknown, options?: { isAborted?: () => boolean }) {
     return this.workbench(async () => {
@@ -11262,11 +11311,42 @@ export class RemoteAgentGateway {
       catch { throw new ProcessRequestError('invalid', 'Process request attempt was not found'); }
       if (attempt.jobId !== jobId || attempt.attemptId !== scope.currentAttemptId) throw new ProcessRequestError('invalid', 'Process request attempt is not current');
       if (['completed', 'failed', 'canceled', 'rejected'].includes(scope.executionStatus)) throw new ProcessRequestError('already_decided', 'Task is no longer running');
+      // Idempotency FIRST: a replayed requestId must resolve to the recorded request, and a
+      // conflicting requestId must be refused BEFORE the policy layer can decide anything.
       if (parsed.requestId) {
         const existing = this.state.processRequests?.find(item => item.requestId === parsed.requestId);
         if (existing) {
           if (!sameProcessRequest(existing, parsed)) throw new ProcessRequestError('idempotency_conflict', 'requestId conflicts with a recorded process request');
           return projectProcessRequest(existing);
+        }
+        const auto = this.autoDecisions.get(parsed.requestId);
+        if (auto && auto.request.jobId === jobId && auto.expiresAt > Date.now()) {
+          if (!sameProcessRequest(auto.request, parsed)) throw new ProcessRequestError('idempotency_conflict', 'requestId conflicts with a recorded policy decision');
+          return auto.request;
+        }
+      }
+      // T2: evaluate before any card, notification or coach notice is created. A policy decision writes
+      // only a redacted ledger audit (never a pending process request) and returns an already-answered
+      // view so the waiting caller can resolve locally. Every failure branch stays on the human path.
+      if (parsed.kind === 'permission') {
+        const preliminary = createProcessRequest(parsed);
+        const decision = await evaluateReadOnlyPermission(preliminary, this.readonlyPolicyConfigFor(attempt));
+        if (decision.action !== 'escalate') {
+          this.ledger.processEvent(jobId, attempt.attemptId, decision.action === 'allow' ? 'process.auto_allowed' : 'process.auto_allow_dry_run',
+            { ...redactPermissionAudit({
+              requestId: preliminary.requestId, jobId, attemptId: attempt.attemptId, kind: 'permission',
+              toolTitle: preliminary.toolTitle, toolDetail: preliminary.toolDetail, toolKind: preliminary.toolKind,
+              argv: preliminary.argv, paths: preliminary.paths, risk: preliminary.risk, escalation: preliminary.escalation,
+              outcome: decision.action === 'allow' ? 'approved' : undefined,
+              decidedBy: decision.action === 'allow' ? { kind: 'policy' } : undefined,
+            }, this.auditRootForAttempt(attempt.attemptId)), reason: decision.reason });
+          if (decision.action === 'allow') {
+            const answered = answerProcessRequest(preliminary, {
+              clientRequestId: `auto-policy:${preliminary.requestId}`, outcome: 'approved', decidedBy: { kind: 'policy' },
+            }).request;
+            this.rememberAutoDecision(answered);
+            return answered;
+          }
         }
       }
       const config = this.config.workbench;
@@ -11287,7 +11367,7 @@ export class RemoteAgentGateway {
         title: scope.title,
         kind: created.kind,
         ...(created.toolTitle ? { toolTitle: created.toolTitle } : {}),
-        ...(created.toolDetail ? { toolDetail: created.toolDetail } : {}),
+        ...(created.toolDetail ? { toolDetail: redactEventText(created.toolDetail) } : {}),
         ...(created.escalation ? { escalation: true } : {}),
         ...(created.planContent ? { planContent: created.planContent } : {}),
         ...(created.questions ? { questions: created.questions } : {}),
@@ -11374,7 +11454,32 @@ export class RemoteAgentGateway {
       return created;
     });
   }
+  /**
+   * Remember one policy decision. The map is deliberately bounded: it lives only for the
+   * lifetime of the waiting caller (the same window as the request it answers), and it is
+   * capped so a long-lived gateway cannot grow it without limit. It is NOT persisted: a
+   * restart drops the answered views and the caller falls back to the durable ledger audit.
+   */
+  private rememberAutoDecision(request: ProcessRequest): void {
+    const now = Date.now();
+    for (const [key, entry] of this.autoDecisions) {
+      if (entry.expiresAt <= now) this.autoDecisions.delete(key);
+    }
+    while (this.autoDecisions.size >= AUTO_DECISION_LIMIT) {
+      const oldest = this.autoDecisions.keys().next();
+      if (oldest.done) break;
+      this.autoDecisions.delete(oldest.value);
+    }
+    this.autoDecisions.set(request.requestId, { request, expiresAt: now + AUTO_DECISION_TTL_MS });
+  }
   processRequest(jobId: string, requestId: string) {
+    // A policy-approved request deliberately skipped the pending-card queue; its answered view is
+    // served from memory so a caller that polls after `open` resolves without a human decision.
+    const auto = this.autoDecisions.get(requestId);
+    if (auto && auto.request.jobId === jobId) {
+      if (auto.expiresAt <= Date.now()) { this.autoDecisions.delete(requestId); }
+      else return auto.request;
+    }
     const request = this.workbenchTask(jobId).processRequests.find(item => item.requestId === requestId);
     if (!request) throw new ProcessRequestError('not_found', 'Process request not found in authorized task');
     return request;
@@ -12941,8 +13046,8 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
             // or it could self-approve a sandbox-bypass gate. Omitted `decidedBy` or `kind === 'coach'` is fine.
             if (!asPerson) {
               const claimed = input && typeof input === 'object' ? (input as { decidedBy?: { kind?: unknown } }).decidedBy : undefined;
-              if (claimed && typeof claimed === 'object' && claimed.kind === 'person') {
-                throw new ProcessRequestError('forbidden', 'Only the workbench page or page relay can answer as a person');
+              if (claimed && typeof claimed === 'object' && (claimed.kind === 'person' || claimed.kind === 'policy' || claimed.kind === 'system')) {
+                throw new ProcessRequestError('forbidden', 'Only the workbench page or page relay can answer as a person, and policy/system identities are gateway-internal');
               }
               return reply(200, await gateway.answerProcessRequest(jobId, decodeURIComponent(answer[1]!), input));
             }

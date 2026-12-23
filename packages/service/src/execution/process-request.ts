@@ -1,6 +1,8 @@
 /** Live ACP questions, plan approvals and tool permissions. Callers persist each returned value before the waiting call resumes. */
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import { permissionArgvSchema, permissionPathsSchema, permissionRiskSchema, permissionToolKindSchema,
+  type PermissionRisk, type PermissionToolKind } from './permission-facts.js';
 import { inferOtherOptionLabel, legacyAnswerForDetail, selectedValues, type AnswerDetailMap } from './process-answer-view.js';
 
 const id = z.string().trim().min(1).max(512);
@@ -35,8 +37,10 @@ export const processRequestAnswerSchema = z.object({
   answerDetails: z.record(z.string().trim().min(1).max(4000), processAnswerDetailSchema).optional(),
   /** Why it was decided so: a person's reason for a rejection, or the coach's for either. Shown on the page and, when the task is stopped, in the notice to the origin session. */
   note: plain(2000).pipe(z.string().trim().min(1)).optional(),
-  /** Who decided. The page answers as a person; the coach answers through the gateway and names its agent session. */
-  decidedBy: z.object({ kind: z.enum(['person', 'coach']), agent: id.optional(), sessionId: id.optional() }).strict()
+  /** Who decided. The page answers as a person; the coach answers through the gateway and names its agent session.
+   * `policy`/`system` are reserved for the gateway's own fail-closed read-only decisions and can never be
+   * asserted by an external caller (the HTTP route rejects them). They never satisfy a person-only gate. */
+  decidedBy: z.object({ kind: z.enum(['person', 'coach', 'policy', 'system']), agent: id.optional(), sessionId: id.optional() }).strict()
     .refine(by => by.kind === 'coach' || (!by.agent && !by.sessionId), 'Only a coach names an agent session').optional(),
   /** Reject and cancel the task, so the agent cannot retry the tool another way. */
   stopTask: z.literal(true).optional(),
@@ -53,7 +57,13 @@ const processKind = z.enum(['question', 'plan', 'permission']);
 const toolTitle = plain(500).pipe(z.string().trim().min(1));
 const toolDetail = plain(16 * 1024);
 
-function assertBody(input: { kind: ProcessKind; questions?: ProcessQuestion[]; planContent?: string; toolTitle?: string; toolDetail?: string; escalation?: boolean }, ctx: z.RefinementCtx): void {
+interface PermissionFactsInput {
+  toolKind?: PermissionToolKind;
+  argv?: readonly string[];
+  paths?: readonly string[];
+  risk?: PermissionRisk;
+}
+function assertBody(input: { kind: ProcessKind; questions?: ProcessQuestion[]; planContent?: string; toolTitle?: string; toolDetail?: string; escalation?: boolean } & PermissionFactsInput, ctx: z.RefinementCtx): void {
   if (input.kind === 'question' && !input.questions?.length) ctx.addIssue({ code: 'custom', path: ['questions'], message: 'A question request needs questions' });
   if (input.kind === 'plan' && !input.planContent) ctx.addIssue({ code: 'custom', path: ['planContent'], message: 'A plan request needs plan text' });
   if (input.kind === 'permission' && !input.toolTitle) ctx.addIssue({ code: 'custom', path: ['toolTitle'], message: 'A permission request needs the tool title' });
@@ -61,6 +71,12 @@ function assertBody(input: { kind: ProcessKind; questions?: ProcessQuestion[]; p
   if (input.kind !== 'question' && input.questions) ctx.addIssue({ code: 'custom', path: ['questions'], message: 'Only a question request has questions' });
   if (input.kind !== 'permission' && (input.toolTitle || input.toolDetail)) ctx.addIssue({ code: 'custom', path: ['toolTitle'], message: 'Only a permission request names a tool' });
   if (input.kind !== 'permission' && input.escalation !== undefined) ctx.addIssue({ code: 'custom', path: ['escalation'], message: 'Only a permission request has escalation' });
+  if (input.kind !== 'permission' && (input.toolKind !== undefined || input.argv !== undefined || input.paths !== undefined || input.risk !== undefined)) {
+    ctx.addIssue({ code: 'custom', path: ['toolKind'], message: 'Only a permission request has structured tool facts' });
+  }
+  if (input.kind === 'permission' && (input.argv !== undefined || input.paths !== undefined || input.risk !== undefined) && input.toolKind === undefined) {
+    ctx.addIssue({ code: 'custom', path: ['toolKind'], message: 'Structured tool facts require a toolKind' });
+  }
 }
 
 export const processRequestCreateSchema = z.object({
@@ -75,6 +91,11 @@ export const processRequestCreateSchema = z.object({
   toolDetail: toolDetail.optional(),
   /** Marks this permission request as involving sandbox escalation / bypass, so only a human may approve it. */
   escalation: z.boolean().optional(),
+  /** Structured, bounded facts used by the gateway policy layer. Optional for backwards compatibility. */
+  toolKind: permissionToolKindSchema.optional(),
+  argv: permissionArgvSchema.optional(),
+  paths: permissionPathsSchema.optional(),
+  risk: permissionRiskSchema.optional(),
 }).strict().superRefine(assertBody);
 export type ProcessRequestCreateInput = z.infer<typeof processRequestCreateSchema>;
 
@@ -93,6 +114,10 @@ export interface ProcessRequest {
   toolDetail?: string;
   /** Involves sandbox escalation / bypass: only a person may approve it. */
   escalation?: boolean;
+  toolKind?: PermissionToolKind;
+  argv?: string[];
+  paths?: string[];
+  risk?: PermissionRisk;
   status: ProcessRequestStatus;
   createdAt: string;
   deadlineAt: string;
@@ -110,6 +135,10 @@ export const processRequestSchema = z.object({
   toolTitle: toolTitle.optional(),
   toolDetail: toolDetail.optional(),
   escalation: z.boolean().optional(),
+  toolKind: permissionToolKindSchema.optional(),
+  argv: permissionArgvSchema.optional(),
+  paths: permissionPathsSchema.optional(),
+  risk: permissionRiskSchema.optional(),
   status: z.enum(['pending', 'answered', 'cancelled', 'expired']),
   createdAt: z.string().datetime(),
   deadlineAt: z.string().datetime(),
@@ -141,7 +170,11 @@ export function sameProcessRequest(record: ProcessRequest, input: ProcessRequest
     && record.kind === input.kind && stable(comparableQuestions(record.questions)) === stable(comparableQuestions(input.questions))
     && (record.planContent ?? '') === (input.planContent ?? '')
     && (record.toolTitle ?? '') === (input.toolTitle ?? '') && (record.toolDetail ?? '') === (input.toolDetail ?? '')
-    && Boolean(record.escalation) === Boolean(input.escalation);
+    && Boolean(record.escalation) === Boolean(input.escalation)
+    && (record.toolKind ?? '') === (input.toolKind ?? '')
+    && (record.risk ?? '') === (input.risk ?? '')
+    && stable(record.argv ?? null) === stable(input.argv ?? null)
+    && stable(record.paths ?? null) === stable(input.paths ?? null);
 }
 
 /** The inferred `otherOptionLabel` is metadata, not part of the caller's request identity. */
@@ -156,6 +189,10 @@ export function createProcessRequest(input: ProcessRequestCreateInput, at = new 
     requestId: parsed.requestId ?? randomUUID(), jobId: parsed.jobId, attemptId: parsed.attemptId, sessionId: parsed.sessionId, kind: parsed.kind,
     ...(parsed.questions ? { questions: parsed.questions } : {}), ...(parsed.planContent ? { planContent: parsed.planContent } : {}),
     ...(parsed.toolTitle ? { toolTitle: parsed.toolTitle } : {}), ...(parsed.toolDetail ? { toolDetail: parsed.toolDetail } : {}),
+    ...(parsed.toolKind ? { toolKind: parsed.toolKind } : {}),
+    ...(parsed.argv ? { argv: parsed.argv } : {}),
+    ...(parsed.paths ? { paths: parsed.paths } : {}),
+    ...(parsed.risk ? { risk: parsed.risk } : {}),
     ...(parsed.escalation ? { escalation: true } : {}),
     status: 'pending', createdAt, updatedAt: createdAt, deadlineAt: new Date(at.getTime() + ttlMs).toISOString(),
   };
@@ -192,6 +229,11 @@ function assertAnswer(request: ProcessRequest, input: ProcessRequestAnswerInput,
   // A coach (or an anonymous caller with no decidedBy) may still reject it with guidance, but never approve it.
   if (isBypassOrEscalationRequest(request) && input.outcome === 'approved' && input.decidedBy?.kind !== 'person') {
     throw new ProcessRequestError('forbidden', 'coach_cannot_approve_bypass: Sandbox bypass or privilege escalation requests require human (person) approval and cannot be approved by a coach.');
+  }
+  // `policy`/`system` are gateway-internal decision identities. They may only close a read-only
+  // permission decision, never a question, plan, or a permission that was escalated.
+  if ((input.decidedBy?.kind === 'policy' || input.decidedBy?.kind === 'system') && request.kind !== 'permission') {
+    throw new ProcessRequestError('forbidden', 'policy_and_system_decisions_are_permission_only');
   }
   if (input.stopTask && input.outcome !== 'rejected') throw new ProcessRequestError('invalid', 'Only a rejection stops the task');
   if (input.note && input.outcome !== 'rejected' && input.decidedBy?.kind !== 'coach') throw new ProcessRequestError('invalid', 'Only a rejection, or the coach, gives a reason');
