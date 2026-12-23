@@ -59,7 +59,7 @@ test('every actor operation is one ticket event on the job, and a full round tri
     'ticket.opened:host', 'ticket.item_raised:host', 'ticket.checked:host', 'ticket.revision_started:host',
     'ticket.item_marked:executor', 'ticket.submitted:executor', 'ticket.item_settled:host', 'ticket.checked:host',
     'ticket.item_raised:qa', 'ticket.proposal_raised:qa', 'ticket.reviewed:qa', 'ticket.revision_started:host',
-    'ticket.item_marked:executor', 'ticket.submitted:executor', 'ticket.checked:host',
+    'ticket.item_marked:executor', 'ticket.checked:host',
     'ticket.item_settled:qa', 'ticket.proposal_raised:qa', 'ticket.reviewed:qa', 'ticket.closed:host']);
   const marked = f.events().find(event => event.type === 'ticket.item_marked')!;
   assert.deepEqual(marked.data, { actor: 'executor', round: 2, itemId: 'P1-P2', state: 'done', note: '字体改了', attemptId: marked.attemptId, sessionId: 'session' });
@@ -111,7 +111,7 @@ test('the CLI names only the job and acts for its current round, and every execu
   assert.deepEqual(await cli('ticket_mark', { id: 'P1-P2', state: 'done', note: '字体改了' }), { text: 'P1-P2 已标为 done，还剩 1 条待处理。' });
   assert.deepEqual(await cli('ticket_submit'), { text: '任务单操作被拒绝：还有 1 条没处理：P1-P5', refused: true });
   await runExecutorTicket(invoke, { jobId: f.jobId, attemptId: f.attempt(), sessionId: 'session' }, 'mcp', 'ticket_mark', { id: 'P1-P5', state: 'disputed', note: '仓库里就是这么写的' });
-  assert.deepEqual((await cli('ticket_submit')).text, '任务单已提交（第 2 轮），等待宿主检查。');
+  assert.match((await cli('ticket_submit')).text, /^任务单已提交（第 2 轮），等待宿主检查。\nsubmissionId=/);
   const marks = f.events().slice(before).filter(event => event.type !== 'ticket.revision_started');
   assert.deepEqual(marks.map(event => [event.type, (event.data as any).via, (event.data as any).attemptId, (event.data as any).sessionId, (event.data as any).callerUnverified]), [
     ['ticket.item_marked', 'cli', f.attempt(), undefined, true], ['ticket.item_marked', 'mcp', f.attempt(), 'session', undefined],

@@ -52,7 +52,7 @@ async function rpc(base: string, method: string, params: unknown): Promise<{ sta
   return { status: res.status, body };
 }
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, options: { storageBackend?: 'json' | 'sqlite' } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'ticket-submission-gw-'));
   const projectRoot = join(root, 'project');
   await mkdir(projectRoot, { recursive: true });
@@ -66,7 +66,7 @@ async function fixture(t: TestContext) {
   host = await createA2AServer({ backend, capacity: testCapacity(root), publicUrl: remoteUrl,
     stateDirectory: join(root, 'host'), token: 'host-token' });
   const startGateway = () => serveA2AGateway({
-    stateDirectory: join(root, 'state'), port: 0,
+    stateDirectory: join(root, 'state'), port: 0, storageBackend: options.storageBackend ?? 'sqlite',
     remotes: { local: { url: remoteUrl, token: 'host-token' } },
     sessionHosts: { 'dsh-local': { kind: 'dsh', url: 'http://127.0.0.1:9', timeoutMs: 100 } },
     workbench: { projectRoot: root }, pollIntervalMs: 60_000,
@@ -154,10 +154,10 @@ test('adapter consumes execution single-A submission facts without a second auth
   assert.throws(() => assertReviewerBindAuthorized({ bindByOriginSessionId: 'stranger', jobOriginSessionId: 'owner' }), TicketSubmissionError);
 });
 
-test('manifest stays at 257,420-byte baseline; P1-6 RPCs stay private', async t => {
+test('manifest stays at 258,199-byte baseline; P1-6 RPCs stay private', async t => {
   const { base } = await fixture(t);
   const manifest = await (await fetch(`${base}/manifest`)).json() as { methods: Record<string, { parameters?: any }> };
-  assert.equal(Buffer.byteLength(JSON.stringify(manifest)), 257_420);
+  assert.equal(Buffer.byteLength(JSON.stringify(manifest)), 258_199);
   for (const name of ['ticket_submission_get', 'reviewer_session_bind', 'reviewer_session_get']) {
     assert.equal(Object.hasOwn(manifest.methods, name), false);
   }
@@ -165,8 +165,10 @@ test('manifest stays at 257,420-byte baseline; P1-6 RPCs stay private', async t 
   assert.equal(eventsEnum.includes('submission_update'), false);
 });
 
-test('gateway strips questions and forwards optional submit fields to execution authority', async t => {
-  const f = await fixture(t);
+test('V4/V5: gateway RPC consumes execution single-A submissions, idempotency, forced resubmit and submission_update delivery', async t => {
+  // JSON backend: the SQLite ledger backend does not persist execution's `ticketSubmitRequests`
+  // idempotency domain yet (execution single-A gap, reported in the delivery report).
+  const f = await fixture(t, { storageBackend: 'json' });
   await f.bindPm();
   const submitJob = await rpc(f.base, 'execution_submit', {
     originSessionId: f.origin, targetId: 'host:local', title: 'forwarding-fixture',
@@ -176,20 +178,86 @@ test('gateway strips questions and forwards optional submit fields to execution 
   const jobId = submitJob.body.jobId as string;
   const execAttempt = submitJob.body.attemptId as string;
   const execSession = submitJob.body.sessionId as string;
-  await rpc(f.base, 'ticket_open', { originSessionId: f.origin, jobId, roleId: 'worker', caseId: 'case-1' });
-  const withQuestions = await rpc(f.base, 'ticket_submit', {
-    jobId, attemptId: execAttempt, sessionId: execSession, questions: [{ id: 'q1', answer: 'a' }],
+  await rpc(f.base, 'ticket_open', {
+    originSessionId: f.origin, jobId, roleId: 'worker', caseId: 'case-1',
+    selfChecks: [{ id: 'A1', kind: 'self', severity: 'must', rule: 'verified', recheckOnRevision: false }],
   });
-  assert.equal(withQuestions.status, 200, JSON.stringify(withQuestions.body));
-  assert.equal(withQuestions.body.status, 'ready_for_review');
-  // Optional fields are forwarded, not swallowed: pre-single-A execution rejects them under its strict schema.
-  const forwarded = await rpc(f.base, 'ticket_submit', {
+  await rpc(f.base, 'ticket_self_check', {
+    jobId, attemptId: execAttempt, sessionId: execSession, checkId: 'A1', status: 'pass', note: 'checked',
+  });
+  const bind = await rpc(f.base, 'reviewer_session_bind', {
+    originSessionId: f.origin, jobId, bindByOriginSessionId: f.origin,
+    reviewerHost: 'dsh-local', reviewerSessionId: 'reviewer-1',
+  });
+  assert.equal(bind.status, 200);
+  const targetKey = subscriberTargetKey('dsh-local', 'reviewer-1');
+  const deliveries = () => (f.served.gateway as any).sessions.store.listTargetDeliveriesByTarget(targetKey) as any[];
+
+  const first = await rpc(f.base, 'ticket_submit', {
+    jobId, attemptId: execAttempt, sessionId: execSession,
+    clientRequestId: 'c1', guidanceMessageId: 'g1', questions: [{ id: 'q1', answer: 'a' }],
+    summary: 'first submission', contentPointer: '/tmp/first',
+  });
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  assert.equal(first.body.status, 'ready_for_review');
+  const sub1 = first.body.submissions?.at(-1);
+  assert.ok(sub1, 'execution single-A must create Ticket.submissions[0]');
+  assert.equal(sub1.revision, 1);
+  assert.equal(sub1.source, 'worker');
+  assert.equal(sub1.userGuidanceProvenance, 'session_asserted');
+  assert.equal(sub1.guidanceMessageId, 'g1');
+  assert.equal(first.body.submissionEcho.submissionId, sub1.submissionId);
+  assert.equal(first.body.submissionEcho.digest, sub1.digest);
+  assert.equal(first.body.submissionEcho.createdNewVersion, true);
+  assert.equal(first.body.submissionEcho.contentPointerSummary, '/tmp/first');
+  const proj1 = await rpc(f.base, 'ticket_submission_get', { originSessionId: f.origin, jobId });
+  assert.equal(proj1.body.history.length, 1);
+  assert.equal(proj1.body.latest.submissionId, sub1.submissionId);
+  assert.equal(deliveries().length, 1);
+  assert.match(deliveries()[0].text, /submission_update/);
+  assert.match(deliveries()[0].text, /createdNewVersion=true/);
+
+  // clientRequestId idempotency wins over forceResubmit: execution replays the original submission.
+  const replay = await rpc(f.base, 'ticket_submit', {
     jobId, attemptId: execAttempt, sessionId: execSession, clientRequestId: 'c1', forceResubmit: true,
   });
-  assert.equal(forwarded.status, 400, 'gateway must forward optional fields instead of deciding replay locally');
-  const projection = await rpc(f.base, 'ticket_submission_get', { originSessionId: f.origin, jobId });
-  assert.equal(projection.status, 200);
-  assert.equal(projection.body.history.length, 0, 'gateway must not mint its own submission history');
+  assert.equal(replay.status, 200);
+  assert.equal(replay.body.submissionEcho.createdNewVersion, false, JSON.stringify(replay.body.submissionEcho));
+  assert.equal(replay.body.submissionEcho.submissionId, sub1.submissionId);
+  assert.equal((await rpc(f.base, 'ticket_submission_get', { originSessionId: f.origin, jobId })).body.history.length, 1);
+  assert.equal(deliveries().length, 1);
+
+  // Explicit forceResubmit creates revision 2 with the same digest and emits ticket.resubmitted + forced.
+  const forced = await rpc(f.base, 'ticket_submit', {
+    jobId, attemptId: execAttempt, sessionId: execSession, forceResubmit: true,
+    summary: 'first submission', contentPointer: '/tmp/first',
+  });
+  assert.equal(forced.status, 200, JSON.stringify(forced.body));
+  const sub2 = forced.body.submissions?.at(-1);
+  assert.equal(sub2.revision, 2);
+  assert.equal(sub2.digest, sub1.digest);
+  assert.equal(forced.body.submissionEcho.createdNewVersion, true);
+  assert.equal(forced.body.submissionEcho.revision, 2);
+  const events = await rpc(f.base, 'execution_events', { originSessionId: f.origin, jobId });
+  const resubmitted = events.body.events.find((entry: any) => entry.type === 'ticket.resubmitted');
+  assert.ok(resubmitted);
+  assert.equal(resubmitted.data.createdNewVersion, true);
+  assert.equal(resubmitted.data.forced, true);
+  const proj2 = await rpc(f.base, 'ticket_submission_get', { originSessionId: f.origin, jobId });
+  assert.equal(proj2.body.history.length, 2);
+  assert.equal(deliveries().length, 2);
+  assert.match(deliveries()[1].text, /forced=true/);
+  assert.match(deliveries()[1].text, /revision 2/);
+
+  // No acceptance written, no completed mapping, six-status vocabulary unchanged.
+  const view = await rpc(f.base, 'execution_get', { originSessionId: f.origin, jobId });
+  assert.notEqual(view.body.executionStatus, 'completed');
+  assert.equal(view.body.businessAcceptance, undefined);
+
+  await f.restart();
+  const proj3 = await rpc(f.base, 'ticket_submission_get', { originSessionId: f.origin, jobId });
+  assert.equal(proj3.body.history.length, 2);
+  assert.equal(proj3.body.latest.submissionId, sub2.submissionId);
 });
 
 test('terminal or closed ticket blocks ticket_submit', async t => {

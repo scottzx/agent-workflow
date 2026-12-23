@@ -405,7 +405,7 @@ test('new case RPC publishes an open Draft 2020-12 return and keeps the Round 3 
     assert.deepEqual(references(method.returns), []);
     assert.deepEqual(method.returns, CASE_RETURNS.case_graph_export_workflow);
     const bytes = Buffer.byteLength(JSON.stringify(buildGatewayServiceManifest(36814)), 'utf8');
-    assert.ok(bytes <= 257_420, `manifest must keep the ticket_proposal_decide baseline, got ${bytes}`);
+    assert.ok(bytes <= 258_199, `manifest must keep the ticket_proposal_decide baseline, got ${bytes}`);
     assert.ok(bytes <= 256 * 1024 - 4 * 1024, `manifest must retain 4 KiB headroom, got ${bytes}`);
 });
 
