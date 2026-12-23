@@ -114,7 +114,7 @@
     "prepack": "node ../../scripts/verify-package-build.mjs",
     "postinstall": "node -e \"try{require('node:fs').accessSync('vendor/dsh/sync-global.js')}catch{process.exit(0)}require('node:child_process').execFileSync(process.execPath,['vendor/dsh/sync-global.js'],{stdio:'inherit'})\"",
     "start": "tsx bin/acp-service.ts",
-    "test:only": "node --import tsx --test test/*.test.ts"
+    "test:only": "node --import tsx --test --test-concurrency=2 test/*.test.ts"
   },
   "engines": {
     "node": ">=22.15.0"

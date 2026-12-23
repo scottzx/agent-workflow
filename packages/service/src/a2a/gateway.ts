@@ -211,6 +211,8 @@ const configSchema = z.object({
    * aborted at the socket, a still-unresolved client promise is evicted, and the job backs off as `failed`.
    */
   refreshTimeoutMs: z.number().int().min(50).max(10 * 60_000).default(15_000),
+  /** Per-request HTTP transport timeout for remote A2A client calls (default 10s; tests may inject a shorter bound). */
+  clientTimeoutMs: z.number().int().min(100).max(10 * 60_000).default(10_000),
   /**
    * Staleness threshold for the `/health` reconcile watchdog. Omitted, it derives from the poll cadence:
    * `Math.max(60_000, pollIntervalMs * 10)`. Exceeding it while a round is in flight (or after the last
@@ -5657,7 +5659,7 @@ export class RemoteAgentGateway {
         if (url.origin !== new URL(config.url).origin) throw new Error('Agent Card endpoint must use the configured remote origin');
         const controller = new AbortController();
         this.controllers.add(controller);
-        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000), ...(init?.signal ? [init.signal] : [])]);
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(this.config.clientTimeoutMs), ...(init?.signal ? [init.signal] : [])]);
         try {
           const response = await fetch(input, { ...init, signal, redirect: 'error' });
           if (response.headers.get('x-1agents-dispatch-rejected') === '1') {
