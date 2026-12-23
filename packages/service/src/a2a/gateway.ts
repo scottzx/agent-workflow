@@ -1115,41 +1115,6 @@ const ticketProposalDecideSchema = z.object({
   expectedRound: z.number().int().min(0).optional(),
 }).strict();
 
-const GATEWAY_TICKET_OPTIONAL_PROPERTY_SCHEMA: Record<string, Record<string, unknown>> = {
-  clientRequestId: { type: 'string', maxLength: 512 },
-  guidanceMessageId: { type: 'string', maxLength: 512 },
-  forceResubmit: { type: 'boolean' },
-  questions: {
-    type: 'array', maxItems: 20,
-    items: {
-      type: 'object', additionalProperties: false,
-      properties: { id: { type: 'string' }, answer: { type: 'string', maxLength: 8000 } },
-      required: ['id', 'answer'] as string[],
-    },
-  },
-};
-
-/** Manifest overlay: optional P1-6 gateway fields on executor ticket RPCs (stripped before execution parsers). */
-function gatewayTicketMethods(): typeof TICKET_METHODS {
-  const optionalNames = new Set(['ticket_submit']);
-  const out = { ...TICKET_METHODS };
-  for (const name of Object.keys(out) as (keyof typeof TICKET_METHODS)[]) {
-    if (!optionalNames.has(name)) continue;
-    const entry = out[name];
-    const parameters = entry.parameters as { type?: string; properties?: Record<string, unknown> };
-    if (!parameters || parameters.type !== 'object') continue;
-    out[name] = {
-      ...entry,
-      parameters: {
-        ...parameters,
-        properties: { ...(parameters.properties ?? {}), ...GATEWAY_TICKET_OPTIONAL_PROPERTY_SCHEMA },
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      } as any,
-    };
-  }
-  return out;
-}
-
 const EXECUTION_METHODS = attachMethodReturns({
   ...TARGET_METHODS,
   ...DISCOVERY_METHODS,
@@ -1183,10 +1148,7 @@ const EXECUTION_METHODS = attachMethodReturns({
   case_route_propose: { description: 'Propose a route.', parameters: caseMethodParameters(caseRouteProposeSchema), returns: CASE_RETURNS.case_route_propose },
   case_route_decide: { description: 'Coach route decision; people use the workbench.', parameters: caseMethodParameters(caseRouteDecideSchema), returns: CASE_RETURNS.case_route_decide },
   ticket_proposal_decide: { description: '教练：coordinator MCP/DSH 的 ticket_proposal 兼容别名；decidedBy 必须是 coach，可用 expectedAttemptId/expectedRound 做乐观锁；person 身份只能走工作台页面。', parameters: z.toJSONSchema(ticketProposalDecideSchema) },
-  ...gatewayTicketMethods(),
-  ticket_submission_get: { description: '只读 ticket submission 投影（revision/history、reviewer 绑定、session_asserted）。', parameters: z.toJSONSchema(ticketSubmissionGetSchema) },
-  reviewer_session_bind: { description: '绑定 reviewer 会话；仅 job origin 或其 parent origin。', parameters: z.toJSONSchema(reviewerSessionBindSchema) },
-  reviewer_session_get: { description: '只读 reviewer 绑定。', parameters: z.toJSONSchema(reviewerSessionGetSchema) },
+  ...TICKET_METHODS,
   ...HANDOFF_METHODS,
 });
 
@@ -3385,16 +3347,17 @@ export class RemoteAgentGateway {
     catch { return; }
     this.fanoutSubscribers({
       originSessionId, jobId, caseId: view.caseId, purpose: view.purpose, targetId: view.targetId, title: view.title,
-      event: 'submission_update', eventKey: submissionFanoutEventKey(jobId, record.revision),
+      event: 'progress', eventKey: submissionFanoutEventKey(jobId, record.revision),
       status: `ticket_submission:r${record.revision}`,
       summary: `任务单提交 revision ${record.revision}（round ${record.ticketRound}）`,
+      submissionUpdate: { revision: record.revision, submissionId: record.submissionId, event: record.event, ticketRound: record.ticketRound },
     });
   }
   /**
    * Gateway wrapper around execution `ticket_*`: strips gateway-only params, records submission revisions,
    * and fans out `submission_update` subscriber notices (ticket nudges stay off the subscription channel).
    */
-  private invokeGatewayTicketMethod(method: string, params: unknown): Ticket {
+  private invokeGatewayTicketMethod(method: string, params: unknown): Ticket & { submission?: TicketSubmissionRecord } {
     const { executionParams, gateway } = splitGatewayTicketParams(params);
     if (method === 'ticket_submit') {
       const jobId = typeof executionParams.jobId === 'string' ? executionParams.jobId : '';
@@ -3413,12 +3376,13 @@ export class RemoteAgentGateway {
         ledger, gateway, attemptId: view.currentAttemptId, sessionId, stepId, ticket,
         pendingItemIds: snap.pendingItemIds, unsettledMustIds: snap.unsettledMustIds,
       });
-      if (prepared.replay) return this.ledger.ticket(origin, jobId);
+      if (prepared.replay) return { ...this.ledger.ticket(origin, jobId), submission: prepared.replay };
       const ticketAfter = invokeTicket(this.ledger, method, executionParams, { rejectPersonRpc: true });
       if (prepared.record) {
         commitTicketSubmissionRecord(ledger, prepared.record);
         this.save();
         this.fanoutTicketSubmissionUpdate(origin, jobId, prepared.record);
+        return { ...ticketAfter, submission: prepared.record };
       }
       return ticketAfter;
     }
@@ -3428,6 +3392,7 @@ export class RemoteAgentGateway {
     originSessionId: string; jobId?: string; caseId?: string; purpose?: string; targetId?: string;
     event: SubscriberNotice['event']; eventKey: string; status: string; title?: string; summary?: string;
     artifacts?: SubscriberNotice['artifacts']; handoff?: SubscriberNotice['handoff']; processRequest?: SubscriberNotice['processRequest'];
+    submissionUpdate?: SubscriberNotice['submissionUpdate'];
     error?: SubscriberNotice['error'];
     /** P0.5: names the task that opened the request when this copy is an ancestor bubble-up. */
     sourceJobId?: string;
@@ -3473,6 +3438,7 @@ export class RemoteAgentGateway {
           ...(input.handoff ? { handoff: input.handoff } : {}),
           ...(input.processRequest ? { processRequest: input.processRequest } : {}),
           ...(input.sourceJobId ? { sourceJobId: input.sourceJobId } : {}),
+          ...(input.submissionUpdate ? { submissionUpdate: input.submissionUpdate } : {}),
           ...(input.error ? { error: input.error } : {}),
         };
         this.sessions.enqueueTarget({

@@ -517,6 +517,27 @@ export class SqliteGatewayStorage implements GatewayStorage {
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) sessionOptionPreferences = parsed as Record<string, unknown>;
       } catch { /* ignore malformed metadata */ }
     }
+    const gatewayExtraRaw = getMeta(this.db, 'gateway_extra');
+    let gatewayExtra: Record<string, unknown> | undefined;
+    if (gatewayExtraRaw) {
+      try {
+        const parsed = JSON.parse(gatewayExtraRaw);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) gatewayExtra = parsed as Record<string, unknown>;
+      } catch { /* ignore malformed metadata */ }
+    }
+    const parseRecordMeta = (key: string): Record<string, unknown> | undefined => {
+      const raw = getMeta(this.db, key) ?? (gatewayExtra && typeof gatewayExtra[key] === 'string'
+        ? gatewayExtra[key] as string : undefined);
+      if (!raw) return undefined;
+      if (typeof raw === 'object') return raw as Record<string, unknown>;
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
+      } catch { /* ignore malformed metadata */ }
+      return undefined;
+    };
+    const ticketSubmissions = parseRecordMeta('ticket_submissions');
+    const reviewerSessionBindings = parseRecordMeta('reviewer_session_bindings');
     return {
       version: version === 1 ? 1 : 2,
       jobs: this.readHotArray('a2a_jobs'),
@@ -533,6 +554,8 @@ export class SqliteGatewayStorage implements GatewayStorage {
       taskHealth: this.readAllMap('task_health').state,
       sessionAliases: this.readAllMap('session_aliases'),
       ...(sessionOptionPreferences ? { sessionOptionPreferences } : {}),
+      ...(ticketSubmissions ? { ticketSubmissions } : {}),
+      ...(reviewerSessionBindings ? { reviewerSessionBindings } : {}),
     };
   }
 
@@ -674,6 +697,8 @@ export class SqliteGatewayStorage implements GatewayStorage {
       for (const item of pendingFingerprints) item.apply();
       if (state.pptDeliveries?.version !== undefined) setMeta(this.db, 'ppt_deliveries_version', String(state.pptDeliveries.version));
       if (state.sessionOptionPreferences !== undefined) setMeta(this.db, 'session_option_preferences', JSON.stringify(state.sessionOptionPreferences));
+      if (state.ticketSubmissions !== undefined) setMeta(this.db, 'ticket_submissions', JSON.stringify(state.ticketSubmissions));
+      if (state.reviewerSessionBindings !== undefined) setMeta(this.db, 'reviewer_session_bindings', JSON.stringify(state.reviewerSessionBindings));
       setMeta(this.db, 'gateway_version', String(state.version));
       this.markLiveWrites();
     }));

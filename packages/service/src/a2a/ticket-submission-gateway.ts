@@ -44,6 +44,8 @@ export interface TicketSubmissionRecord {
   stepId?: string;
   ticketRound: number;
   ticketStatus: TicketStatus;
+  /** `ticket.submitted` for the first submission revision, `ticket.resubmitted` for every later revision. */
+  event: 'ticket.submitted' | 'ticket.resubmitted';
   submittedAt: string;
   /** Explicit snapshot after submit; never silent-clear pending work in projection. */
   pendingItemIds: string[];
@@ -174,9 +176,8 @@ export function prepareTicketSubmissionRecord(input: {
   if (input.gateway.clientRequestId) {
     const prior = input.ledger.byClientRequestId[input.gateway.clientRequestId];
     if (prior) {
-      if (prior.requestDigest !== requestDigest) {
-        throw new TicketSubmissionError('conflict', '同 clientRequestId 已用于不同提交载荷，返回原 submission', prior);
-      }
+      // §8.1: clientRequestId idempotency wins over digest/forceResubmit. Even when the payload differs,
+      // the ORIGINAL submission is returned (no new revision, no error).
       return { replay: prior };
     }
   }
@@ -198,6 +199,7 @@ export function prepareTicketSubmissionRecord(input: {
     ...(input.gateway.guidanceMessageId ? { guidanceMessageId: input.gateway.guidanceMessageId } : {}),
     ticketRound: input.ticket.round,
     ticketStatus: input.ticket.status,
+    event: revision > 1 ? 'ticket.resubmitted' : 'ticket.submitted',
     submittedAt: new Date().toISOString(),
     pendingItemIds: [...input.pendingItemIds],
     unsettledMustIds: [...input.unsettledMustIds],

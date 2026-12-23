@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 
 const id = z.string().trim().min(1).max(512);
-export const subscriptionEventSchema = z.enum(['terminal', 'handoff', 'progress', 'process_request', 'submission_update']);
+export const subscriptionEventSchema = z.enum(['terminal', 'handoff', 'progress', 'process_request']);
 export const subscriptionRoleSchema = z.enum(['coordinator', 'downstream', 'observer']);
 export const subscriptionModeSchema = z.enum(['queue', 'steer']);
 export type SubscriptionEvent = z.infer<typeof subscriptionEventSchema>;
@@ -44,7 +44,7 @@ export const notifySubscriptionInputSchema = z.object({
   caseId: id.optional(),
   target: notifyTargetSchema,
   role: subscriptionRoleSchema,
-  events: z.array(subscriptionEventSchema).min(1).max(5).optional(),
+  events: z.array(subscriptionEventSchema).min(1).max(4).optional(),
   mode: subscriptionModeSchema.optional(),
   filter: subscriptionFilterSchema.optional(),
   /** Also deliver to the owner session bound to `originSessionId` (default skips it). */
@@ -64,7 +64,7 @@ export const notificationSubscriptionSchema = z.object({
   caseId: id.optional(),
   target: notifyTargetSchema,
   role: subscriptionRoleSchema,
-  events: z.array(subscriptionEventSchema).min(1).max(5),
+  events: z.array(subscriptionEventSchema).min(1).max(4),
   mode: subscriptionModeSchema,
   filter: subscriptionFilterSchema.optional(),
   includeOwner: z.boolean().optional(),
@@ -79,7 +79,7 @@ export const notificationSubscribeSchema = z.object({
   caseId: id.optional(),
   target: notifyTargetSchema,
   role: subscriptionRoleSchema,
-  events: z.array(subscriptionEventSchema).min(1).max(5).optional(),
+  events: z.array(subscriptionEventSchema).min(1).max(4).optional(),
   mode: subscriptionModeSchema.optional(),
   filter: subscriptionFilterSchema.optional(),
   /** Also deliver to the owner session bound to `originSessionId` (default skips it). */

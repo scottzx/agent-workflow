@@ -247,20 +247,6 @@ const ticket = object({
     ['round', 'by', 'action'])),
 }, ['schemaVersion', 'roleId', 'caseId', 'status', 'round', 'items', 'proposals', 'history']);
 
-const ticketSubmissionRecord = object({
-  revision: num, submissionId: str, requestDigest: str, clientRequestId: str, guidanceMessageId: str,
-  source: { type: 'string', enum: ['worker'] },
-  userGuidanceProvenance: { type: 'string', enum: ['session_asserted'] },
-  attemptId: str, sessionId: str, stepId: str, ticketRound: num, ticketStatus: ticketStatus, submittedAt: str,
-  pendingItemIds: array(str), unsettledMustIds: array(str),
-}, ['revision', 'submissionId', 'requestDigest', 'source', 'userGuidanceProvenance', 'attemptId', 'ticketRound', 'ticketStatus', 'submittedAt', 'pendingItemIds', 'unsettledMustIds']);
-
-const ticketSubmissionProjection = object({
-  originSessionId: str, jobId: str, latest: ticketSubmissionRecord, history: array(ticketSubmissionRecord),
-  reviewerSessionId: str, reviewerHost: str,
-  userGuidanceProvenance: { type: 'string', enum: ['session_asserted'] },
-}, ['originSessionId', 'jobId', 'history', 'userGuidanceProvenance']);
-
 const sessionBinding = object({ originSessionId: str, host: str, sessionId: str, createdAt: str },
   ['originSessionId', 'host', 'sessionId', 'createdAt']);
 
@@ -532,16 +518,6 @@ const CORE_METHOD_RETURNS: Record<string, JsonSchema> = {
   ticket_proposal_decide: ticket,
   ticket_close: ticket,
   ticket_reopen: ticket,
-  ticket_submission_get: ticketSubmissionProjection,
-  reviewer_session_bind: object({
-    originSessionId: str, jobId: str, reviewerHost: str, reviewerSessionId: str,
-    boundByOriginSessionId: str, boundAt: str,
-  }, ['originSessionId', 'jobId', 'reviewerHost', 'reviewerSessionId', 'boundByOriginSessionId', 'boundAt']),
-  reviewer_session_get: object({
-    originSessionId: str, jobId: str, bound: bool,
-    binding: object({ reviewerHost: str, reviewerSessionId: str, boundByOriginSessionId: str, boundAt: str },
-      ['reviewerHost', 'reviewerSessionId', 'boundByOriginSessionId', 'boundAt']),
-  }, ['originSessionId', 'jobId', 'bound']),
 };
 export const METHOD_RETURNS: Record<string, JsonSchema> = Object.fromEntries(
   Object.entries(CORE_METHOD_RETURNS).map(([name, schema]) => [name, openTopLevel(schema)]));
@@ -565,7 +541,6 @@ const TICKET_METHOD_RETURNS: Record<string, JsonSchema> = {
   ticket_proposal_decide: ticket,
   ticket_close: ticket,
   ticket_reopen: ticket,
-  ticket_submission_get: ticketSubmissionProjection,
 };
 export const TICKET_RETURNS: Record<string, JsonSchema> = Object.fromEntries(
   Object.entries(TICKET_METHOD_RETURNS).map(([name, schema]) => [name, openTopLevel(schema)]));

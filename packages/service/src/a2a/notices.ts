@@ -343,7 +343,7 @@ export function formatProcessRequestNotice(notice: ProcessRequestNotice): string
 }
 
 export type SubscriberRole = 'coordinator' | 'downstream' | 'observer';
-export type SubscriberEventName = 'terminal' | 'handoff' | 'progress' | 'process_request' | 'process_request_resolved' | 'submission_update';
+export type SubscriberEventName = 'terminal' | 'handoff' | 'progress' | 'process_request' | 'process_request_resolved';
 
 /** Read-only fan-out. It does not replace the owner's approval or the owner's ack. */
 export interface SubscriberNotice {
@@ -363,6 +363,15 @@ export interface SubscriberNotice {
   sourceJobId?: string;
   /** The whitelisted failure facts of a failed task. Absent for a task that did not fail. */
   error?: SafeErrorSummary;
+  /**
+   * P1-6: business semantic label on a `progress` subscriber event. `submission_update` is NOT a separate
+   * event literal: the gateway publishes each ticket submission revision with this tag and a per-revision
+   * eventKey, so subscriberMessageId/noticeId dedupe per revision (ticket nudges stay off this channel).
+   */
+  submissionUpdate?: {
+    revision: number; submissionId: string;
+    event: 'ticket.submitted' | 'ticket.resubmitted'; ticketRound: number;
+  };
 }
 
 const roleLabels: Record<SubscriberRole, string> = {
@@ -376,7 +385,6 @@ const eventLabels: Record<SubscriberEventName, string> = {
   progress: '进度',
   process_request: '过程请求',
   process_request_resolved: '过程请求已决',
-  submission_update: '任务单提交',
 };
 
 function oneLine(text: string): string {
@@ -387,7 +395,8 @@ function oneLine(text: string): string {
 export function formatSubscriberNoticeSummary(notice: SubscriberNotice): string {
   const where = notice.caseId ? `case ${notice.caseId}` : notice.jobId ? `job ${notice.jobId}` : notice.originSessionId;
   const failure = subscriberFailure(notice);
-  const line = oneLine(`A2A订阅 · ${roleLabels[notice.role]} · ${eventLabels[notice.event]} · ${notice.status} · ${where}${failure ? ` · ${failure.category}` : ''}`);
+  const semantic = notice.submissionUpdate ? ` · 任务单提交 r${notice.submissionUpdate.revision}` : '';
+  const line = oneLine(`A2A订阅 · ${roleLabels[notice.role]} · ${eventLabels[notice.event]}${semantic} · ${notice.status} · ${where}${failure ? ` · ${failure.category}` : ''}`);
   return line.length <= 120 ? line : `${line.slice(0, 119)}…`;
 }
 
@@ -418,6 +427,9 @@ export function formatSubscriberNotice(notice: SubscriberNotice): string {
     '这是只读订阅通知，不替代主归属会话的审批或主 ack。',
     ...(notice.title ? [`任务：${oneLine(notice.title).slice(0, 200)}`] : []),
     `状态：${oneLine(notice.status).slice(0, 80) || 'unknown'}`,
+    ...(notice.submissionUpdate
+      ? [`任务单提交（submission_update）：revision ${notice.submissionUpdate.revision} · ${notice.submissionUpdate.event} · submission ${notice.submissionUpdate.submissionId} · round ${notice.submissionUpdate.ticketRound}`]
+      : []),
     ...(failure ? [failureSummary(failure)] : []),
     ...(notice.caseId ? [`caseId：${notice.caseId}`] : []),
     ...(notice.jobId ? [`jobId：${notice.jobId}`] : []),
