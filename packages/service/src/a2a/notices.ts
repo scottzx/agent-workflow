@@ -120,6 +120,12 @@ function failureSummary(error: SafeErrorSummary): string {
   return Buffer.byteLength(line) > 1024 ? `${line.slice(0, 1000)}…` : line;
 }
 
+/** Attempt-failed bodies embed `readableErrorDigest`; terminal bodies may also lead with it. */
+export function noticeFailureSummaryRedundant(notice: RemoteAgentNotice, body: string): boolean {
+  if (notice.attemptFailure) return true;
+  return body.trimStart().startsWith('失败摘要：');
+}
+
 /** Stable step/job facts for attempt-failed notices (same on update and reconcile paths). */
 export function buildAttemptFailureContext(
   view: { executionStatus: string; steps?: readonly StepRecord[]; currentStepId?: string },
@@ -257,7 +263,7 @@ export function formatNotice(notice: RemoteAgentNotice): string {
       : `[A2A任务通知] ${labels[notice.state] ?? notice.state}`,
     ...(notice.title ? [notice.title] : []), '',
     // The failure cause leads the body: a half-written answer must not hide it.
-    ...(failure ? [failureSummary(failure), ''] : []),
+    ...(failure && !noticeFailureSummaryRedundant(notice, text) ? [failureSummary(failure), ''] : []),
     body,
     ...(links.length ? ['', '产物链接：', ...links] : []),
     // An atomic task leads with the gate verdict; the next steps appear ONLY when the gate passed.
