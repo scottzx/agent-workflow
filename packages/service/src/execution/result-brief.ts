@@ -1,6 +1,14 @@
 /**
  * Frozen `resultBrief` for terminal attempts: bounded human summary for owner notifications
  * and execution_get, without replacing resultSummary / resultDigest.
+ *
+ * Contract:
+ *  - The brief is a WRITE-ONCE projection of one terminal attempt. It never replaces
+ *    `resultSummary` and never changes `resultDigest` / `resultRevision`.
+ *  - `1session` is only asked for a `summarize` when the LOCAL reader is at least
+ *    {@link SUMMARIZE_MIN_SESSION_READER}. An older, missing or failing reader degrades to the
+ *    local bounded summary and records the reason in `meta.warnings` — it never throws and never
+ *    blocks the completion notice.
  */
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -9,12 +17,14 @@ import { isAbsolute, resolve } from 'node:path';
 import { safeErrorText } from '../safe-error-summary.js';
 
 export const RESULT_BRIEF_MAX_CHARS = 500;
-const SUMMARIZE_MIN_SESSION_READER = '0.12.15';
+export const SUMMARIZE_MIN_SESSION_READER = '0.12.15';
 const TEXT_ARTIFACT_MAX_BYTES = 256 * 1024;
 const SESSION_READER_EXEC_TIMEOUT_MS = 8_000;
+const VERSION_PROBE_TIMEOUT_MS = 2_000;
+const VERSION_CACHE_TTL_MS = 10 * 60_000;
 
 export interface ResultBriefMeta {
-  source: 'summarize' | 'digest' | 'trajectory_brief' | 'fallback';
+  source: 'summarize' | 'fallback';
   sessionReaderVersion?: string;
   textArtifactPaths?: string[];
   warnings?: string[];
@@ -54,23 +64,39 @@ export function semverAtLeast(version: string, minimum: string): boolean {
   return true;
 }
 
-export function resolveSessionReaderVersion(executable: string | undefined): string | undefined {
-  if (!executable?.trim()) return undefined;
-  const exe = executable.trim();
-  try {
-    const stdout = execFileSync(exe, ['--version'], { timeout: 2_000, encoding: 'utf8' }).trim();
-    const fromLine = /(\d+\.\d+\.\d+)/.exec(stdout)?.[1];
-    if (fromLine) return fromLine;
-  } catch { /* fall through to package.json */ }
-  try {
-    const pkg = resolve(exe.replace(/\/$/, ''), '..', 'package.json');
-    const raw = JSON.parse(readFileSync(pkg, 'utf8')) as { version?: string };
-    return typeof raw.version === 'string' ? raw.version : undefined;
-  } catch { return undefined; }
-}
-
+/** Only a reader at (or above) the floor may produce a `summarize` brief. */
 export function summarizeCapable(version: string | undefined): boolean {
   return Boolean(version && semverAtLeast(version, SUMMARIZE_MIN_SESSION_READER));
+}
+
+/** One probe per executable per TTL: the gateway must not spawn a process per poll. */
+const versionCache = new Map<string, { version?: string; at: number }>();
+
+export function resolveSessionReaderVersion(executable: string | undefined, current = Date.now()): string | undefined {
+  if (!executable?.trim()) return undefined;
+  const exe = executable.trim();
+  const cached = versionCache.get(exe);
+  if (cached && current - cached.at < VERSION_CACHE_TTL_MS) return cached.version;
+  let version: string | undefined;
+  try {
+    const stdout = execFileSync(exe, ['--version'], { timeout: VERSION_PROBE_TIMEOUT_MS, encoding: 'utf8' }).trim();
+    version = /(\d+\.\d+\.\d+)/.exec(stdout)?.[1];
+  } catch { /* the reader may be missing or may not answer --version */ }
+  if (!version) {
+    try {
+      const pkg = resolve(exe.replace(/\/$/, ''), '..', 'package.json');
+      const raw = JSON.parse(readFileSync(pkg, 'utf8')) as { version?: string };
+      version = typeof raw.version === 'string' ? raw.version : undefined;
+    } catch { version = undefined; }
+  }
+  versionCache.set(exe, { version, at: current });
+  return version;
+}
+
+/** Test seam: forget the cached probe so a test can re-probe a fake reader. */
+export function resetSessionReaderVersionCache(executable?: string): void {
+  if (executable) versionCache.delete(executable);
+  else versionCache.clear();
 }
 
 const sentenceEnd = /[。！？.!?…]\s*/gu;
@@ -80,14 +106,17 @@ export function boundedSentenceSummary(text: string, maxChars = RESULT_BRIEF_MAX
   const cleaned = safeErrorText(text, 64 * 1024);
   if (!cleaned) return '';
   if (cleaned.length <= maxChars) return cleaned;
-  const slice = cleaned.slice(0, maxChars);
+  const slice = cleaned.slice(0, maxChars - 1);
   let lastEnd = -1;
   for (const match of slice.matchAll(sentenceEnd)) {
     const idx = match.index ?? -1;
     if (idx >= Math.floor(maxChars * 0.4)) lastEnd = idx + match[0].length;
   }
-  const cut = lastEnd > 0 ? slice.slice(0, lastEnd).trimEnd() : slice.trimEnd();
-  return cut.endsWith('…') ? cut : `${cut}…`;
+  const cut = lastEnd > 0 && lastEnd <= maxChars - 1
+    ? slice.slice(0, lastEnd).trimEnd()
+    : slice.trimEnd();
+  const bounded = cut.endsWith('…') ? cut : `${cut}…`;
+  return bounded.length <= maxChars ? bounded : `${bounded.slice(0, maxChars - 1)}…`;
 }
 
 function isTextMediaType(mediaType: unknown): boolean {
@@ -95,10 +124,13 @@ function isTextMediaType(mediaType: unknown): boolean {
 }
 
 function isTextArtifactPath(path: string): boolean {
-  return /\.(md|txt|json|ya?ml|csv|log)$/i.test(path) || path.endsWith('/SUMMARY') || path.includes('manifest');
+  return /\.(md|txt|json|ya?ml|csv|log)$/i.test(path) || /summary|final|report/i.test(path);
 }
 
-/** Collect deterministic text paths from host artifacts (order stable). */
+/**
+ * Collect the deterministic text-artifact paths of one attempt. Order is stable (host order first,
+ * then the structured reference), duplicates collapse, and a binary artifact is never included.
+ */
 export function collectTextArtifactPaths(input: {
   resultArtifacts?: unknown[];
   structuredResultRef?: unknown;
@@ -130,7 +162,7 @@ function readBoundedTextFile(cwd: string | undefined, relOrAbs: string, budget: 
   if (budget.remaining <= 0) return '';
   const base = cwd ? resolve(cwd) : process.cwd();
   const target = isAbsolute(relOrAbs) ? resolve(relOrAbs) : resolve(base, relOrAbs);
-  if (!target.startsWith(base) && cwd) return '';
+  if (cwd && !target.startsWith(base)) return '';
   try {
     const stat = statSync(target);
     if (!stat.isFile() || stat.size > budget.remaining) return '';
@@ -140,55 +172,36 @@ function readBoundedTextFile(cwd: string | undefined, relOrAbs: string, budget: 
   } catch { return ''; }
 }
 
-function runSessionReaderText(executable: string, args: string[]): string | undefined {
+function runSessionReaderText(executable: string, args: string[]): { text?: string; reason?: string } {
   try {
     const lower = executable.toLowerCase();
     const isScript = lower.endsWith('.js') || lower.endsWith('.mjs') || lower.endsWith('.cjs');
     const stdout = execFileSync(isScript ? process.execPath : executable,
       isScript ? [executable, ...args] : args,
       { encoding: 'utf8', timeout: SESSION_READER_EXEC_TIMEOUT_MS, maxBuffer: 512 * 1024 });
-    return stdout.trim() || undefined;
-  } catch { return undefined; }
+    return { text: stdout.trim() || undefined };
+  } catch { return { reason: 'summarize_failed' }; }
 }
 
-function summarizeViaSessionReader(executable: string, sessionId: string, version: string): { text?: string; source: ResultBriefMeta['source']; warnings?: string[] } {
-  const warnings: string[] = [];
-  if (summarizeCapable(version)) {
-    const digestJson = runSessionReaderText(executable, ['digest', sessionId, '--focus', 'full', '--json']);
-    if (digestJson) {
-      try {
-        const parsed = JSON.parse(digestJson) as { digest?: string; narrative?: string; summary?: string };
-        const text = typeof parsed.digest === 'string' ? parsed.digest
-          : typeof parsed.narrative === 'string' ? parsed.narrative
-            : typeof parsed.summary === 'string' ? parsed.summary : undefined;
-        if (text?.trim()) return { text: text.trim(), source: 'summarize' };
-      } catch { warnings.push('summarize_invalid_json'); }
-    } else {
-      warnings.push('summarize_failed');
-    }
-  } else {
-    warnings.push(`session_reader_below_${SUMMARIZE_MIN_SESSION_READER}`);
-  }
-  const trajectoryJson = runSessionReaderText(executable, ['trajectory', sessionId, '--view', 'brief', '--no-index', '--json']);
-  if (trajectoryJson) {
-    try {
-      const parsed = JSON.parse(trajectoryJson) as { markdown?: string };
-      if (typeof parsed.markdown === 'string' && parsed.markdown.trim()) {
-        return { text: parsed.markdown.trim(), source: 'trajectory_brief', warnings };
-      }
-    } catch { warnings.push('trajectory_invalid_json'); }
-  }
-  const digestOnly = runSessionReaderText(executable, ['digest', sessionId, '--focus', 'review', '--json']);
-  if (digestOnly) {
-    try {
-      const parsed = JSON.parse(digestOnly) as { digest?: string };
-      if (parsed.digest?.trim()) return { text: parsed.digest.trim(), source: 'digest', warnings };
-    } catch { /* ignore */ }
-  }
-  return { source: 'fallback', warnings };
+function summarizeViaSessionReader(executable: string, sessionId: string, version: string): { text?: string; reason?: string } {
+  if (!summarizeCapable(version)) return { reason: `session_reader_below_${SUMMARIZE_MIN_SESSION_READER}` };
+  const raw = runSessionReaderText(executable, ['summarize', sessionId, '--json']);
+  if (!raw.text) return { reason: raw.reason ?? 'summarize_failed' };
+  try {
+    const parsed = JSON.parse(raw.text) as { brief?: string; summary?: string; text?: string; narrative?: string; markdown?: string };
+    const text = [parsed.brief, parsed.summary, parsed.text, parsed.narrative, parsed.markdown]
+      .find(value => typeof value === 'string' && value.trim());
+    return text ? { text: text.trim() } : { reason: 'summarize_empty' };
+  } catch { return { reason: 'summarize_invalid_json' }; }
 }
 
-/** Generate one freeze-ready brief (never throws; records warnings in meta). */
+/**
+ * Generate one freeze-ready brief (never throws; records the reason in `meta.warnings`).
+ *
+ * Precedence: `1session summarize` (only on a capable reader) → the attempt's text artifacts →
+ * the bounded `resultSummary`. Every text artifact is read, so a multi-artifact attempt is never
+ * silently dropped; unreadable paths become observable warnings instead of noise.
+ */
 export function generateResultBrief(input: ResultBriefInput): ResultBriefOutput {
   const now = input.now?.() ?? new Date().toISOString();
   const executable = input.sessionReaderExecutable ?? '1session';
@@ -197,25 +210,28 @@ export function generateResultBrief(input: ResultBriefInput): ResultBriefOutput 
   const paths = collectTextArtifactPaths(input);
   const budget = { remaining: TEXT_ARTIFACT_MAX_BYTES };
   const artifactTexts: string[] = [];
+  const seenDigests = new Set<string>();
   for (const path of paths) {
     const chunk = readBoundedTextFile(input.cwd, path, budget);
-    if (chunk) artifactTexts.push(chunk);
-    else if (path) warnings.push(`artifact_unreadable:${path}`);
+    if (!chunk) { warnings.push(`artifact_unreadable:${path}`); continue; }
+    const digest = createHash('sha256').update(chunk).digest('hex');
+    if (seenDigests.has(digest)) { warnings.push(`artifact_duplicate:${path}`); continue; }
+    seenDigests.add(digest);
+    artifactTexts.push(chunk);
   }
+  if (paths.length > 1) warnings.push(`multi_text_artifacts:${paths.length}`);
   const combinedArtifacts = artifactTexts.join('\n\n---\n\n');
   let text: string | undefined;
   let source: ResultBriefMeta['source'] = 'fallback';
   if (input.sessionId?.trim() && /^[\w:.-]+$/.test(input.sessionId.trim())) {
     const fromReader = summarizeViaSessionReader(executable, input.sessionId.trim(), version ?? '0.0.0');
-    if (fromReader.warnings?.length) warnings.push(...fromReader.warnings);
-    if (fromReader.text) {
-      text = fromReader.text;
-      source = fromReader.source;
-    }
+    if (fromReader.reason) warnings.push(fromReader.reason);
+    if (fromReader.text) { text = fromReader.text; source = 'summarize'; }
+  } else if (input.sessionId?.trim()) {
+    warnings.push('unsafe_session_id');
   }
   if (!text && combinedArtifacts.trim()) {
     text = combinedArtifacts;
-    source = 'fallback';
     warnings.push('brief_from_text_artifacts');
   }
   if (!text) text = input.resultSummary ?? '';
@@ -241,4 +257,3 @@ export function generateResultBrief(input: ResultBriefInput): ResultBriefOutput 
 export function resultBriefIdentity(brief: string, meta: ResultBriefMeta): string {
   return createHash('sha256').update(JSON.stringify([brief, meta.source, meta.frozenAt])).digest('hex');
 }
-
