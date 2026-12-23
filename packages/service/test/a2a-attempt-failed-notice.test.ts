@@ -11,7 +11,7 @@ import test from 'node:test';
 import { Task } from '@a2a-js/sdk';
 import { JobLedger } from '../src/execution/ledger.js';
 import { RemoteAgentGateway } from '../src/a2a/gateway.js';
-import { attemptFailureNoticeResult, formatNotice, formatNoticeSummary } from '../src/a2a/notices.js';
+import { attemptFailureNoticeResult, formatNotice, formatNoticeSummary, noticeFailureSummaryRedundant } from '../src/a2a/notices.js';
 import { readableErrorDigest, safeErrorSummary } from '../src/safe-error-summary.js';
 import { advanceStepJob, prepareStepWorkflow, type StepDriverAdapter, type StepRoleTurnResult } from '../src/execution/step-driver.js';
 import type { StepWorkflow } from '../src/rsi/engine.js';
@@ -65,6 +65,7 @@ type GwInternals = {
   update: (job: unknown, task: Task) => void;
   emitStepJobTerminalNoticeIfReady: (origin: string, jobId: string) => void;
   emitAttemptFailedNoticeForLedgerJob: (origin: string, jobId: string) => void;
+  emitAttemptFailedNoticeForAttempt: (origin: string, jobId: string, attemptId: string, task?: Task) => void;
 };
 
 test('readable error digest uses whitelisted code/detailCode/category only', () => {
@@ -219,4 +220,66 @@ test('bound owner receives collapsed attempt-failed summary', async t => {
     failure: safeErrorSummary(FIXTURE.structuredError),
   });
   assert.match(body, /非整单终态失败/);
+});
+
+test('reconcile scan does not backfill attempt-failed for a stale failed attempt after continue', async t => {
+  const { gateway } = gatewayFixture(t);
+  await gateway.reconcile();
+  const anyGw = gateway as unknown as GwInternals;
+  const ledger = gateway.ledger;
+  const { jobId, attemptId: firstAttemptId } = seedStepJob(ledger);
+  ledger.markDispatching(firstAttemptId);
+  ledger.knownNotSubmitted(firstAttemptId, { executionStatus: 'failed', diagnostic: FIXTURE.dispatchDiagnostic });
+  ledger.transitionJobStep(ORIGIN, jobId, 's1', { type: 'session_lost', role: 'executor', detail: 'ACP execution failed.' });
+  anyGw.emitAttemptFailedNoticeForLedgerJob(ORIGIN, jobId);
+  assert.equal(anyGw.state.notices.length, 1);
+  assert.equal(anyGw.state.notices[0]!.notice.noticeId, attemptFailedNoticeId(gateway, jobId, firstAttemptId));
+
+  const continued = ledger.prepare({
+    originSessionId: ORIGIN, jobId, targetSnapshot: { targetId: 'host:host' },
+    input: { prompt: 'retry step' }, operation: 'continue',
+  });
+  const secondAttemptId = continued.attempt.attemptId;
+  ledger.markDispatching(secondAttemptId);
+  ledger.accept(secondAttemptId, { provider: 'a2a', remote: 'host', taskId: 'task-retry', contextId: 'ctx-retry' });
+  assert.equal(ledger.get(ORIGIN, jobId).currentAttemptId, secondAttemptId);
+  anyGw.state.notices.length = 0;
+
+  anyGw.emitAttemptFailedNoticeForLedgerJob(ORIGIN, jobId);
+  assert.equal(anyGw.state.notices.length, 0);
+  assert.equal(anyGw.emitAttemptFailedNoticeForAttempt(ORIGIN, jobId, firstAttemptId, undefined), undefined);
+});
+
+test('current failed attempt emits exactly one attempt-failed notice and reconcile is idempotent', async t => {
+  const { gateway } = gatewayFixture(t);
+  const anyGw = gateway as unknown as GwInternals;
+  const ledger = gateway.ledger;
+  const { jobId, attemptId } = seedStepJob(ledger);
+  ledger.markDispatching(attemptId);
+  ledger.knownNotSubmitted(attemptId, { executionStatus: 'failed', diagnostic: FIXTURE.dispatchDiagnostic });
+  ledger.transitionJobStep(ORIGIN, jobId, 's1', { type: 'session_lost', role: 'executor', detail: 'ACP execution failed.' });
+
+  anyGw.emitAttemptFailedNoticeForLedgerJob(ORIGIN, jobId);
+  assert.equal(anyGw.state.notices.length, 1);
+  anyGw.emitAttemptFailedNoticeForLedgerJob(ORIGIN, jobId);
+  assert.equal(anyGw.state.notices.length, 1);
+});
+
+test('formatNotice renders attempt-failed failure digest only once', () => {
+  const failure = safeErrorSummary(FIXTURE.structuredError);
+  assert.ok(failure);
+  const result = attemptFailureNoticeResult({
+    jobId: 'job-1', attemptId: 'att-1', jobExecutionStatus: 'input_required',
+    stepId: 's1', stepStatus: 'blocked', blockedReason: 'session_lost', failure,
+  });
+  const notice = {
+    noticeId: 'n1', originSessionId: ORIGIN, remote: 'host', taskId: 't', contextId: 'c', cwd: '/tmp',
+    state: 'TASK_STATE_FAILED', result, error: failure,
+    attemptFailure: { jobId: 'job-1', attemptId: 'att-1', jobExecutionStatus: 'input_required', stepId: 's1', stepStatus: 'blocked', blockedReason: 'session_lost' },
+    createdAt: new Date().toISOString(),
+  } as Parameters<typeof formatNotice>[0];
+  assert.equal(noticeFailureSummaryRedundant(notice, result), true);
+  const formatted = formatNotice(notice);
+  assert.equal((formatted.match(/失败摘要：/g) ?? []).length, 1);
+  assert.equal((formatted.match(/失败原因：/g) ?? []).length, 0);
 });

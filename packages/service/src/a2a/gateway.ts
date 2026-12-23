@@ -6347,6 +6347,7 @@ export class RemoteAgentGateway {
     task: Task | undefined, options: { enqueue?: boolean } = {}): { notice: RemoteAgentNotice; deliveryId: string } | undefined {
     const view = this.ledgerJobEligibleForAttemptFailedNotice(originSessionId, jobId);
     if (!view) return undefined;
+    if (attemptId !== view.currentAttemptId) return undefined;
     const attempt = view.attempts.find(item => item.attemptId === attemptId);
     if (!attempt || !['failed', 'rejected'].includes(attempt.executionStatus)) return undefined;
     const noticeId = createHash('sha256').update(JSON.stringify(['attempt-failed', this.ledger.sourceId, jobId, attemptId])).digest('hex');
@@ -6398,12 +6399,11 @@ export class RemoteAgentGateway {
   private emitAttemptFailedNoticeForLedgerJob(originSessionId: string, jobId: string): void {
     const view = this.ledgerJobEligibleForAttemptFailedNotice(originSessionId, jobId);
     if (!view) return;
-    for (const attempt of view.attempts) {
-      if (!['failed', 'rejected'].includes(attempt.executionStatus)) continue;
-      const wrapper = this.state.jobs.find(item => item.ledgerJobId === jobId && item.attemptId === attempt.attemptId);
-      const task = wrapper ? Task.fromJSON(wrapper.task) : undefined;
-      this.emitAttemptFailedNoticeForAttempt(originSessionId, jobId, attempt.attemptId, task);
-    }
+    const current = view.attempts.find(item => item.attemptId === view.currentAttemptId);
+    if (!current || !['failed', 'rejected'].includes(current.executionStatus)) return;
+    const wrapper = this.state.jobs.find(item => item.ledgerJobId === jobId && item.attemptId === current.attemptId);
+    const task = wrapper ? Task.fromJSON(wrapper.task) : undefined;
+    this.emitAttemptFailedNoticeForAttempt(originSessionId, jobId, current.attemptId, task);
   }
   /**
    * Emit the integer-job terminal notice for a multi-step job EXACTLY ONCE (deterministic noticeId dedupe),
