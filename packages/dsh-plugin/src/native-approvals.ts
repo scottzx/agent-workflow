@@ -162,9 +162,7 @@ export function registerNativeApprovals(ctx: Context, client: ProcessRequestClie
   const factCache = new Map<string, CachedToolFacts>();
   // Passive observer: `approval/request` carries no argv/paths, so real tool arguments are correlated here.
   // Registered first so the approval listener stays the last registration for existing harnesses.
-  const offPreExecute = ctx.on('tools/pre-execute', async (exec: {
-    name?: unknown; arguments?: unknown; callId?: unknown; agent?: unknown;
-  }, next: () => Promise<unknown>) => {
+  const offPreExecute = ctx.on('tools/pre-execute', async (exec, next) => {
     try {
       const callId = typeof exec?.callId === 'string' && exec.callId ? exec.callId : undefined;
       const name = typeof exec?.name === 'string' ? exec.name : '';
@@ -205,7 +203,7 @@ export function registerNativeApprovals(ctx: Context, client: ProcessRequestClie
     const facts = cached?.facts;
     const toolTitle = cached?.toolTitle ?? req.toolName.slice(0, 500);
     // The call id keeps each call its own request; without one, a later identical command must not reuse an earlier answer.
-    const body = [req.callId ?? randomUUID(), req.toolName, reason];
+    const body: unknown[] = [req.callId ?? randomUUID(), req.toolName, reason];
     // Include structured facts in the idempotency hash so the same callId with different argv never collides.
     if (facts) body.push([facts.toolKind, facts.argv ?? null, facts.paths ?? null, facts.risk ?? null]);
     const requestId = `prc-${createHash('sha256').update(JSON.stringify([binding.jobId, binding.attemptId, 'permission', body])).digest('hex').slice(0, 32)}`;

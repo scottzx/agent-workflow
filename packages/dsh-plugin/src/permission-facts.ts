@@ -229,10 +229,11 @@ export function normalizeAcpToolFacts(toolCall: Pick<ToolCallUpdate, 'rawInput' 
   if (writeKind) toolKind = 'write';
   else if (networkKind) toolKind = 'network';
   else if (canonical && NATIVE_READ_SET.has(canonical)) {
+    if (!argv || !paths) return undefined;
     if (argv.some(value => value.startsWith('-'))) return undefined;
     if (!argv.every(value => paths.includes(value))) return undefined;
     toolKind = 'read';
-  } else if (canonical && READ_ONLY_SHELL_SET.has(canonical) && argv[0]?.toLowerCase() === canonical) {
+  } else if (canonical && READ_ONLY_SHELL_SET.has(canonical) && argv?.[0]?.toLowerCase() === canonical) {
     toolKind = 'read';
   } else if (kind === 'execute') toolKind = 'shell';
   else toolKind = 'unknown';
