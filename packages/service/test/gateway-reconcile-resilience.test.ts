@@ -531,7 +531,7 @@ test('S10-3: three consecutive phase timeouts degrade /health and a healthy roun
   assert.equal(job.task.status?.state, 'TASK_STATE_COMPLETED', 'the recovered pull converged the task');
 });
 
-test('5: the published manifest keeps the 258,192-byte red line', () => {
+test('5: the published manifest keeps the 257,964-byte red line', () => {
   const bytes = Buffer.byteLength(JSON.stringify(buildGatewayServiceManifest(36814)), 'utf8');
-  assert.ok(bytes <= 258_192, `manifest is ${bytes} bytes, over the 258,192-byte red line`);
+  assert.ok(bytes <= 257_964, `manifest is ${bytes} bytes, over the 257,964-byte red line`);
 });

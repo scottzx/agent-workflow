@@ -427,7 +427,7 @@ test('PR-T19: the handoff route adds zero bytes to /manifest (no new /invoke met
   const manifest = buildGatewayServiceManifest(36814);
   const bytes = Buffer.byteLength(JSON.stringify(manifest));
   assert.ok(bytes < 256 * 1024, `the manifest must stay under the 256 KiB red line, got ${bytes}`);
-  assert.ok(bytes <= 258_192, `the manifest must stay within the ticket_proposal_decide baseline red line 258192, got ${bytes}`);
+  assert.ok(bytes <= 257_964, `the manifest must stay within the ticket_proposal_decide baseline red line 257964, got ${bytes}`);
   // The route is HTTP + MCP only; nothing named "handoff" may become an RPC method.
   assert.equal(JSON.stringify(manifest).includes('session_handoff'), false,
     'the handoff packet must never be registered as an /invoke method');

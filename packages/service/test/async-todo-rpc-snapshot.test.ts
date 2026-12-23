@@ -30,8 +30,8 @@ import { testCapacity } from './capacity-fixture.js';
 const ORIGIN = 'pr-c-owner';
 const TOKEN = 'test-workbench-token';
 const HOST_TOKEN = 'test-host-token';
-const MANIFEST_BYTES = 252_176;
-const MANIFEST_LIMIT = 258_192;
+const MANIFEST_BYTES = 252_716;
+const MANIFEST_LIMIT = 257_964;
 
 // -------------------------------------------------------------------------------------------------
 // Fixtures
@@ -172,7 +172,7 @@ async function dispatchOne(f: Awaited<ReturnType<typeof fixture>>, todoId: strin
 // A36 — the private RPCs never reach the public method table
 // -------------------------------------------------------------------------------------------------
 
-test('A36: the six Todo RPCs stay private and /manifest is still exactly 252,176 bytes', async t => {
+test('A36: the six Todo RPCs stay private and /manifest is still exactly 252,716 bytes', async t => {
   const bytes = Buffer.byteLength(JSON.stringify(buildGatewayServiceManifest(36814)), 'utf8');
   assert.equal(bytes, MANIFEST_BYTES, 'PR-C adds no public method and changes no descriptor');
   assert.ok(bytes <= MANIFEST_LIMIT);

@@ -1,5 +1,6 @@
 /** Polls the gateway workbench for a question, plan or tool permission answer. The token stays in plugin config. */
 import { setTimeout as delay } from 'node:timers/promises';
+import type { PermissionRisk, PermissionToolKind } from './permission-facts.js';
 
 export interface ProcessQuestionInput {
   id: string;
@@ -32,6 +33,11 @@ export interface ProcessRequestOpenInput {
   toolDetail?: string;
   /** Marks this permission request as a sandbox bypass / privilege escalation gate (only a human may approve it). */
   escalation?: boolean;
+  /** Structured, bounded facts from a real tool call. Optional for backwards compatibility; omitted facts never widen permission. */
+  toolKind?: PermissionToolKind;
+  argv?: string[];
+  paths?: string[];
+  risk?: PermissionRisk;
 }
 export interface ProcessRequestView {
   requestId: string;
@@ -162,6 +168,23 @@ export interface ProcessRequestClient {
     asPerson?: boolean }): Promise<void>;
 }
 
+const FACT_FIELDS = ['toolKind', 'argv', 'paths', 'risk'] as const;
+
+/**
+ * A strict `processRequestCreateSchema` rejects extra fact keys with HTTP 400 and either
+ * `unrecognized_keys` details or the gateway's generic `Invalid workbench parameters` body.
+ * Only this explicit schema rejection triggers the legacy retry; 409/5xx/network errors never do.
+ */
+function isStrictFactRejection(status: number, text: string): boolean {
+  return status === 400 && /unrecognized_keys|unknown key|unknown field|unexpected key|additional propert|invalid workbench parameters/i.test(text);
+}
+
+async function parseOpenResult(response: Response): Promise<{ requestId: string; deadlineAt: string; status: string }> {
+  const body = await response.json() as { requestId?: unknown; deadlineAt?: unknown; status?: unknown };
+  if (typeof body.requestId !== 'string' || typeof body.deadlineAt !== 'string') throw new Error('Process request record is incomplete');
+  return { requestId: body.requestId, deadlineAt: body.deadlineAt, status: typeof body.status === 'string' ? body.status : 'pending' };
+}
+
 export function createWorkbenchProcessClient(options: { url: string; token?: string; pollMs?: number; openTimeoutMs?: number; pageRelaySecret?: string }): ProcessRequestClient {
   const url = new URL(options.url);
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('a2a.workbench.url must be an HTTP(S) URL without credentials');
@@ -178,10 +201,26 @@ export function createWorkbenchProcessClient(options: { url: string; token?: str
   }
   return {
     async open(input) {
-      const response = await send(`/workbench/tasks/${encodeURIComponent(input.jobId)}/process-requests`, 'POST', AbortSignal.timeout(openTimeoutMs), input);
-      const body = await response.json() as { requestId?: unknown; deadlineAt?: unknown; status?: unknown };
-      if (typeof body.requestId !== 'string' || typeof body.deadlineAt !== 'string') throw new Error('Process request record is incomplete');
-      return { requestId: body.requestId, deadlineAt: body.deadlineAt, status: typeof body.status === 'string' ? body.status : 'pending' };
+      const path = `/workbench/tasks/${encodeURIComponent(input.jobId)}/process-requests`;
+      const signal = AbortSignal.timeout(openTimeoutMs);
+      const hasFacts = FACT_FIELDS.some(field => field in input);
+      const response = await fetch(endpoint(path), { method: 'POST', headers, signal, body: JSON.stringify(input) });
+      if (response.status === 400 && hasFacts) {
+        const text = await response.text();
+        if (isStrictFactRejection(response.status, text)) {
+          // An older strict gateway rejects the structured fact fields; without the human card the
+          // native/ACP permission-failure path would be skipped. Retry once with the same requestId
+          // and legacy fields only, so the existing idempotent gate semantics stay intact.
+          const legacy: ProcessRequestOpenInput = { ...input };
+          for (const field of FACT_FIELDS) delete legacy[field];
+          const retry = await fetch(endpoint(path), { method: 'POST', headers, signal, body: JSON.stringify(legacy) });
+          if (!retry.ok) throw new Error(`Process request POST failed (${retry.status})`);
+          return parseOpenResult(retry);
+        }
+        throw new Error(`Process request POST failed (${response.status})`);
+      }
+      if (!response.ok) throw new Error(`Process request POST failed (${response.status})`);
+      return parseOpenResult(response);
     },
     async wait(input) {
       for (;;) {

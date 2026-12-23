@@ -736,15 +736,15 @@ test('A26: settlement state is per origin, so two origins settle independently',
 });
 
 // =================================================================================================
-// 5. A36 — the new surface adds no public method; /manifest keeps the 252,176 byte baseline
+// 5. A36 — the new surface adds no public method; /manifest keeps the 252,716 byte baseline
 // =================================================================================================
 
-test('A36: PR-D adds no public method; /manifest stays exactly 252,176 bytes', async t => {
+test('A36: PR-D adds no public method; /manifest stays exactly 252,716 bytes', async t => {
   const f = await fixture(t);
   const raw = await (await fetch(`${f.base}/manifest`)).text();
   const bytes = Buffer.byteLength(raw, 'utf8');
-  assert.equal(bytes, 252_176, 'manifest baseline is 252176 after ticket_proposal_decide');
-  assert.ok(bytes <= 258_192);
+  assert.equal(bytes, 252_716, 'manifest baseline is 252716 after PR #176 + P1-6');
+  assert.ok(bytes <= 257_964);
   assert.equal(raw.includes('async_todo'), false);
   assert.equal(raw.includes('workbench/todos'), false);
 });

@@ -645,10 +645,10 @@ test('M2/M3: execution_review refuses a self-reported person everywhere but keep
 // -------------------------------------------------------------------------------------------------
 // A36 — the public manifest stays byte-identical
 // -------------------------------------------------------------------------------------------------
-test('A36: the gateway manifest stays exactly 252,176 bytes (ticket_proposal_decide baseline)', () => {
+test('A36: the gateway manifest stays exactly 252,716 bytes (PR #176 + P1-6 baseline)', () => {
   const bytes = Buffer.byteLength(JSON.stringify(buildGatewayServiceManifest(36814)), 'utf8');
-  assert.equal(bytes, 252_176, 'manifest baseline is 252176 after ticket_proposal_decide');
-  assert.ok(bytes <= 258_192);
+  assert.equal(bytes, 252_716, 'manifest baseline is 252716 after PR #176 + P1-6');
+  assert.ok(bytes <= 257_964);
 });
 
 // -------------------------------------------------------------------------------------------------

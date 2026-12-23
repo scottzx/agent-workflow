@@ -118,6 +118,8 @@ export interface HumanGateReceipt {
   outcome: 'approved' | 'changes_requested' | 'takeover_passed';
   observedAt: string;
   note?: string;
+  /** M7: prior human-gate candidate invalidated by a new ticket_submit revision. */
+  stale?: boolean;
 }
 
 export interface StepGateReceipts {
@@ -220,6 +222,7 @@ export interface StepApproveAction {
   frozenArtifacts?: FrozenStepArtifact[]; note?: string;
 }
 export interface StepRequestChangesAction { type: 'request_changes'; decidedBy?: StepDecider; note: string }
+export interface StepStaleCandidateAction { type: 'stale_candidate'; note?: string }
 export interface StepRecoverRetryAction { type: 'recover_retry'; note?: string }
 export interface StepRecoverResetAction { type: 'recover_reset_session'; note?: string; role?: CompanionSessionRole }
 export interface StepRecoverTakeoverAction {
@@ -237,6 +240,7 @@ export type StepAction =
   | StepGateErrorAction
   | StepApproveAction
   | StepRequestChangesAction
+  | StepStaleCandidateAction
   | StepRecoverRetryAction
   | StepRecoverResetAction
   | StepRecoverTakeoverAction
@@ -604,6 +608,29 @@ export function transitionStep(
       if (action.decidedBy) step.gateReceipts.human = { decidedBy: { ...action.decidedBy }, outcome: 'changes_requested', observedAt: nowIso, note };
       touch();
       return { steps: copy, eventType: 'step.bounced', eventData: { stepId, status: 'running', stage: 'human', note, attemptCount: step.attemptCount } };
+    }
+    case 'stale_candidate': {
+      if (from !== 'awaiting_approval') {
+        throw new StepOrchestrationError(`stale_candidate is only legal from awaiting_approval (step '${stepId}' is ${from})`);
+      }
+      step.status = 'running';
+      delete step.gateStage;
+      step.attemptCount += 1;
+      delete step.resultRevision;
+      delete step.resultDigest;
+      delete step.frozenArtifacts;
+      if (step.gateReceipts.human) step.gateReceipts.human = { ...step.gateReceipts.human, stale: true };
+      touch();
+      return {
+        steps: copy,
+        eventType: 'step.stale_candidate',
+        eventData: {
+          stepId,
+          status: 'running',
+          attemptCount: step.attemptCount,
+          ...(action.note ? { note: action.note } : {}),
+        },
+      };
     }
     case 'recover_retry': {
       if (from !== 'blocked') throw new StepOrchestrationError(`recover_retry is only legal from blocked (step '${stepId}' is ${from})`);
