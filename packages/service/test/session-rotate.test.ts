@@ -261,15 +261,6 @@ for (const storageBackend of ['json', 'sqlite'] as const) {
     });
     const settledTodoCheck = await gw().invoke('async_todo_get', { originSessionId: s1, todoId: 'todo-settled' }) as { item: { lifecycle: string } };
     assert.equal(settledTodoCheck.item.lifecycle, 'terminal');
-    await gw().invoke('execution_review', {
-      originSessionId: s1,
-      jobId: settledSubmit.jobId,
-      attemptId: settledView.currentAttemptId,
-      resultRevision: settledView.result!.resultRevision,
-      resultDigest: settledView.result!.resultDigest,
-      reviewStatus: 'accepted',
-      decidedBy: { kind: 'coach', agent: 'pm', sessionId: s1 },
-    });
     const s1InboxSettled = await gw().invoke('remote_agent_inbox', { originSessionId: s1 }) as { notices: Array<{ noticeId: string }> };
     for (const notice of s1InboxSettled.notices) {
       await gw().invoke('remote_agent_ack', { originSessionId: s1, noticeId: notice.noticeId });
