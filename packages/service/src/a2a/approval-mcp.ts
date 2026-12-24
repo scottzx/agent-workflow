@@ -263,7 +263,7 @@ const COORDINATOR_PROFILE_TOOL_SPECS: readonly CoordinatorProfileToolSpec[] = [
     description: COORDINATOR_TASK_DESCRIPTION,
     parameters: {
       action: { type: 'string', enum: ['dispatch', 'continue', 'query', 'review', 'cancel', 'ack'], description: '动作：dispatch / continue / query / review / cancel / ack。' },
-      todoId: idProp('dispatch：引用待办板已有单条 todoId。'),
+      todoId: idProp('dispatch：引用待办板已有单条 todoId；review：Async Todo 的逐项验收目标（未传且 Job 只绑定唯一 asyncTodoId 时自动路由 async_todo_review；多绑定或队列任务必填）。'),
       todo: { ...todoItemProp, description: 'dispatch：内联单条 Todo（需显式 todoId 与有效 goal）。' },
       todoIds: todoIdsProp('dispatch：引用待办板已有 2..50 条 todoId 组成纵向队列。', 2, 50),
       todos: { type: 'array', description: 'dispatch：内联 2..50 条有序渐进式 Todo 队列。', minItems: 2, maxItems: 50, items: todoItemProp },
@@ -1343,10 +1343,16 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
         // courtesy task-query window make this internal read see an older snapshot.
         const jobView = compactRow(await invokeGateway('execution_get', { originSessionId: sessionId, jobId: args.jobId }, { bypassPollingGuard: true }));
         const boundTodoIds = profileBoundTodoIds(jobView);
-        if (typeof jobView.asyncTodoQueueId === 'string' || explicitTodoId !== undefined) {
+        const queueJob = typeof jobView.asyncTodoQueueId === 'string';
+        const hasBoundAsyncTodo = typeof jobView.asyncTodoId === 'string';
+        if (queueJob || explicitTodoId !== undefined || hasBoundAsyncTodo) {
           let todoId = explicitTodoId;
           if (todoId === undefined) {
-            if (boundTodoIds.length !== 1) throw new Error(`任务 ${String(args.jobId)} 绑定了 ${boundTodoIds.length} 个 Todo；请显式传 todoId（不猜选）`);
+            // Queues and multiple bindings always demand an explicit todoId; only one bound asyncTodoId
+            // on a non-queue job is unambiguous enough to fill in automatically.
+            if (queueJob || !hasBoundAsyncTodo || boundTodoIds.length !== 1) {
+              throw new Error(`任务 ${String(args.jobId)} 绑定了 ${boundTodoIds.length} 个 Todo；请显式传 todoId（不猜选）`);
+            }
             todoId = boundTodoIds[0]!;
           }
           const reviewed = compactRow(await invokeGateway('async_todo_review', {

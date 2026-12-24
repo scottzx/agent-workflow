@@ -224,7 +224,7 @@ test('task(query / continue / review / cancel / ack) executes compact projection
     async_todo_get: () => ({ item: { todoId: 'todo-1', title: 'T', lifecycle: 'active', advancePolicy: 'coordinator', submitMode: 'turn_end', dependsOn: [], order: 0, todoRevision: 1, jobs: [], reviews: [] } }),
     execution_list: () => ({ total: 1, jobs: [{ jobId: 'job-1', title: 'T', executionStatus: 'completed', targetId: 'host-1', updatedAt: '2026-12-17T00:00:00Z' }] }),
     execution_continue: () => ({ jobId: 'job-1', attemptId: 'att-2', executionStatus: 'submitted' }),
-    execution_review: () => ({ businessAcceptance: { recordedAt: '2026-12-17T00:01:00Z' } }),
+    async_todo_review: () => ({ review: { reviewStatus: 'accepted', recordedAt: '2026-12-17T00:01:00Z' }, awaitingPerson: false }),
     execution_cancel: () => ({ jobId: 'job-1', executionStatus: 'canceled' }),
     remote_agent_ack: () => ({ acknowledged: true }),
   });
@@ -237,6 +237,7 @@ test('task(query / continue / review / cancel / ack) executes compact projection
   assert.equal(cont.attemptId, 'att-2');
   const rev = await run(gw, 'task', { action: 'review', jobId: 'job-1', reviewStatus: 'accepted', note: 'LGTM' });
   assert.equal(rev.reviewStatus, 'accepted');
+  assert.equal(rev.todoId, 'todo-1');
   const can = await run(gw, 'task', { action: 'cancel', jobId: 'job-1', cascade: true });
   assert.equal(can.cancelled, true);
   const ack = await run(gw, 'task', { action: 'ack', noticeId: 'n-1' });
@@ -270,6 +271,59 @@ test('task(query) forwards the gateway pollingReminder additively and keeps the 
   const legacy = fakeGateway({ execution_get: () => ({ ...view, pollingReminder: undefined }) });
   const oldDetail = await run(legacy, 'task', { action: 'query', jobId: 'job-poll' });
   assert.equal('pollingReminder' in oldDetail, false);
+});
+
+test('task(review) auto-routes a single horizontal Todo and refuses to guess queues', async () => {
+  const queueView = todoIds => ({ jobId: 'job-1', executionStatus: 'completed', currentAttemptId: 'agg-1',
+    asyncTodoQueueId: 'queue-1', steps: todoIds.map(id => ({ stepId: `todo-${id}`, asyncTodoId: id })) });
+  const queue = fakeGateway({
+    execution_get: queueView(['a', 'b']),
+    async_todo_review: { review: { reviewId: 'r', reviewStatus: 'accepted', recordedAt: '2026-12-10T00:00:00.000Z' }, awaitingPerson: false },
+  });
+  const reviewed = await run(queue, 'task', { action: 'review', jobId: 'job-1', todoId: 'a', reviewStatus: 'accepted', note: 'ok' });
+  assert.equal(reviewed.todoId, 'a');
+  assert.equal(reviewed.recordedAt, '2026-12-10T00:00:00.000Z');
+  const call = queue.calls.find(entry => entry.method === 'async_todo_review').params;
+  assert.equal(call.todoId, 'a');
+  assert.equal(call.jobId, 'job-1');
+  assert.equal(queue.calls.some(entry => entry.method === 'execution_review'), false);
+  assert.deepEqual(call.decidedBy, { kind: 'coach', agent: 'coordinator', sessionId: 'coach-session' });
+
+  // No todoId on a multi-item queue: refuse, never pick one.
+  await assert.rejects(run(queue, 'task', { action: 'review', jobId: 'job-1', reviewStatus: 'accepted', note: 'ok' }), /todoId/);
+
+  // A horizontal single-Todo job (only `asyncTodoId`) has exactly one unambiguous binding: an omitted
+  // todoId auto-routes to async_todo_review, never execution_review.
+  const horizontal = fakeGateway({
+    execution_get: { jobId: 'job-3', executionStatus: 'completed', currentAttemptId: 'att-3', asyncTodoId: 'h1' },
+    async_todo_review: { review: { recordedAt: '2026-12-10T02:00:00.000Z' }, acceptance: { reviewStatus: 'accepted' }, awaitingPerson: false },
+  });
+  const autoHorizontal = await run(horizontal, 'task', { action: 'review', jobId: 'job-3', reviewStatus: 'accepted', note: 'ok' });
+  assert.equal(autoHorizontal.todoId, 'h1');
+  assert.equal(autoHorizontal.recordedAt, '2026-12-10T02:00:00.000Z');
+  const horizontalCall = horizontal.calls.find(entry => entry.method === 'async_todo_review').params;
+  assert.equal(horizontalCall.todoId, 'h1');
+  assert.equal(horizontalCall.jobId, 'job-3');
+  assert.equal(horizontal.calls.some(entry => entry.method === 'execution_review'), false);
+
+  // A queue (even a one-item legacy queue) still demands an explicit todoId; only a horizontal
+  // single-Todo job may fill its unique asyncTodoId automatically.
+  const one = fakeGateway({ execution_get: queueView(['a']),
+    async_todo_review: { review: { recordedAt: 'r' }, awaitingPerson: true, hint: '等人' } });
+  await assert.rejects(run(one, 'task', { action: 'review', jobId: 'job-1', reviewStatus: 'accepted', note: 'ok' }), /todoId/);
+  assert.equal(one.calls.some(entry => entry.method === 'execution_review'), false, 'a queue never falls through');
+
+  // A traditional job keeps the ordinary coach acceptance path.
+  const traditional = fakeGateway({
+    execution_get: { jobId: 'job-2', executionStatus: 'completed', currentAttemptId: 'att-2', resultRevision: 'rev-2', resultDigest: 'a'.repeat(64) },
+    execution_review: { businessAcceptance: { reviewStatus: 'accepted', recordedAt: '2026-12-10T01:00:00.000Z' } },
+  });
+  const plain = await run(traditional, 'task', { action: 'review', jobId: 'job-2', reviewStatus: 'accepted', note: 'ok' });
+  assert.equal(plain.recordedAt, '2026-12-10T01:00:00.000Z');
+  assert.equal(traditional.calls.some(entry => entry.method === 'async_todo_review'), false);
+  const accepted = traditional.calls.find(entry => entry.method === 'execution_review').params;
+  assert.equal(accepted.attemptId, 'att-2');
+  assert.equal(accepted.resultRevision, 'rev-2');
 });
 
 test('approval(list / answer / decide_proposal) stamps coach identity', async () => {

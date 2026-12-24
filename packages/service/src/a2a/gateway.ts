@@ -8730,11 +8730,15 @@ export class RemoteAgentGateway {
       if (review.decidedBy.via !== undefined) {
         throw new TicketError('execution_review cannot claim decidedBy.via over RPC; only the workbench page or its trusted relay records via="page"|"relay"', 'forbidden');
       }
-      // A VERTICAL QUEUE job (asyncTodoQueueId) is reviewed per item through `async_todo_review`; the
-      // shared single-result acceptance would bypass `TodoItem.reviews`. A HORIZONTAL single-Todo job
-      // (only `asyncTodoId`) keeps the ordinary coach acceptance path (M3).
-      if (this.isAsyncTodoQueueJobId(originSessionId, jobId)) {
-        throw new TicketError('execution_review is refused for a vertical Async Todo queue job; review each queue item through async_todo_review (workbench /acceptance writes the whole-contract acceptance)', 'conflict');
+      // EVERY Async Todo job (horizontal single-Todo `asyncTodoId` and vertical queue `asyncTodoQueueId`)
+      // is reviewed through `async_todo_review`: that mutation writes `TodoItem.reviews` and recomputes
+      // the lifecycle in the same transaction. The shared single-result acceptance would leave the Todo
+      // active forever while the Watchdog keeps nudging it, so fail loudly here instead of silently
+      // accepting a result the Todo board never sees.
+      if (this.isAsyncTodoJobId(originSessionId, jobId)) {
+        throw new TicketError(this.isAsyncTodoQueueJobId(originSessionId, jobId)
+          ? 'execution_review is refused for a vertical Async Todo queue job; review each queue item through async_todo_review (workbench /acceptance writes the whole-contract acceptance)'
+          : 'execution_review is refused for an Async Todo-bound job (asyncTodoId); review the bound Todo through async_todo_review', 'conflict');
       }
       const recorded = this.ledger.acceptance(originSessionId, jobId, review);
       // Persist the business decision BEFORE any ff-only merge can touch the target repository.
