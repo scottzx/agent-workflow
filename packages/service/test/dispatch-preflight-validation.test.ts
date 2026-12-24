@@ -542,7 +542,7 @@ test('preset & kind validation: unknown agentPreset and kind mismatch (including
   assert.equal(gateway.ledger.list(origin).length, 0);
 });
 
-test('unaffected paths: optionMode=select, confirmDefault=true, and fixed resident_agent target bypass remote preflight', async t => {
+test('unaffected paths: optionMode=select and fixed resident_agent bypass remote preflight; confirmDefault=true validates preset only', async t => {
   const { dir, backend, gateway } = await setup(t);
   const origin = 'origin-unaffected';
   const targetId = 'host:local';
@@ -559,27 +559,33 @@ test('unaffected paths: optionMode=select, confirmDefault=true, and fixed reside
   assert.equal(paused.displayState, 'awaiting_options_confirmation');
   assert.equal(backend.optionCatalogCalls, 0);
 
-  // 2. selectedOptions.confirmDefault=true on continue skips /option-catalog
+  // 2. selectedOptions.confirmDefault=true on continue validates preset existence via /option-catalog (and caches it)
+  // while skipping model/option detail validation
   const resumed = await gateway.invoke('execution_continue', {
     originSessionId: origin,
     jobId: paused.jobId,
     input: { selectedOptions: { kind: 'standard', confirmDefault: true } },
   }) as Record<string, any>;
   assert.equal(resumed.started, true);
-  assert.equal(backend.optionCatalogCalls, 0);
+  assert.equal(backend.optionCatalogCalls, 1);
+  assert.equal(backend.prepares.at(-1)?.provider, undefined);
+  assert.equal(backend.prepares.at(-1)?.model, undefined);
 
-  // 3. selectedOptions.confirmDefault=true on direct dispatch skips /option-catalog
+  // 3. selectedOptions.confirmDefault=true on direct dispatch reuses cached catalog for the same preset
   const directDefault = await gateway.invoke('async_todo_dispatch', {
     originSessionId: origin,
     targetId,
     cwd: dir,
     selectedOptions: { kind: 'standard', confirmDefault: true },
-    todo: { todoId: 'def-1', title: 'Confirm Default', goal: '验证 confirmDefault=true 直派不受前置目录校验影响' },
+    todo: { todoId: 'def-1', title: 'Confirm Default', goal: '验证 confirmDefault=true 直派命中短 TTL 缓存并跳过模型细项校验' },
   }) as Record<string, any>;
   assert.equal(directDefault.started, true);
-  assert.equal(backend.optionCatalogCalls, 0);
+  assert.equal(backend.optionCatalogCalls, 1);
+  assert.equal(backend.prepares.at(-1)?.provider, undefined);
+  assert.equal(backend.prepares.at(-1)?.model, undefined);
 
-  // 4. Fixed role target (resident_agent) skips remote preflight
+  // 4. Fixed role target (resident_agent) skips remote preflight even after cache clear
+  gateway.clearOptionCatalogCache();
   await gateway.invoke('execution_target_create', {
     targetId: 'role:fixed-dev',
     kind: 'resident_agent',
@@ -593,7 +599,7 @@ test('unaffected paths: optionMode=select, confirmDefault=true, and fixed reside
     input: { prompt: '执行固定角色任务，跳过动态宿主目录校验' },
   }) as Record<string, any>;
   assert.ok(fixedRes.jobId);
-  assert.equal(backend.optionCatalogCalls, 0);
+  assert.equal(backend.optionCatalogCalls, 1);
 });
 
 test('short-TTL cache: hits avoid duplicate remote lookups, clearOptionCatalogCache and TTL expiry refresh, model-catalog fallback caches too', async t => {
@@ -1106,4 +1112,209 @@ test('S4: execution_continue falls back to previousCatalog on legacy host when /
   }) as Record<string, any>;
   assert.equal(resumed.started, true);
   assert.equal(gateway.ledger.get(origin, paused.jobId).attempts.length, 2);
+});
+
+test('confirmDefault=true preflight: rejects unknown ACP/missing-prefix presets with zero side effects, allows valid presets without detail checks, degrades on timeout/error, and matches execution_continue', async t => {
+  const { dir, backend, gateway } = await setup(t);
+  const origin = 'origin-confirm-default-preflight';
+  const targetId = 'host:local';
+
+  // Seed a board todo to assert zero side effects (no ledger job/attempt, todo stays active & not blocked)
+  await gateway.invoke('async_todo_upsert', {
+    originSessionId: origin,
+    items: [{ todoId: 'todo-cd-1', title: 'ConfirmDefault Todo', goal: '验证 confirmDefault=true 遇未知 preset 同步拦截且不污染待办与账本' }],
+  });
+
+  // 1. confirmDefault=true + unknown ACP preset -> UNKNOWN_AGENT_PRESET with Available presets, 0 side effects
+  await assert.rejects(
+    gateway.invoke('async_todo_dispatch', {
+      originSessionId: origin,
+      targetId,
+      cwd: dir,
+      todoId: 'todo-cd-1',
+      agentPreset: 'oneagents-acp-not-exist',
+      selectedOptions: { kind: 'acp', confirmDefault: true },
+    }),
+    (err: unknown) => {
+      assert.ok(err instanceof DispatchPreflightError);
+      assert.equal(err.code, 'UNKNOWN_AGENT_PRESET');
+      assert.match(err.message, /oneagents-acp-not-exist/);
+      assert.match(err.message, /Available presets: standard, oneagents-acp-antigravity/);
+      return true;
+    },
+  );
+  // Repeat to verify unknown_preset is not cached
+  await assert.rejects(
+    gateway.invoke('async_todo_dispatch', {
+      originSessionId: origin,
+      targetId,
+      cwd: dir,
+      todoId: 'todo-cd-1',
+      agentPreset: 'oneagents-acp-not-exist',
+      selectedOptions: { kind: 'acp', confirmDefault: true },
+    }),
+    (err: unknown) => err instanceof DispatchPreflightError && err.code === 'UNKNOWN_AGENT_PRESET',
+  );
+  assert.equal(backend.optionCatalogCalls, 2, 'unknown_preset must not be cached across confirmDefault dispatches');
+
+  // 2. confirmDefault=true + missing-prefix preset ("agy2", kind standard) -> UNKNOWN_AGENT_PRESET with Available presets
+  await assert.rejects(
+    gateway.invoke('async_todo_dispatch', {
+      originSessionId: origin,
+      targetId,
+      cwd: dir,
+      todoId: 'todo-cd-1',
+      agentPreset: 'agy2',
+      selectedOptions: { kind: 'standard', confirmDefault: true },
+    }),
+    (err: unknown) => {
+      assert.ok(err instanceof DispatchPreflightError);
+      assert.equal(err.code, 'UNKNOWN_AGENT_PRESET');
+      assert.match(err.message, /agy2/);
+      assert.match(err.message, /Available presets: standard, oneagents-acp-antigravity/);
+      return true;
+    },
+  );
+
+  // Verify zero ledger jobs/attempts, todo stays active (never blocked), no prepare/run, no inbox notices
+  const stateAfterRejects = gateway.ledger.readonlyState();
+  assert.equal(Object.keys(stateAfterRejects.jobs).length, 0, 'no ledger job may be created');
+  assert.equal(Object.keys(stateAfterRejects.attempts).length, 0, 'no ledger attempt may be created');
+  assert.equal(backend.prepares.length, 0);
+  assert.equal(backend.runs.length, 0);
+  const todoAfterRejects = gateway.ledger.getAsyncTodo(origin, 'todo-cd-1');
+  assert.ok(todoAfterRejects);
+  assert.equal(todoAfterRejects.lifecycle, 'active');
+  assert.notEqual(todoAfterRejects.lifecycle, 'blocked');
+  assert.equal(todoAfterRejects.jobs.length, 0);
+  const inbox = await gateway.invoke('remote_agent_inbox', { originSessionId: origin }) as { notices: unknown[] };
+  assert.equal(inbox.notices.length, 0);
+
+  // 3. confirmDefault=true + valid preset -> dispatches normally, skips model/option detail checks, and caches ok result
+  const callsBeforeValidAcp = backend.optionCatalogCalls;
+  const okAcp1 = await gateway.invoke('async_todo_dispatch', {
+    originSessionId: origin,
+    targetId,
+    cwd: dir,
+    agentPreset: 'oneagents-acp-antigravity',
+    selectedOptions: { kind: 'acp', confirmDefault: true },
+    todo: { todoId: 'cd-valid-acp-1', title: 'Valid ACP Default', goal: '验证合法 ACP preset 配 confirmDefault=true 正常派发且不强制选项细项' },
+  }) as Record<string, any>;
+  assert.equal(okAcp1.started, true);
+  assert.equal(backend.optionCatalogCalls, callsBeforeValidAcp + 1);
+  assert.equal(backend.prepares.at(-1)?.agentPreset, 'oneagents-acp-antigravity');
+  assert.equal(backend.prepares.at(-1)?.acpOptions, undefined);
+
+  // Second dispatch with same valid preset hits 45s TTL cache
+  const okAcp2 = await gateway.invoke('async_todo_dispatch', {
+    originSessionId: origin,
+    targetId,
+    cwd: dir,
+    agentPreset: 'oneagents-acp-antigravity',
+    selectedOptions: { kind: 'acp', confirmDefault: true },
+    todo: { todoId: 'cd-valid-acp-2', title: 'Valid ACP Default Cached', goal: '验证同合法 ACP preset 的 confirmDefault=true 命中短 TTL 缓存' },
+  }) as Record<string, any>;
+  assert.equal(okAcp2.started, true);
+  assert.equal(backend.optionCatalogCalls, callsBeforeValidAcp + 1);
+
+  // Valid custom standard preset with empty groups still passes when confirmDefault=true (detail checks skipped)
+  backend.customPresetCatalogs.set('custom-empty-standard', {
+    kind: 'standard',
+    preset: 'custom-empty-standard',
+    default: { provider: 'magpie', model: 'group/daily-choice' },
+    groups: [],
+  });
+  const okCustomStd = await gateway.invoke('async_todo_dispatch', {
+    originSessionId: origin,
+    targetId,
+    cwd: dir,
+    agentPreset: 'custom-empty-standard',
+    selectedOptions: { kind: 'standard', confirmDefault: true },
+    todo: { todoId: 'cd-valid-std-1', title: 'Valid Custom Std Default', goal: '验证 confirmDefault=true 对合法 standard preset 跳过模型细项校验' },
+  }) as Record<string, any>;
+  assert.equal(okCustomStd.started, true);
+  assert.equal(backend.prepares.at(-1)?.provider, undefined);
+  assert.equal(backend.prepares.at(-1)?.model, undefined);
+
+  // 4. execution_continue + confirmDefault=true:
+  // 4a. optionMode="select" still pauses without preflight catalog call, then continue with confirmDefault=true succeeds
+  gateway.clearOptionCatalogCache();
+  const callsBeforeSelect = backend.optionCatalogCalls;
+  const pausedAcp = await gateway.invoke('async_todo_dispatch', {
+    originSessionId: origin,
+    targetId,
+    cwd: dir,
+    agentPreset: 'oneagents-acp-antigravity',
+    optionMode: 'select',
+    todo: { todoId: 'cd-cont-acp', title: 'Continue ACP Default', goal: '验证 select 后 execution_continue 带 confirmDefault=true 行为一致' },
+  }) as Record<string, any>;
+  assert.equal(pausedAcp.awaitingOptions, true);
+  assert.equal(backend.optionCatalogCalls, callsBeforeSelect, 'optionMode=select must not call /option-catalog');
+
+  const resumedAcp = await gateway.invoke('execution_continue', {
+    originSessionId: origin,
+    jobId: pausedAcp.jobId,
+    input: { selectedOptions: { kind: 'acp', confirmDefault: true } },
+  }) as Record<string, any>;
+  assert.equal(resumedAcp.started, true);
+  assert.equal(backend.optionCatalogCalls, callsBeforeSelect + 1);
+  assert.equal(backend.prepares.at(-1)?.acpOptions, undefined);
+
+  // 4b. If a custom preset disappears on the host before execution_continue(confirmDefault=true),
+  // preflight fails fast with UNKNOWN_AGENT_PRESET and creates 0 new attempts
+  await new Promise(resolve => setTimeout(resolve, 120));
+  const attemptsBeforeDisable = gateway.ledger.get(origin, okCustomStd.jobId).attempts.length;
+  backend.customPresetCatalogs.delete('custom-empty-standard');
+  gateway.clearOptionCatalogCache();
+  await assert.rejects(
+    gateway.invoke('execution_continue', {
+      originSessionId: origin,
+      jobId: okCustomStd.jobId,
+      input: {
+        prompt: '在 preset 下线后携带 confirmDefault=true 续派应同步拦截',
+        selectedOptions: { kind: 'standard', confirmDefault: true },
+      },
+    }),
+    (err: unknown) => {
+      assert.ok(err instanceof DispatchPreflightError);
+      assert.equal(err.code, 'UNKNOWN_AGENT_PRESET');
+      assert.match(err.message, /custom-empty-standard/);
+      assert.match(err.message, /Available presets: standard, oneagents-acp-antigravity/);
+      return true;
+    },
+  );
+  assert.equal(
+    gateway.ledger.get(origin, okCustomStd.jobId).attempts.length,
+    attemptsBeforeDisable,
+    'failed confirmDefault continue must not create a dirty attempt',
+  );
+
+  // 5. confirmDefault=true + remote catalog timeout / server error -> safe degradation
+  const timedOut = await setup(t, { backendMode: 'timeout', optionCatalogTimeoutMs: 120 });
+  timedOut.backend.optionCatalogDelayMs = 800;
+  const start = Date.now();
+  const degradedTimeout = await timedOut.gateway.invoke('async_todo_dispatch', {
+    originSessionId: 'origin-cd-timeout',
+    targetId,
+    cwd: timedOut.dir,
+    agentPreset: 'oneagents-acp-antigravity',
+    selectedOptions: { kind: 'acp', confirmDefault: true },
+    todo: { todoId: 'cd-deg-timeout', title: 'Degrade ConfirmDefault Timeout', goal: '验证 confirmDefault=true 遇目录超时安全降级放行' },
+  }) as Record<string, any>;
+  const elapsed = Date.now() - start;
+  assert.equal(degradedTimeout.started, true);
+  assert.ok(elapsed < 700, `expected confirmDefault timeout degradation fast (<700ms), got ${elapsed}ms`);
+  assert.equal(timedOut.backend.prepares.length, 1);
+
+  const errored = await setup(t, { backendMode: 'server_error' });
+  const degradedErr = await errored.gateway.invoke('async_todo_dispatch', {
+    originSessionId: 'origin-cd-5xx',
+    targetId,
+    cwd: errored.dir,
+    agentPreset: 'oneagents-acp-antigravity',
+    selectedOptions: { kind: 'acp', confirmDefault: true },
+    todo: { todoId: 'cd-deg-5xx', title: 'Degrade ConfirmDefault 5xx', goal: '验证 confirmDefault=true 遇目录 502 错误安全降级放行' },
+  }) as Record<string, any>;
+  assert.equal(degradedErr.started, true);
+  assert.equal(errored.backend.prepares.length, 1);
 });
