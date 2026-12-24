@@ -15,6 +15,15 @@ import { homedir } from 'node:os';
 import { isAbsolute, join, resolve as resolvePath } from 'node:path';
 import { createAgentRegistry } from '@1agents/acp-service/runtime';
 
+export interface AntigravityProfileLaunch {
+  /** Custom Agent name passed via `--agent <name>` to `agy acp`. */
+  readonly customAgent?: string;
+  /** Isolated app data directory name under `~/.gemini/` passed via `--app-data-dir <name>`. */
+  readonly appDataDir?: string;
+}
+
+export type AgentProfileLaunch = AntigravityProfileLaunch;
+
 export interface AgentProfile {
   /** Advertised Agent id, for example `agy2`. */
   readonly id: string;
@@ -26,6 +35,8 @@ export interface AgentProfile {
   readonly home?: string;
   /** Additional child-only environment entries. */
   readonly env: Readonly<Record<string, string>>;
+  /** Structured, per-agent validated launch parameters (never raw shell args). */
+  readonly launch?: AgentProfileLaunch;
 }
 
 export interface AgentProfileSet {
@@ -47,6 +58,9 @@ export interface AgentProfileOptions {
 const PROFILE_ID = /^[a-z][a-z0-9_-]{0,31}$/;
 const RESERVED_IDS = new Set(['constructor', 'prototype', '__proto__', 'profile']);
 const MAX_ENV_VALUE = 4096;
+/** Strict identifier/directory-name check: blocks leading `-`, path separators, `..`, and whitespace. */
+const LAUNCH_SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const ANTIGRAVITY_LAUNCH_KEYS = new Set(['customAgent', 'appDataDir']);
 
 /**
  * Child environment entries a profile may set. Credentials and Agent homes live in
@@ -98,8 +112,8 @@ function parseProfile(
   }
   const entry = raw as Record<string, unknown>;
   for (const key of Object.keys(entry)) {
-    if (!['agent', 'label', 'home', 'env'].includes(key)) {
-      fail(file, `profiles.${id}.${key} is not a supported field (agent, label, home, env)`);
+    if (!['agent', 'label', 'home', 'env', 'launch'].includes(key)) {
+      fail(file, `profiles.${id}.${key} is not a supported field (agent, label, home, env, launch)`);
     }
   }
   const agent = typeof entry.agent === 'string' ? entry.agent.trim() : '';
@@ -147,12 +161,39 @@ function parseProfile(
   }
   if (!home && env.HOME) home = env.HOME;
 
+  let launch: AgentProfileLaunch | undefined;
+  if (entry.launch !== undefined) {
+    if (!entry.launch || typeof entry.launch !== 'object' || Array.isArray(entry.launch)) {
+      fail(file, `profiles.${id}.launch must be an object`);
+    }
+    if (agent !== 'antigravity') {
+      fail(file, `profiles.${id}.launch is only supported for agent "antigravity"`);
+    }
+    const rawLaunch = entry.launch as Record<string, unknown>;
+    for (const key of Object.keys(rawLaunch)) {
+      if (!ANTIGRAVITY_LAUNCH_KEYS.has(key)) {
+        fail(file, `profiles.${id}.launch.${key} is not a supported field (customAgent, appDataDir)`);
+      }
+    }
+    const normalizedLaunch: { customAgent?: string; appDataDir?: string } = {};
+    for (const field of ['customAgent', 'appDataDir'] as const) {
+      const value = rawLaunch[field];
+      if (value === undefined) continue;
+      if (typeof value !== 'string' || !LAUNCH_SAFE_NAME.test(value) || value.includes('..')) {
+        fail(file, `profiles.${id}.launch.${field} must match ${LAUNCH_SAFE_NAME.source} and must not contain ".."`);
+      }
+      normalizedLaunch[field] = value;
+    }
+    if (Object.keys(normalizedLaunch).length > 0) launch = Object.freeze(normalizedLaunch);
+  }
+
   return Object.freeze({
     id,
     agent,
     label,
     ...(home ? { home } : {}),
     env: Object.freeze({ ...env }),
+    ...(launch ? { launch } : {}),
   });
 }
 
@@ -217,15 +258,37 @@ export function profileEnvironment(profile: AgentProfile): Record<string, string
   return profile.home ? { HOME: profile.home, ...profile.env } : { ...profile.env };
 }
 
+/** Validated extra CLI flags derived from a profile's structured `launch` config. */
+export function profileLaunchArgs(profile: AgentProfile): string[] {
+  if (profile.agent !== 'antigravity' || !profile.launch) return [];
+  const args: string[] = [];
+  if (profile.launch.customAgent) args.push('--agent', profile.launch.customAgent);
+  if (profile.launch.appDataDir) args.push('--app-data-dir', profile.launch.appDataDir);
+  return args;
+}
+
+/** Combines a resolved adapter base argv with validated profile launch flags. */
+export function resolveProfileAgentArgv(
+  baseArgv: string | readonly string[] | undefined,
+  extraArgs: readonly string[] | undefined,
+): string[] | undefined {
+  const extras = Array.isArray(extraArgs) ? extraArgs.filter(value => typeof value === 'string' && value.length > 0) : [];
+  if (extras.length === 0) return undefined;
+  if (!Array.isArray(baseArgv) || baseArgv.length === 0 || baseArgv.some(value => typeof value !== 'string' || value.length === 0)) {
+    return undefined;
+  }
+  return [...baseArgv, ...extras];
+}
+
 /**
  * Resolves one session's spawn target: the profile's underlying Agent plus the child
- * environment overlay, with server-side profile entries winning over client entries.
+ * environment overlay and validated launch flags, with server-side profile entries winning over client entries.
  */
 export function resolveAgentLaunch(
   id: string,
   sessionEnv?: Record<string, string>,
   options: AgentProfileOptions & { ensureHome?: boolean } = {},
-): { agent: string; env?: Record<string, string>; home?: string } {
+): { agent: string; env?: Record<string, string>; home?: string; extraArgs?: string[] } {
   const profile = resolveAgentProfile(id, options);
   if (!profile) return { agent: id };
   // A profile home that does not exist yet must not turn into a CLI that writes its
@@ -233,8 +296,10 @@ export function resolveAgentLaunch(
   if (options.ensureHome && profile.home) mkdirSync(profile.home, { recursive: true, mode: 0o700 });
   const overlay = profileEnvironment(profile);
   const home = profile.home ? { home: profile.home } : {};
-  if (Object.keys(overlay).length === 0) return { agent: profile.agent, ...(sessionEnv ? { env: sessionEnv } : {}), ...home };
-  return { agent: profile.agent, env: { ...(sessionEnv ?? {}), ...overlay }, ...home };
+  const extraArgs = profileLaunchArgs(profile);
+  const launchExtras = extraArgs.length > 0 ? { extraArgs } : {};
+  if (Object.keys(overlay).length === 0) return { agent: profile.agent, ...(sessionEnv ? { env: sessionEnv } : {}), ...home, ...launchExtras };
+  return { agent: profile.agent, env: { ...(sessionEnv ?? {}), ...overlay }, ...home, ...launchExtras };
 }
 
 interface ProfileCache {
@@ -288,12 +353,14 @@ export function resolveAgentLaunchSafe(
   options: AgentProfileOptions & { ensureHome?: boolean } = {},
   onError: (error: unknown) => void = error =>
     console.warn(`[acp-service] agent profiles ignored: ${error instanceof Error ? error.message : error}`),
-): { agent: string; env?: Record<string, string> } {
+): { agent: string; env?: Record<string, string>; home?: string; extraArgs?: string[] } {
   const profile = resolveAgentProfileSafe(id, options, onError);
   if (!profile) return { agent: id };
   if (options.ensureHome && profile.home) mkdirSync(profile.home, { recursive: true, mode: 0o700 });
   const overlay = profileEnvironment(profile);
   const home = profile.home ? { home: profile.home } : {};
-  if (Object.keys(overlay).length === 0) return { agent: profile.agent, ...(sessionEnv ? { env: sessionEnv } : {}), ...home };
-  return { agent: profile.agent, env: { ...(sessionEnv ?? {}), ...overlay }, ...home };
+  const extraArgs = profileLaunchArgs(profile);
+  const launchExtras = extraArgs.length > 0 ? { extraArgs } : {};
+  if (Object.keys(overlay).length === 0) return { agent: profile.agent, ...(sessionEnv ? { env: sessionEnv } : {}), ...home, ...launchExtras };
+  return { agent: profile.agent, env: { ...(sessionEnv ?? {}), ...overlay }, ...home, ...launchExtras };
 }

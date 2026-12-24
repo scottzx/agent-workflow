@@ -25,6 +25,7 @@ import { ROOM_MCP_TOOL_DEFS, ROOM_TOOL_NAMES } from './room-tools.js';
 import { DSH_TIMELINE_TOOL_NAMES, isDshTimelineToolName, type DshTimelineBridge, type McpBridgedToolDef } from './timeline-bridge.js';
 
 export const SUBMIT_TOOL = 'submit_to_review';
+export const PM_TIMELINE_DISABLED_ERROR = '常驻 PM 会话已禁用 DSH timeline_* 工具，请统一使用 1ACP todo / task 工具管理规划与派单。';
 export const SUBMIT_DESCRIPTION = '仅用于从 A2A 工作台接管的会话：用户明确确认成果没问题后调用，把本会话 A2A 任务的交付总结与作业目录 artifacts.json 清单中的产物重新提交回工作流，生成新的结果版本并进入业务验收。调用前先把产物写入作业目录并更新清单；用户未确认时不要调用。';
 export const SUMMARY_DESCRIPTION = '交付总结：本次人工接管做了哪些修改、最终产物是什么。';
 export const REVIEW_SUBMIT_PATH = '/1agents-acp/review-submit';
@@ -821,18 +822,21 @@ export class ReviewHandBack {
    * `__timeline_list__` returns the session's live allowlisted `timeline_*` definitions (empty when
    * DSH Timeline is disabled on the host); any other call executes one allowlisted Timeline tool.
    */
-  timelineHandler(bridge: DshTimelineBridge) {
+  timelineHandler(bridge: DshTimelineBridge, options?: { isPm?: (sessionId: string) => Promise<boolean> }) {
     return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
       const reply = replier(res), call = await this.authorized(req, reply);
       if (!call) return;
       const tool = call.body.tool, args = call.body.arguments ?? {};
+      const isPm = options?.isPm ? await options.isPm(call.sessionId).catch(() => false) : false;
       if (tool === '__timeline_list__') {
+        if (isPm) return reply(200, { text: JSON.stringify({ tools: [] }) });
         try { return reply(200, { text: JSON.stringify({ tools: bridge.listTools(call.sessionId) }) }); }
         catch { return reply(200, { text: JSON.stringify({ tools: [] }) }); }
       }
       if (!isDshTimelineToolName(tool) || typeof args !== 'object' || args === null || Array.isArray(args)) {
         return reply(400, { error: 'Unknown timeline tool or invalid arguments' });
       }
+      if (isPm) return reply(403, { error: PM_TIMELINE_DISABLED_ERROR });
       try { reply(200, { text: await bridge.callTool(call.sessionId, tool, args as Record<string, unknown>) }); }
       catch (error) { reply(409, { error: error instanceof Error ? error.message : String(error) }); }
     };
@@ -875,12 +879,22 @@ export class ReviewHandBack {
         // Layer B coordinator tools: only when injected AND the session is NOT running an A2A task.
         // Per-session visibility is driven by `CapabilityPack[]` (`allowedCoordinatorTools`), with
         // legacy `coordinatorPm` boolean fallback for callers that only supply a PM predicate.
+        let pmChecked = false;
+        let isPm = false;
+        const checkPm = async (): Promise<boolean> => {
+          if (pmChecked) return isPm;
+          pmChecked = true;
+          if (!handlers.coordinatorPm) return false;
+          try { isPm = await handlers.coordinatorPm(sessionId); }
+          catch { isPm = false; }
+          return isPm;
+        };
         let allowedCoordinator: ReadonlySet<string> = new Set();
         if (handlers.runCoordinator && !(handlers.hasA2AExecution?.(sessionId) ?? false)) {
           try {
             if (handlers.allowedCoordinatorTools) {
               allowedCoordinator = await handlers.allowedCoordinatorTools(sessionId);
-            } else if (handlers.coordinatorPm && await handlers.coordinatorPm(sessionId)) {
+            } else if (await checkPm()) {
               allowedCoordinator = new Set(COORDINATOR_TOOL_NAMES);
             }
           } catch {
@@ -892,8 +906,10 @@ export class ReviewHandBack {
           : [];
         let timelineTools: readonly McpBridgedToolDef[] = [];
         if (handlers.listTimelineTools) {
-          try { timelineTools = handlers.listTimelineTools(sessionId); }
-          catch { timelineTools = []; }
+          try {
+            const candidate = handlers.listTimelineTools(sessionId);
+            timelineTools = candidate.length > 0 && await checkPm() ? [] : candidate;
+          } catch { timelineTools = []; }
         }
         return send({ tools: [...(a2aToolsVisible ? [...coreTools, ...A2A_MCP_TOOLS] : coreTools), ...coordinatorTools, ...timelineTools] });
       }
@@ -989,6 +1005,9 @@ export class ReviewHandBack {
       catch (error) { return failure(message(error)); }
     }
     if (isDshTimelineToolName(name)) {
+      if (handlers.coordinatorPm && await handlers.coordinatorPm(sessionId).catch(() => false)) {
+        return failure(PM_TIMELINE_DISABLED_ERROR);
+      }
       if (!handlers.runTimelineTool) return failure('DSH Timeline is not enabled on this host');
       if (rawArgs !== undefined && (typeof rawArgs !== 'object' || rawArgs === null || Array.isArray(rawArgs))) return failure('arguments must be an object');
       try { return text(await handlers.runTimelineTool(sessionId, name, (rawArgs ?? {}) as Record<string, unknown>)); }

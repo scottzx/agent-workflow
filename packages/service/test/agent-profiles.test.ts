@@ -9,10 +9,12 @@ import {
   loadAgentProfiles,
   loadAgentProfilesSafe,
   profileEnvironment,
+  profileLaunchArgs,
   resolveAgentLaunch,
   resolveAgentLaunchSafe,
   resolveAgentProfile,
   resolveAgentProfileSafe,
+  resolveProfileAgentArgv,
 } from '../src/agent-profiles.js';
 import { createAcpServer } from '../src/server.js';
 
@@ -184,4 +186,66 @@ test('malformed profiles.json degrades safely on live /agents, launch, and profi
   assert.equal(res.status, 200);
   const body = await res.json() as { agents: Array<{ id: string }> };
   assert.ok(Array.isArray(body.agents) && body.agents.length > 0);
+});
+
+test('antigravity profile launch validates structured flags and assembles safe argv', t => {
+  const f = workspace(t);
+  f.write({
+    profiles: {
+      'agy2-pm': {
+        agent: 'antigravity',
+        label: 'Antigravity · agy2 PM',
+        home: '~/accounts/agy2',
+        launch: {
+          customAgent: 'dsh-pm',
+          appDataDir: 'antigravity-cli-pm',
+        },
+      },
+      'agy-agent-only': {
+        agent: 'antigravity',
+        launch: { customAgent: 'dsh_pm.v1' },
+      },
+      'agy-dir-only': {
+        agent: 'antigravity',
+        launch: { appDataDir: 'agy-pm-dir' },
+      },
+    },
+  });
+  const options = { file: f.file, env: { HOME: f.home }, agents: AGENTS };
+  const pm = resolveAgentProfile('agy2-pm', options);
+  assert.ok(pm);
+  assert.deepEqual(pm.launch, { customAgent: 'dsh-pm', appDataDir: 'antigravity-cli-pm' });
+  assert.deepEqual(profileLaunchArgs(pm), ['--agent', 'dsh-pm', '--app-data-dir', 'antigravity-cli-pm']);
+  assert.deepEqual(resolveAgentLaunch('agy2-pm', { CUSTOM: '1' }, options), {
+    agent: 'antigravity',
+    env: { CUSTOM: '1', HOME: join(f.home, 'accounts', 'agy2') },
+    home: join(f.home, 'accounts', 'agy2'),
+    extraArgs: ['--agent', 'dsh-pm', '--app-data-dir', 'antigravity-cli-pm'],
+  });
+  assert.deepEqual(
+    resolveProfileAgentArgv(['/usr/local/bin/agy', 'acp'], profileLaunchArgs(pm)),
+    ['/usr/local/bin/agy', 'acp', '--agent', 'dsh-pm', '--app-data-dir', 'antigravity-cli-pm'],
+  );
+  assert.equal(resolveProfileAgentArgv('agy', ['--agent', 'dsh-pm']), undefined);
+  assert.deepEqual(resolveAgentLaunch('agy-agent-only', undefined, options).extraArgs, ['--agent', 'dsh_pm.v1']);
+  assert.deepEqual(resolveAgentLaunch('agy-dir-only', undefined, options).extraArgs, ['--app-data-dir', 'agy-pm-dir']);
+  assert.deepEqual(resolveAgentLaunch('antigravity', undefined, options), { agent: 'antigravity' });
+
+  const invalidCases: Array<[string, unknown, RegExp]> = [
+    ['non-antigravity launch', { profiles: { codex2: { agent: 'codex', launch: { customAgent: 'dsh-pm' } } } }, /only supported for agent "antigravity"/],
+    ['non-object launch', { profiles: { 'agy2-pm': { agent: 'antigravity', launch: ['--agent'] } } }, /launch must be an object/],
+    ['unknown launch key', { profiles: { 'agy2-pm': { agent: 'antigravity', launch: { args: ['--agent'] } } } }, /not a supported field/],
+    ['dangerouslySkipPermissions key', { profiles: { 'agy2-pm': { agent: 'antigravity', launch: { dangerouslySkipPermissions: true } } } }, /not a supported field/],
+    ['leading dash customAgent', { profiles: { 'agy2-pm': { agent: 'antigravity', launch: { customAgent: '--dangerously-skip-permissions' } } } }, /must match/],
+    ['slash in appDataDir', { profiles: { 'agy2-pm': { agent: 'antigravity', launch: { appDataDir: 'a/b' } } } }, /must match/],
+    ['backslash in appDataDir', { profiles: { 'agy2-pm': { agent: 'antigravity', launch: { appDataDir: 'a\\b' } } } }, /must match/],
+    ['dotdot in appDataDir', { profiles: { 'agy2-pm': { agent: 'antigravity', launch: { appDataDir: 'foo..bar' } } } }, /must match/],
+    ['whitespace in customAgent', { profiles: { 'agy2-pm': { agent: 'antigravity', launch: { customAgent: 'dsh pm' } } } }, /must match/],
+    ['too long appDataDir', { profiles: { 'agy2-pm': { agent: 'antigravity', launch: { appDataDir: 'a'.repeat(65) } } } }, /must match/],
+  ];
+  for (const [name, body, expected] of invalidCases) {
+    const bad = workspace(t);
+    bad.write(body);
+    assert.throws(() => bad.load(), expected, name);
+  }
 });

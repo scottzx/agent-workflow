@@ -843,3 +843,30 @@ test('even own constructor/toString host properties are forbidden: getHost stays
   assert.equal((sessions as any).store.loadBindings().length, 0);
   assert.equal((sessions as any).store.listHostMigrations().length, 0);
 });
+
+test('enqueue strips binding-only capabilities so session-delivery.json reloads cleanly after session_capability_declare', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'session-cap-enqueue-reload-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const hosts = { dsh: sessionHostSchema.parse({ kind: 'dsh', url: 'http://127.0.0.1:1' }) };
+  const originSessionId = 'session-cap-reload-1';
+  const capabilities = { pm: true, resident: true, homeCwd: root };
+  const first = new SessionDelivery(root, hosts);
+  first.bind({ originSessionId, host: 'dsh', sessionId: originSessionId });
+  first.declareCapabilities({ originSessionId, host: 'dsh', sessionId: originSessionId, capabilities });
+  const queued = first.enqueue({ originSessionId, messageId: 'cap-msg-1', text: 'notice after capability declare' });
+  assert.equal('capabilities' in queued, false);
+  await first.close();
+
+  const stored = JSON.parse(await readFile(join(root, 'session-delivery.json'), 'utf8')) as {
+    deliveries: Array<Record<string, unknown>>;
+  };
+  assert.equal(stored.deliveries.length, 1);
+  assert.equal('capabilities' in stored.deliveries[0]!, false);
+
+  const reloaded = new SessionDelivery(root, hosts);
+  t.after(() => reloaded.close());
+  assert.deepEqual(reloaded.capabilitiesOf(originSessionId), capabilities);
+  const fetched = reloaded.get({ originSessionId, messageId: 'cap-msg-1' });
+  assert.equal(fetched.status, 'pending');
+  assert.equal('capabilities' in fetched, false);
+});

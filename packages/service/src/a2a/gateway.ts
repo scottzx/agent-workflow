@@ -596,6 +596,7 @@ const asyncTodoListSchema = z.object({ ...originFields,
   todoIds: z.array(asyncTodoItemId).max(500).optional(),
   /** S1: depth cap of a root expansion; only effective together with `rootTodoId`. */
   maxDepth: z.number().int().min(0).max(64).optional(),
+  includePredecessors: z.boolean().optional(),
   limit: z.number().int().min(1).max(100).default(50),
   offset: z.number().int().min(0).default(0),
 }).strict();
@@ -1274,11 +1275,93 @@ interface State { version: 1 | 2; jobs: Job[]; notices: NoticeRecord[]; ledger?:
   taskHealth?: TaskHealthState;
   /** Gateway-side alias map from native/ACP session IDs (e.g. PI_SESSION_ID) to canonical host originSessionId. */
   sessionAliases?: Record<string, SessionAliasRecord>;
+  /** Acyclic PM session rotation records keyed by retired `fromOriginSessionId`. Private gateway state, never /manifest. */
+  sessionRotations?: Record<string, SessionRotationRecord>;
   /** Per-origin-session saved option preferences for unified two-step optionMode="last". */
   sessionOptionPreferences?: Record<string, SessionOptionPreference>;
 }
 interface SessionAliasRecord { originSessionId: string; agent?: string; updatedAt: string }
 interface SessionOptionPreference { kind: 'standard' | 'acp'; selectedOptions: A2ASelectedOptions; updatedAt: string }
+export type SessionRotationReasonCode =
+  | 'INVALID_PARAMS'
+  | 'FORBIDDEN'
+  | 'TARGET_NOT_BOUND'
+  | 'TARGET_NOT_EMPTY'
+  | 'ALREADY_ROTATED'
+  | 'ROTATION_CYCLE'
+  | 'IDEMPOTENCY_CONFLICT'
+  | 'SESSION_ROTATED_OUT';
+export class SessionRotationError extends Error {
+  constructor(
+    readonly code: 'invalid' | 'forbidden' | 'not_found' | 'conflict',
+    readonly reasonCode: SessionRotationReasonCode,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'SessionRotationError';
+  }
+}
+const MAX_SESSION_ROTATION_DEPTH = 32;
+const sessionRotationReceiptSchema = z.object({
+  rotationId: z.string().min(1),
+  fromOriginSessionId: z.string().min(1),
+  toOriginSessionId: z.string().min(1),
+  host: z.string().min(1),
+  rotatedAt: z.string().min(1),
+  reason: z.string().optional(),
+  migrated: z.object({
+    jobs: z.array(z.string()),
+    todos: z.number().int().nonnegative(),
+    processRequests: z.number().int().nonnegative(),
+    executionNotices: z.number().int().nonnegative(),
+    remoteNotices: z.number().int().nonnegative(),
+    subscriptions: z.number().int().nonnegative(),
+    reviewerBindings: z.number().int().nonnegative(),
+    cases: z.number().int().nonnegative(),
+    heartbeatMigrated: z.boolean(),
+  }).strict(),
+  successionDepth: z.number().int().positive(),
+}).strict();
+export type SessionRotationReceipt = z.infer<typeof sessionRotationReceiptSchema>;
+const sessionRotationRecordSchema = z.object({
+  rotationId: z.string().min(1),
+  fromOriginSessionId: z.string().min(1),
+  toOriginSessionId: z.string().min(1),
+  host: z.string().min(1),
+  clientRequestId: z.string().min(1),
+  requestDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  rotatedAt: z.string().min(1),
+  reason: z.string().optional(),
+  receipt: sessionRotationReceiptSchema,
+}).strict();
+type SessionRotationRecord = z.infer<typeof sessionRotationRecordSchema>;
+const sessionRotateSchema = z.object({
+  fromOriginSessionId: z.string().trim().min(1).max(512),
+  toOriginSessionId: z.string().trim().min(1).max(512),
+  host: z.string().trim().min(1).max(128),
+  clientRequestId: z.string().trim().min(1).max(512),
+  reason: z.string().trim().max(1000).optional(),
+}).strict();
+const ROTATION_GUARDED_METHODS = new Set([
+  'execution_submit',
+  'execution_continue',
+  'execution_review',
+  'execution_cancel',
+  'execution_process_answer',
+  'async_todo_upsert',
+  'async_todo_delete',
+  'async_todo_dispatch',
+  'async_todo_review',
+  'ticket_proposal_decide',
+  'remote_agent_spawn',
+  'remote_agent_message',
+  'handoff_propose',
+  'handoff_decide',
+  'case_open',
+  'case_node_append',
+  'case_route_propose',
+  'case_route_decide',
+]);
 const terminal = CONTEXT_TERMINAL_STATES;
 /**
  * The ledger word for one wire task state. `wakePolicy` (§4.2) is expressed in ledger terms
@@ -1941,6 +2024,9 @@ export class RemoteAgentGateway {
     if (![1, 2].includes(state.version) || !Array.isArray(state.jobs) || !Array.isArray(state.notices)) throw new Error('Invalid gateway state');
     if (state.worktreeIsolations !== undefined) {
       state.worktreeIsolations = z.record(z.string(), worktreeIsolationRecordSchema).parse(state.worktreeIsolations);
+    }
+    if (state.sessionRotations !== undefined) {
+      state.sessionRotations = z.record(z.string(), sessionRotationRecordSchema).parse(state.sessionRotations);
     }
     if (state.taskHealth !== undefined) {
       state.taskHealth = z.object({
@@ -3730,16 +3816,57 @@ export class RemoteAgentGateway {
     // A root expansion OR an explicit todoIds filter is resolved BY the derivation, so the page is
     // then exactly the derived slice — otherwise `total` (derived) and `items` (unfiltered) disagree.
     const expanded = input.rootTodoId !== undefined || input.maxDepth !== undefined || input.todoIds !== undefined;
-    const items = expanded
+    const ownItems = expanded
       ? derived.scope.items
         .map(row => page.find(todo => derivedRowKey(todo) === derivedRowKey(row))
           ?? this.ledger.getAsyncTodo(input.originSessionId, row.todoId))
         .filter((todo): todo is TodoItemView => todo !== undefined)
         .map(todo => this.asyncTodoProjection(input.originSessionId, todo, derived.rows.get(derivedRowKey(todo))))
       : page.map(todo => this.asyncTodoProjection(input.originSessionId, todo, derived.rows.get(derivedRowKey(todo))));
+    if (!input.includePredecessors) {
+      return {
+        boardRevision: this.asyncTodoBoardRevision(input.originSessionId),
+        total: expanded ? derived.scope.pagination.total : scopedTodoIds.length,
+        offset: input.offset,
+        limit: input.limit,
+        items: ownItems,
+        derivedRelationsScope: derived.scope,
+      };
+    }
+    const seenIds = new Set(scopedTodoIds);
+    const merged: Array<{ origin: string; todo: TodoItemView }> = [];
+    for (const todo of this.ledger.listAsyncTodos(input.originSessionId, filter)) {
+      if (wanted && !wanted.has(todo.todoId)) continue;
+      merged.push({ origin: input.originSessionId, todo });
+    }
+    for (const pred of this.predecessorOriginsOf(input.originSessionId)) {
+      for (const todo of this.ledger.listAsyncTodos(pred, filter)) {
+        if (seenIds.has(todo.todoId)) continue;
+        if (wanted && !wanted.has(todo.todoId)) continue;
+        seenIds.add(todo.todoId);
+        merged.push({ origin: pred, todo });
+      }
+    }
+    const slice = merged.slice(input.offset, input.offset + input.limit);
+    const items = slice.map(entry => {
+      if (entry.origin === input.originSessionId) {
+        return this.asyncTodoProjection(entry.origin, entry.todo, derived.rows.get(derivedRowKey(entry.todo)));
+      }
+      const predDerived = deriveTodoRelationProjection(state, {
+        originSessionId: entry.origin,
+        ...((input.caseId ?? entry.todo.caseId) !== undefined ? { caseId: input.caseId ?? entry.todo.caseId } : {}),
+        todoIds: [entry.todo.todoId],
+        limit: 1,
+        offset: 0,
+      });
+      return {
+        ...this.asyncTodoProjection(entry.origin, entry.todo, predDerived.rows.get(derivedRowKey(entry.todo))),
+        inheritedFromOriginSessionId: entry.origin,
+      };
+    });
     return {
       boardRevision: this.asyncTodoBoardRevision(input.originSessionId),
-      total: expanded ? derived.scope.pagination.total : scopedTodoIds.length,
+      total: merged.length,
       offset: input.offset,
       limit: input.limit,
       items,
@@ -3750,11 +3877,18 @@ export class RemoteAgentGateway {
   /** `async_todo_get`: one todo (native Job/Step state and acceptance history included) or 404. */
   private asyncTodoGet(originSessionId: string, todoId: string,
     options: { caseId?: string; rootTodoId?: string; maxDepth?: number } = {}): Record<string, unknown> {
-    const todo = this.ledger.getAsyncTodo(originSessionId, todoId);
+    let ownerOrigin = originSessionId;
+    let todo = this.ledger.getAsyncTodo(originSessionId, todoId);
+    if (!todo) {
+      for (const pred of this.predecessorOriginsOf(originSessionId)) {
+        const hit = this.ledger.getAsyncTodo(pred, todoId);
+        if (hit) { ownerOrigin = pred; todo = hit; break; }
+      }
+    }
     if (!todo) throw new AsyncTodoError('not_found', `No async todo ${todoId} in origin scope`);
     // S1: the scope is the todo's OWN origin — a detail can never widen the allow-list.
     const derived = deriveTodoRelationProjection(this.ledger.readonlyState(), {
-      originSessionId,
+      originSessionId: ownerOrigin,
       ...((options.caseId ?? todo.caseId) !== undefined ? { caseId: options.caseId ?? todo.caseId } : {}),
       ...(options.rootTodoId !== undefined ? { rootTodoId: options.rootTodoId } : {}),
       ...(options.maxDepth !== undefined ? { maxDepth: options.maxDepth } : {}),
@@ -3764,8 +3898,9 @@ export class RemoteAgentGateway {
     });
     return {
       boardRevision: this.asyncTodoBoardRevision(originSessionId),
-      item: this.asyncTodoProjection(originSessionId, todo, derived.rows.get(derivedRowKey(todo))),
+      item: this.asyncTodoProjection(ownerOrigin, todo, derived.rows.get(derivedRowKey(todo))),
       derivedRelationsScope: derived.scope,
+      ...(ownerOrigin !== originSessionId ? { inheritedFromOriginSessionId: ownerOrigin } : {}),
     };
   }
 
@@ -8276,8 +8411,221 @@ export class RemoteAgentGateway {
     return next ?? params;
   }
 
+  /** Immediate-first predecessor origins reachable along `sessionRotations`, bounded and cycle-safe. */
+  private predecessorOriginsOf(originSessionId: string): string[] {
+    const rotations = this.state.sessionRotations;
+    if (!rotations) return [];
+    const predecessors: string[] = [];
+    const visited = new Set<string>([originSessionId]);
+    let frontier = [originSessionId];
+    while (frontier.length > 0 && predecessors.length < MAX_SESSION_ROTATION_DEPTH) {
+      const nextFrontier: string[] = [];
+      for (const target of frontier) {
+        for (const record of Object.values(rotations)) {
+          if (record.toOriginSessionId !== target || visited.has(record.fromOriginSessionId)) continue;
+          visited.add(record.fromOriginSessionId);
+          predecessors.push(record.fromOriginSessionId);
+          nextFrontier.push(record.fromOriginSessionId);
+          if (predecessors.length >= MAX_SESSION_ROTATION_DEPTH) return predecessors;
+        }
+      }
+      frontier = nextFrontier;
+    }
+    return predecessors;
+  }
+
+  private resolveReadableJobOrigin(originSessionId: string, jobId: string): { ownerOrigin: string; inherited: boolean } | undefined {
+    const owner = this.ledger.ownerOriginOfJob(jobId);
+    if (!owner) return undefined;
+    if (owner === originSessionId) return { ownerOrigin: owner, inherited: false };
+    return this.predecessorOriginsOf(originSessionId).includes(owner)
+      ? { ownerOrigin: owner, inherited: true }
+      : undefined;
+  }
+
+  private assertNotRotatedOut(originSessionId: string, method: string): void {
+    const record = this.state.sessionRotations && Object.hasOwn(this.state.sessionRotations, originSessionId)
+      ? this.state.sessionRotations[originSessionId] : undefined;
+    if (record) {
+      throw new SessionRotationError(
+        'conflict',
+        'SESSION_ROTATED_OUT',
+        `Session ${originSessionId} was rotated out to ${record.toOriginSessionId}; ${method} is rejected on the retired shell`,
+      );
+    }
+  }
+
+  private rotateSession(input: z.output<typeof sessionRotateSchema>): SessionRotationReceipt {
+    const from = this.resolveOriginSessionId(input.fromOriginSessionId);
+    const to = this.resolveOriginSessionId(input.toOriginSessionId);
+    const requestDigest = createHash('sha256').update(JSON.stringify({
+      fromOriginSessionId: from,
+      toOriginSessionId: to,
+      host: input.host,
+      reason: input.reason ?? null,
+    })).digest('hex');
+    const rotations = this.state.sessionRotations ?? {};
+    const existingByRequest = Object.values(rotations).find(record => record.clientRequestId === input.clientRequestId);
+    if (existingByRequest) {
+      if (existingByRequest.requestDigest !== requestDigest) {
+        throw new SessionRotationError(
+          'conflict',
+          'IDEMPOTENCY_CONFLICT',
+          `clientRequestId ${input.clientRequestId} was already used for a different session_rotate request`,
+        );
+      }
+      return structuredClone(existingByRequest.receipt);
+    }
+    if (from === to) {
+      throw new SessionRotationError('invalid', 'INVALID_PARAMS', 'fromOriginSessionId and toOriginSessionId must differ');
+    }
+    if (!this.sessions.hostNames().includes(input.host)) {
+      throw new SessionRotationError('invalid', 'INVALID_PARAMS', `Unknown session host: ${input.host}`);
+    }
+    if (Object.hasOwn(rotations, from)) {
+      throw new SessionRotationError('conflict', 'ALREADY_ROTATED', `Session ${from} was already rotated out to ${rotations[from]!.toOriginSessionId}`);
+    }
+    const predecessors = this.predecessorOriginsOf(from);
+    if (predecessors.includes(to) || Object.hasOwn(rotations, to)) {
+      throw new SessionRotationError('conflict', 'ROTATION_CYCLE', `Rotation from ${from} to ${to} would create a cycle or target a retired shell`);
+    }
+    if (predecessors.length + 1 > MAX_SESSION_ROTATION_DEPTH) {
+      throw new SessionRotationError('conflict', 'ROTATION_CYCLE', `Session rotation succession depth exceeds maximum ${MAX_SESSION_ROTATION_DEPTH}`);
+    }
+    const bindingStatus = this.sessions.getBindingStatus(to);
+    if (!bindingStatus.bound || !bindingStatus.binding || bindingStatus.binding.host !== input.host) {
+      throw new SessionRotationError('conflict', 'TARGET_NOT_BOUND', `Target session ${to} must be bound to host ${input.host} before session_rotate`);
+    }
+    const targetHasJobs = this.ledger.hasActiveOwnershipForOrigin(to)
+      || this.state.jobs.some(job => job.originSessionId === to)
+      || (this.state.executionNotices ?? []).some(item => item.originSessionId === to && !item.processedAt)
+      || this.state.notices.some(record => record.notice.originSessionId === to && !record.acknowledged);
+    if (targetHasJobs) {
+      throw new SessionRotationError('conflict', 'TARGET_NOT_EMPTY', `Target session ${to} must not own existing jobs, todos, or unacknowledged notices`);
+    }
+
+    const extraUnsettledJobIds = new Set<string>();
+    for (const req of this.state.processRequests ?? []) {
+      if (req.status !== 'pending') continue;
+      if (this.ledger.ownerOriginOfJob(req.jobId) === from) {
+        extraUnsettledJobIds.add(req.jobId);
+        continue;
+      }
+      const ancestor = this.ancestorJobsOf(req.jobId).find(item => item.originSessionId === from);
+      if (ancestor) extraUnsettledJobIds.add(ancestor.jobId);
+    }
+    for (const notice of this.state.executionNotices ?? []) {
+      if (notice.originSessionId === from && !notice.processedAt) extraUnsettledJobIds.add(notice.jobId);
+    }
+    for (const record of this.state.notices) {
+      if (record.acknowledged || record.notice.originSessionId !== from) continue;
+      const wrapper = this.state.jobs.find(item => item.originSessionId === from && item.taskId === record.notice.taskId);
+      if (wrapper?.ledgerJobId) extraUnsettledJobIds.add(wrapper.ledgerJobId);
+    }
+
+    const rotationId = randomUUID();
+    const rotatedAt = new Date(this.now()).toISOString();
+    const unsettledJobIds = new Set(this.ledger.listUnsettledJobIdsForOrigin(from, extraUnsettledJobIds));
+    const ledgerResult = this.ledger.rotateOriginOwnership({
+      fromOriginSessionId: from,
+      toOriginSessionId: to,
+      jobIds: unsettledJobIds,
+      rotationId,
+      ...(input.reason !== undefined ? { reason: input.reason } : {}),
+      now: rotatedAt,
+    });
+    const migratedJobSet = new Set(ledgerResult.migratedJobIds);
+
+    for (const job of this.state.jobs) {
+      if (job.originSessionId === from && job.ledgerJobId && migratedJobSet.has(job.ledgerJobId)) {
+        job.originSessionId = to;
+      }
+    }
+    let executionNoticesCount = 0;
+    for (const notice of this.state.executionNotices ?? []) {
+      if (notice.originSessionId === from && !notice.processedAt) {
+        notice.originSessionId = to;
+        executionNoticesCount += 1;
+      }
+    }
+    let remoteNoticesCount = 0;
+    for (const record of this.state.notices) {
+      if (record.notice.originSessionId === from && !record.acknowledged) {
+        record.notice.originSessionId = to;
+        remoteNoticesCount += 1;
+      }
+    }
+    let subscriptionsCount = 0;
+    for (const sub of this.state.subscriptions ?? []) {
+      if (sub.originSessionId === from && (sub.scope !== 'job' || !sub.jobId || migratedJobSet.has(sub.jobId))) {
+        sub.originSessionId = to;
+        subscriptionsCount += 1;
+      }
+    }
+    for (const cancel of Object.values(this.state.executionCancellations ?? {})) {
+      if (cancel.originSessionId === from && cancel.status !== 'completed') {
+        cancel.originSessionId = to;
+      }
+    }
+    let reviewerBindingsCount = 0;
+    if (this.state.reviewerSessionBindings) {
+      for (const [key, binding] of Object.entries({ ...this.state.reviewerSessionBindings })) {
+        if (binding.originSessionId === from && migratedJobSet.has(binding.jobId)) {
+          delete this.state.reviewerSessionBindings[key];
+          this.state.reviewerSessionBindings[ledgerKey(to, binding.jobId)] = { ...binding, originSessionId: to };
+          reviewerBindingsCount += 1;
+        }
+      }
+    }
+    const processRequestsCount = (this.state.processRequests ?? []).filter(
+      req => req.status === 'pending' && migratedJobSet.has(req.jobId),
+    ).length;
+
+    const receipt: SessionRotationReceipt = {
+      rotationId,
+      fromOriginSessionId: from,
+      toOriginSessionId: to,
+      host: input.host,
+      rotatedAt,
+      ...(input.reason !== undefined ? { reason: input.reason } : {}),
+      migrated: {
+        jobs: ledgerResult.migratedJobIds,
+        todos: ledgerResult.migratedTodoCount,
+        processRequests: processRequestsCount,
+        executionNotices: executionNoticesCount,
+        remoteNotices: remoteNoticesCount,
+        subscriptions: subscriptionsCount,
+        reviewerBindings: reviewerBindingsCount,
+        cases: ledgerResult.migratedCaseCount,
+        heartbeatMigrated: ledgerResult.heartbeatMigrated,
+      },
+      successionDepth: predecessors.length + 1,
+    };
+    const nextRotations = this.state.sessionRotations ?? (this.state.sessionRotations = {});
+    nextRotations[from] = {
+      rotationId,
+      fromOriginSessionId: from,
+      toOriginSessionId: to,
+      host: input.host,
+      clientRequestId: input.clientRequestId,
+      requestDigest,
+      rotatedAt,
+      ...(input.reason !== undefined ? { reason: input.reason } : {}),
+      receipt,
+    };
+    this.save();
+    this.flush();
+    return structuredClone(receipt);
+  }
+
   private async invokeMethod(method: string, params: unknown, options?: { executionQueryPollingGuard?: boolean }): Promise<unknown> {
     params = this.canonicalizeSessionParams(method, params);
+    if (ROTATION_GUARDED_METHODS.has(method) && params && typeof params === 'object' && !Array.isArray(params)) {
+      const origin = (params as { originSessionId?: unknown }).originSessionId;
+      if (typeof origin === 'string' && origin.trim()) {
+        this.assertNotRotatedOut(origin.trim(), method);
+      }
+    }
     if (Object.hasOwn(DISCOVERY_METHODS, method)) {
       if (!this.projectDiscovery) throw new Error('Project discovery is disabled; configure projectDiscovery in the trusted gateway configuration');
       return this.projectDiscovery.invoke(method, params);
@@ -8552,6 +8900,13 @@ export class RemoteAgentGateway {
       const input = executionGetSchema.parse(schemaParams);
       const resolvedJobId = input.jobId;
       if (!resolvedJobId) throw new Error(clientRequestId ? `No job found for clientRequestId ${clientRequestId}` : 'Job not found');
+      const readable = this.resolveReadableJobOrigin(input.originSessionId, resolvedJobId);
+      if (readable?.inherited) {
+        return {
+          ...this.ledgerView(readable.ownerOrigin, resolvedJobId, input.includeDelegationMirror ? { delegationMirror: true } : undefined),
+          ...(clientRequestId ? { clientRequestId, requestLookup: this.findJobByClientRequestId(readable.ownerOrigin, clientRequestId) } : {}),
+        };
+      }
       const job = this.ledger.get(input.originSessionId, resolvedJobId);
       const raw = this.state.jobs.find(item => item.attemptId === job.currentAttemptId);
       const reminder = options?.executionQueryPollingGuard === true
@@ -8592,19 +8947,61 @@ export class RemoteAgentGateway {
     if (method === 'execution_list') {
       const rawList = params && typeof params === 'object' && !Array.isArray(params) ? params as Record<string, unknown> : {};
       const clientRequestId = typeof rawList.clientRequestId === 'string' ? rawList.clientRequestId : undefined;
-      const { clientRequestId: _ignored, ...schemaParams } = rawList;
+      if (rawList.includePredecessors !== undefined && typeof rawList.includePredecessors !== 'boolean') {
+        throw new Error('includePredecessors must be a boolean');
+      }
+      const includePredecessors = rawList.includePredecessors === true;
+      const { clientRequestId: _ignored, includePredecessors: _ignoredPred, ...schemaParams } = rawList;
       const input = executionListSchema.parse(schemaParams);
-      let jobs = this.ledger.list(input.originSessionId).filter(job => (!input.targetId || job.targetId === input.targetId) && (!input.executionStatus || job.executionStatus === input.executionStatus));
+      const origins = includePredecessors
+        ? [input.originSessionId, ...this.predecessorOriginsOf(input.originSessionId)]
+        : [input.originSessionId];
+      const seenJobIds = new Set<string>();
+      let jobs = origins.flatMap(origin => this.ledger.list(origin)).filter(job => {
+        if (seenJobIds.has(job.jobId)) return false;
+        seenJobIds.add(job.jobId);
+        return (!input.targetId || job.targetId === input.targetId)
+          && (!input.executionStatus || job.executionStatus === input.executionStatus);
+      });
+      if (includePredecessors) {
+        jobs.sort((a, b) => (a.updatedAt === b.updatedAt ? (a.jobId < b.jobId ? -1 : 1) : (a.updatedAt < b.updatedAt ? 1 : -1)));
+      }
       if (clientRequestId) {
-        const hit = this.findJobByClientRequestId(input.originSessionId, clientRequestId);
+        const hit = origins.map(origin => this.findJobByClientRequestId(origin, clientRequestId)).find(Boolean);
         jobs = hit ? jobs.filter(job => job.jobId === hit.jobId) : [];
       }
       return { jobs: jobs.slice(input.offset, input.offset + input.limit), total: jobs.length, offset: input.offset, limit: input.limit,
-        ...(clientRequestId ? { clientRequestId, requestLookup: this.findJobByClientRequestId(input.originSessionId, clientRequestId) } : {}) };
+        ...(clientRequestId ? { clientRequestId, requestLookup: origins.map(origin => this.findJobByClientRequestId(origin, clientRequestId)).find(Boolean) } : {}) };
     }
     if (method === 'execution_events') {
-      const input = executionEventsSchema.parse(params);
-      const events = this.ledger.events(input.originSessionId, input.jobId, input.afterSequence), page = events.slice(0, input.limit);
+      const rawEvents = params && typeof params === 'object' && !Array.isArray(params) ? params as Record<string, unknown> : {};
+      if (rawEvents.includePredecessors !== undefined && typeof rawEvents.includePredecessors !== 'boolean') {
+        throw new Error('includePredecessors must be a boolean');
+      }
+      const includePredecessors = rawEvents.includePredecessors === true;
+      const { includePredecessors: _ignoredPred, ...schemaParams } = rawEvents;
+      const input = executionEventsSchema.parse(schemaParams);
+      if (input.jobId) {
+        const ownerOrigin = input.jobId.startsWith(ASYNC_TODO_EVENT_JOB_PREFIX)
+          ? input.originSessionId
+          : (this.resolveReadableJobOrigin(input.originSessionId, input.jobId)?.ownerOrigin ?? input.originSessionId);
+        const events = this.ledger.events(ownerOrigin, input.jobId, input.afterSequence), page = events.slice(0, input.limit);
+        return { sourceId: this.ledger.sourceId, events: page, hasMore: events.length > page.length, nextSequence: page.at(-1)?.sequence };
+      }
+      if (!includePredecessors) {
+        const events = this.ledger.events(input.originSessionId, input.jobId, input.afterSequence), page = events.slice(0, input.limit);
+        return { sourceId: this.ledger.sourceId, events: page, hasMore: events.length > page.length, nextSequence: page.at(-1)?.sequence };
+      }
+      const seenEventIds = new Set<string>();
+      const events = [input.originSessionId, ...this.predecessorOriginsOf(input.originSessionId)]
+        .flatMap(origin => this.ledger.events(origin, undefined, input.afterSequence))
+        .filter(event => {
+          if (seenEventIds.has(event.eventId)) return false;
+          seenEventIds.add(event.eventId);
+          return true;
+        })
+        .sort((a, b) => a.sequence - b.sequence);
+      const page = events.slice(0, input.limit);
       return { sourceId: this.ledger.sourceId, events: page, hasMore: events.length > page.length, nextSequence: page.at(-1)?.sequence };
     }
     if (method === 'step_decide') {
@@ -8876,7 +9273,8 @@ export class RemoteAgentGateway {
     }
     if (method === 'execution_process_requests') {
       const input = executionJobSchema.parse(params);
-      this.ledger.get(input.originSessionId, input.jobId);
+      const readable = this.resolveReadableJobOrigin(input.originSessionId, input.jobId);
+      this.ledger.get(readable?.ownerOrigin ?? input.originSessionId, input.jobId);
       // P0.5: a parent reads its whole delegation subtree, newest first, each row keeping its own
       // `requestId` and naming `sourceJobId` (the child that opened it).
       return { requests: this.processRequestsInSubtree(input.jobId) };
@@ -8927,6 +9325,12 @@ export class RemoteAgentGateway {
     if (method === 'session_bind') return this.sessions.bind(sessionBindSchema.parse(params));
     // Private SuperAgent capability channel: intentionally absent from REMOTE_AGENT_METHODS / manifest.
     if (method === 'session_capability_declare') return this.sessions.declareCapabilities(sessionCapabilityDeclareSchema.parse(params));
+    // Private SuperAgent rotation RPC: intentionally absent from REMOTE_AGENT_METHODS / manifest.
+    if (method === 'session_rotate') {
+      const result = this.rotateSession(sessionRotateSchema.parse(params));
+      void this.reconcile().catch(() => {});
+      return result;
+    }
     // PRIVATE ops RPC: controlled host-entry migration. Deliberately absent from REMOTE_AGENT_METHODS
     // and the published /manifest (byte-exact snapshot); reachable only over loopback /invoke.
     if (method === 'session_host_migrate') {
@@ -13568,7 +13972,7 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
       if (req.headers.origin) return json(res, 403, { error: 'Browser-origin invocation is not allowed' });
       const request = z.object({ method: string.optional(), capability: string.optional(), params: z.unknown() }).parse(await body(req));
       rejectedMethod = request.method ?? request.capability;
-      if (rejectedMethod === 'session_capability_declare') {
+      if (rejectedMethod === 'session_capability_declare' || rejectedMethod === 'session_rotate') {
         const expected = Buffer.from(process.env[gateway.config.superagentCapabilityTokenEnv] ?? '');
         const supplied = Buffer.from(String(req.headers['x-1agents-superagent-token'] ?? ''));
         if (expected.length === 0 || supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
@@ -13600,6 +14004,10 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
       if (error instanceof RoomError) {
         const status = error.code === 'not_found' ? 404 : error.code === 'forbidden' ? 403 : error.code === 'conflict' || error.code === 'full' ? 409 : 400;
         return json(res, status, { error: error.code, message: error.message });
+      }
+      if (error instanceof SessionRotationError) {
+        const status = error.code === 'forbidden' ? 403 : error.code === 'not_found' ? 404 : error.code === 'conflict' ? 409 : 400;
+        return json(res, status, { error: error.reasonCode, message: error.message });
       }
       if (error instanceof CaseError) return json(res, error.code === 'not_found' ? 404 : error.code === 'conflict' ? 409 : 400,
         { error: error.code, message: error.message });

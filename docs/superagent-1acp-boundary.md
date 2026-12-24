@@ -75,3 +75,7 @@
 
 1. 是否给 A 引入 case 语义？（两边建议：不做，只保留显式 `caseId` 透传。）
 2. 事件推送 / 订阅改造是否单独立单？（两边建议：立单，不混 PR 5。）
+
+## 8. 后续双边契约互链
+
+- **PM 会话换壳与 ACP 受控启动契约（2026-12-24，Phase 0 已冻结）**：见 [pm-session-rotation-and-acp-launch-contract.md](design/pm-session-rotation-and-acp-launch-contract.md)（涵盖 A1 `profiles.json` `launch.customAgent`/`launch.appDataDir`、常驻 PM `timeline_*` 裁剪及初始化时序、B1 私有 RPC `session_rotate` 三层归属与只读继任链、以及 `agent-preset/selected` 协作约定）。
