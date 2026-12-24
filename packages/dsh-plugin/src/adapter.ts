@@ -463,7 +463,10 @@ export class AcpAdapter implements LlmAdapter {
     }
     const name = input.agentPreset.slice('oneagents-acp-'.length);
     if (!this.config.agents.includes(name)) {
-      throw Object.assign(new Error(`ACP Agent preset "${input.agentPreset}" is not enabled on this host`), { code: 'PRESET_UNSUPPORTED' });
+      throw Object.assign(new Error(`ACP Agent preset "${input.agentPreset}" is not enabled on this host`), {
+        code: 'PRESET_UNSUPPORTED',
+        availablePresets: ['standard', ...this.config.agents.map(agent => `oneagents-acp-${agent}`)],
+      });
     }
     const endpoint = new URL(`/agents/${encodeURIComponent(name)}`, this.config.serviceUrl);
     endpoint.protocol = endpoint.protocol === 'https:' ? 'wss:' : 'ws:';

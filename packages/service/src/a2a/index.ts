@@ -6,7 +6,7 @@ export { A2AResubmitError } from './resubmit.js';
 export { WorkbenchUi, WORKBENCH_UI_PATH, isAgentRequest, sameOriginBrowser, serveWorkbenchPage } from './workbench-ui.js';
 export type { A2AResubmission, A2AResubmitCode, A2ASessionTask } from './resubmit.js';
 export { FileA2AStore } from './store.js';
-export type { A2AAcpConfigOption, A2AAcpConfigOptionChoice, A2AAcpModeOption, A2AAcpOptionItem, A2AAcpOptions, A2ABackend, A2ACloseResult, A2AOptionCatalog, A2AOptionMode, A2APrepareInput, A2ARunResult, A2ASelectedOptions, A2ASessionStatus, A2ATarget, A2APreflightInput, A2APreflightRequirements, A2APreflightReport, A2ARoleSkills } from './types.js';
+export type { A2AAcpConfigOption, A2AAcpConfigOptionChoice, A2AAcpModeOption, A2AAcpOptionItem, A2AAcpOptions, A2ABackend, A2ACloseResult, A2AOptionCatalog, A2AOptionCatalogInput, A2AOptionMode, A2APrepareInput, A2ARunResult, A2ASelectedOptions, A2ASessionStatus, A2ATarget, A2APreflightInput, A2APreflightRequirements, A2APreflightReport, A2ARoleSkills } from './types.js';
 export { bindA2AExecution, currentA2AExecution, unbindA2AExecution } from './execution-binding.js';
 export type { A2AExecutionRef } from './execution-binding.js';
 export { A2ADispatchRejectedError, a2aRoleSkillsSchema } from './types.js';
@@ -14,6 +14,26 @@ export type { A2AExecutionOptions } from './executor.js';
 export { a2aPreflightInputSchema, a2aPreflightRequirementsSchema, a2aPreflightReportSchema, A2APreflightError, runA2APreflight } from './preflight.js';
 export { a2aModelCatalogSchema } from './model-catalog.js';
 export type { A2AModelCatalog } from './model-catalog.js';
+export {
+  a2aOptionCatalogSchema,
+  classifyUnknownPresetError,
+  DEFAULT_OPTION_CATALOG_CACHE_TTL_MS,
+  DEFAULT_OPTION_CATALOG_TIMEOUT_MS,
+  DispatchPreflightError,
+  migrateAcpOptionId,
+  MODEL_ALIAS_CANONICAL,
+  OptionCatalogCache,
+  optionCatalogCacheKey,
+  resolveAcpOptionChoice,
+  resolveStandardCatalogModel,
+  validateDispatchOptionsAgainstCatalog,
+} from './dispatch-preflight.js';
+export type {
+  DispatchPreflightErrorCode,
+  OptionCatalogLookupResult,
+  ValidateDispatchOptionsInput,
+  ValidateDispatchOptionsResult,
+} from './dispatch-preflight.js';
 export { a2aResultContractSchema, A2AResultValidationError, clearHostUsage, createA2AResultMetadata, hostCostUsd, MAX_HOST_COST_USD, recordHostUsage, sanitizeHostUsage, saveA2AResultMetadata, takeHostUsage } from './result-metadata.js';
 export type { A2AHostUsage, A2AResultContract, A2AVerifiedArtifact, A2AResultMetadata, A2AGitDelivery } from './result-metadata.js';
 export { RemoteAgentGateway, serveA2AGateway, REMOTE_AGENT_METHODS, buildGatewayServiceManifest, methodContractViolations, EXECUTION_QUERY_POLLING_BYPASS_HEADER } from './gateway.js';
