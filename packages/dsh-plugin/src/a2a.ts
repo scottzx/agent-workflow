@@ -117,6 +117,7 @@ export async function mountDshA2A(ctx: Context, options: DshA2AOptions, stateDir
       routes.push(ctx.webServer.register({ kind: 'exact', path: server.path, auth: 'anonymous', handler: server.handler }));
       routes.push(ctx.webServer.register({ kind: 'exact', path: `${server.path}/preflight`, auth: 'anonymous', handler: server.handler }));
       routes.push(ctx.webServer.register({ kind: 'exact', path: `${server.path}/model-catalog`, auth: 'anonymous', handler: server.handler }));
+      routes.push(ctx.webServer.register({ kind: 'exact', path: `${server.path}/option-catalog`, auth: 'anonymous', handler: server.handler }));
       routes.push(ctx.webServer.register({ kind: 'exact', path: `${server.path}/sessions/close`, auth: 'anonymous', handler: server.handler }));
       routes.push(ctx.webServer.register({ kind: 'exact', path: `${server.path}/sessions/status`, auth: 'anonymous', handler: server.handler }));
       routes.push(ctx.webServer.register({ kind: 'exact', path: `${server.path}/sessions/delete`, auth: 'anonymous', handler: server.handler }));
