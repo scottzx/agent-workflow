@@ -698,6 +698,7 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
         status: sessionId => adapter.sessionStatus(sessionId),
         probeOptions: probe => adapter.probeOptions(probe),
         setTaskOptions: (sessionId, opts) => adapter.setTaskOptions(sessionId, opts),
+        enabledPresets: () => config.agents.map(agent => `oneagents-acp-${agent}`),
       }, host => { mountedReview.host = host; mountedHost.current = host; }, false);
       track(installA2AManualRecoveryObserver(ctx, {
         getHost: () => mountedHost.current,

@@ -11,6 +11,7 @@ import { a2aRequestId } from './request-id.js';
 import { FileA2AStore } from './store.js';
 import { A2ADispatchRejectedError, type A2ABackend } from './types.js';
 import { a2aModelCatalogSchema } from './model-catalog.js';
+import { a2aOptionCatalogSchema, classifyUnknownPresetError } from './dispatch-preflight.js';
 import { a2aPreflightInputSchema } from './preflight.js';
 import { ArtifactContentError, readVerifiedArtifact } from './artifact-content.js';
 import type { A2AVerifiedArtifact } from './result-metadata.js';
@@ -311,6 +312,65 @@ export async function createA2AServer(options: A2AServerOptions): Promise<{
         const invalid = error instanceof Error && /body exceeds|takes no parameters/.test(error.message);
         res.writeHead(invalid ? 400 : 502, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: invalid ? 'Invalid model catalog request' : 'Model catalog unavailable' }));
+      }
+      return;
+    }
+    // Same credential boundary as model-catalog: read-only preset/option catalog for standard or ACP presets.
+    if (req.url === `${path}/option-catalog`) {
+      if (!options.backend.optionCatalog) {
+        res.writeHead(501, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: 'Host option catalog is not supported' })); return;
+      }
+      try {
+        const chunks: Buffer[] = [];
+        let size = 0;
+        for await (const chunk of req) {
+          const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          size += buffer.length;
+          if (size > 4096) throw new Error('Option catalog body exceeds 4 KiB');
+          chunks.push(buffer);
+        }
+        const text = Buffer.concat(chunks).toString('utf8').trim();
+        const raw = text ? JSON.parse(text) as unknown : {};
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Option catalog body must be a JSON object');
+        const record = raw as Record<string, unknown>;
+        for (const key of Object.keys(record)) {
+          if (key !== 'agentPreset' && key !== 'cwd') throw new Error(`Unknown option catalog field: ${key}`);
+        }
+        let agentPreset: string | undefined;
+        if (record.agentPreset !== undefined) {
+          if (typeof record.agentPreset !== 'string' || !record.agentPreset.trim() || record.agentPreset.length > 256 || /[\u0000-\u001f\u007f]/.test(record.agentPreset)) {
+            throw new Error('Invalid option catalog agentPreset');
+          }
+          agentPreset = record.agentPreset.trim();
+        }
+        let cwd: string | undefined;
+        if (record.cwd !== undefined) {
+          if (typeof record.cwd !== 'string' || !record.cwd.trim() || record.cwd.length > 4096 || record.cwd.includes('\0')) {
+            throw new Error('Invalid option catalog cwd');
+          }
+          cwd = record.cwd.trim();
+        }
+        const catalog = a2aOptionCatalogSchema.parse(await options.backend.optionCatalog({
+          ...(agentPreset !== undefined ? { agentPreset } : {}),
+          ...(cwd !== undefined ? { cwd } : {}),
+        }));
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify(catalog));
+      } catch (error) {
+        const classified = classifyUnknownPresetError(error);
+        if (classified.isUnknownPreset) {
+          res.writeHead(404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({
+            error: classified.message ?? 'Unknown agent preset',
+            code: 'UNKNOWN_AGENT_PRESET',
+            ...(classified.availablePresets?.length ? { availablePresets: classified.availablePresets } : {}),
+          }));
+          return;
+        }
+        const invalid = error instanceof SyntaxError
+          || (error instanceof Error && /body exceeds|must be a JSON object|Unknown option catalog field|Invalid option catalog/.test(error.message));
+        res.writeHead(invalid ? 400 : 502, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: invalid ? 'Invalid option catalog request' : 'Option catalog unavailable' }));
       }
       return;
     }

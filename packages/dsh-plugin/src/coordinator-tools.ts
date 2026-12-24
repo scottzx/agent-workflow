@@ -389,10 +389,14 @@ async function taskReview(gateway: CoordinatorGateway, ctx: CoordinatorContext, 
   // courtesy task-query window make this internal read see an older snapshot.
   const jobView = compact(await gateway.invoke('execution_get', { originSessionId: ctx.sessionId, jobId: args.jobId }, { bypassPollingGuard: true }));
   const boundTodoIds = boundTodoIdsOf(jobView);
-  if (typeof jobView.asyncTodoQueueId === 'string' || explicitTodoId !== undefined) {
+  const queueJob = typeof jobView.asyncTodoQueueId === 'string';
+  const hasBoundAsyncTodo = typeof jobView.asyncTodoId === 'string';
+  if (queueJob || explicitTodoId !== undefined || hasBoundAsyncTodo) {
     let todoId = explicitTodoId;
     if (todoId === undefined) {
-      if (boundTodoIds.length !== 1) {
+      // Queues and multiple bindings always demand an explicit todoId; only one bound asyncTodoId
+      // on a non-queue job is unambiguous enough to fill in automatically.
+      if (queueJob || !hasBoundAsyncTodo || boundTodoIds.length !== 1) {
         throw new Error(`任务 ${String(args.jobId)} 绑定了 ${boundTodoIds.length} 个 Todo；请显式传 todoId（不猜选）`);
       }
       todoId = boundTodoIds[0]!;

@@ -621,15 +621,18 @@ test('M2/M3: execution_review refuses a self-reported person everywhere but keep
   assert.equal(traditionalCoach.status, 200, JSON.stringify(traditionalCoach.body));
   assert.equal(traditionalCoach.body.reviewStatus, 'accepted');
 
-  // (b) A HORIZONTAL single-Todo job (only `asyncTodoId`): person 403, coach acceptance allowed.
+  // (b) A HORIZONTAL single-Todo job (only `asyncTodoId`) is reviewed through async_todo_review too:
+  //     person is 403 first, and coach execution_review is refused instead of silently settling the
+  //     result without writing todo.reviews / the lifecycle.
   const horizontal = seedHorizontalTodo(ledger, { todoId: 'h-review', title: '横向验收', goal: '完成横向验收' });
   const horizontalAttemptId = ledger.get(ORIGIN, horizontal.jobId).currentAttemptId;
   completeAttempt(horizontal.jobId, horizontalAttemptId);
   const horizontalPerson = await f.invoke('execution_review', reviewParams(horizontal.jobId, horizontalAttemptId, { kind: 'person' }));
   assert.equal(horizontalPerson.status, 403, JSON.stringify(horizontalPerson.body));
   const horizontalCoach = await f.invoke('execution_review', reviewParams(horizontal.jobId, horizontalAttemptId, { kind: 'coach' }));
-  assert.equal(horizontalCoach.status, 200, JSON.stringify(horizontalCoach.body));
-  assert.equal(horizontalCoach.body.reviewStatus, 'accepted');
+  assert.equal(horizontalCoach.status, 400, JSON.stringify(horizontalCoach.body));
+  assert.match(String(horizontalCoach.body?.error), /async_todo_review/);
+  assert.equal(ledger.get(ORIGIN, horizontal.jobId).acceptanceHistory.length, 0, 'the refused review writes no acceptance');
 
   // (c) A VERTICAL queue job is refused outright (per item reviews only), and person is refused first.
   const queue = seedQueue(ledger, [todoInput('rq1'), todoInput('rq2')], { queueId: 'queue-review' });

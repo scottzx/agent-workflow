@@ -192,7 +192,7 @@ export const COORDINATOR_TOOLS: readonly CoordinatorToolSpec[] = [
     parameters: {
       action: { type: 'string', enum: ['dispatch', 'continue', 'query', 'review', 'cancel', 'ack'], description: '动作：dispatch / continue / query / review / cancel / ack。' },
       // dispatch: mandatory Todo 4-choose-1
-      todoId: idStr('dispatch：引用待办板已有单条 todoId。'),
+      todoId: idStr('dispatch：引用待办板已有单条 todoId；review：Async Todo 的逐项验收目标（未传且 Job 只绑定唯一 asyncTodoId 时自动路由 async_todo_review；多绑定或队列任务必填）。'),
       todo: { ...todoItemProperty, description: 'dispatch：内联单条 Todo（需显式 todoId 与有效 goal）。' },
       todoIds: todoIdsArray('dispatch：引用待办板已有 2..50 条 todoId 组成纵向队列。', 2, 50),
       todos: { type: 'array', description: 'dispatch：内联 2..50 条有序渐进式 Todo 队列。', minItems: 2, maxItems: 50, items: todoItemProperty },

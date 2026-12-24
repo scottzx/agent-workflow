@@ -9,7 +9,7 @@ import type { ContentBlock, MessageId, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent, SessionId, TurnEndReason } from '@deepseek-ai/dsh-session';
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller';
 import type {} from '@deepseek-ai/dsh-api-settings-controller';
-import { A2ADispatchRejectedError, A2APreflightError, bindA2AExecution, clearHostUsage, recordHostUsage, runA2APreflight, unbindA2AExecution, type A2AAcpOptions, type A2ABackend, type A2AExecutionRef, type A2AHostUsage, type A2AOptionCatalog, type A2APreflightInput, type A2APreflightReport, type A2APrepareInput, type A2ARunResult, type A2ATarget } from '@1agents/acp-service/a2a';
+import { A2ADispatchRejectedError, A2APreflightError, bindA2AExecution, clearHostUsage, recordHostUsage, runA2APreflight, unbindA2AExecution, type A2AAcpOptions, type A2ABackend, type A2AExecutionRef, type A2AHostUsage, type A2AOptionCatalog, type A2AOptionCatalogInput, type A2APreflightInput, type A2APreflightReport, type A2APrepareInput, type A2ARunResult, type A2ATarget } from '@1agents/acp-service/a2a';
 import { revokeDreamMateJobToken } from './mcp-registry.js';
 import { toSafeError } from '@1agents/acp-service/runtime';
 import { nativeTurnSafeError } from './native-failure.js';
@@ -24,6 +24,8 @@ export interface SessionControl {
   status(sessionId: string): Promise<{ attached: boolean; activeTurn: boolean; lastUsedAt?: string }>;
   probeOptions?(input: { agentPreset: string; cwd: string; signal?: AbortSignal }): Promise<A2AOptionCatalog>;
   setTaskOptions?(sessionId: string, options: A2AAcpOptions | undefined): void;
+  /** Optional list of ACP preset ids enabled on this host (e.g. `oneagents-acp-antigravity`). */
+  enabledPresets?: () => readonly string[];
 }
 
 function sessionError(code: 'SESSION_NOT_FOUND' | 'SESSION_DELETED' | 'SESSION_CONFLICT' | 'MODEL_UNAVAILABLE' | 'MODEL_SELECTION_UNSUPPORTED' | 'UNKNOWN_MODEL_OR_GROUP' | 'SANDBOX_UNAVAILABLE' | 'PATH_FENCE_UNAVAILABLE', message: string): Error {
@@ -712,6 +714,139 @@ export class DshA2ABackend implements A2ABackend {
   /** Standard routes currently advertised by this host. Does not create a session. */
   async modelCatalog() {
     return projectModelCatalog(await this.ctx.modelController.catalog());
+  }
+
+  /**
+   * Read-only option catalog for a standard or ACP preset (used by gateway preflight validation).
+   * Never creates a session, starts an agent turn, or swallows unknown-preset errors into transport failures.
+   */
+  async optionCatalog(input?: A2AOptionCatalogInput): Promise<A2AOptionCatalog> {
+    const rawPreset = typeof input?.agentPreset === 'string' ? input.agentPreset.trim() : '';
+    const preset = rawPreset || 'standard';
+    const availablePresets = this.availableHostPresets();
+
+    if (preset === 'standard') {
+      const catalog = await this.modelCatalog();
+      return {
+        kind: 'standard',
+        preset: 'standard',
+        default: catalog.default,
+        groups: catalog.groups,
+        failures: catalog.failures,
+      };
+    }
+
+    if (preset.startsWith('oneagents-acp-')) {
+      const enabled = this.sessions?.enabledPresets?.();
+      if (enabled && !enabled.includes(preset)) {
+        throw Object.assign(
+          new Error(`Agent preset "${preset}" is not enabled on this host`),
+          { code: 'UNKNOWN_AGENT_PRESET', availablePresets },
+        );
+      }
+      const requestedCwd = typeof input?.cwd === 'string' && isAbsolute(input.cwd) ? input.cwd : process.cwd();
+      const cwd = await realpath(requestedCwd).catch(() => requestedCwd);
+      try {
+        return await this.probeOptionCatalog(preset, cwd);
+      } catch (error) {
+        const record = error && typeof error === 'object' ? error as { code?: unknown; message?: unknown; availablePresets?: unknown } : undefined;
+        const code = typeof record?.code === 'string' ? record.code : '';
+        const message = typeof record?.message === 'string' ? record.message : '';
+        const isUnknownPreset = code === 'UNKNOWN_AGENT_PRESET'
+          || code === 'PRESET_UNSUPPORTED'
+          || /preset.*(?:not\s+found|not\s+enabled|unknown|unsupported)|(?:unknown|unsupported|not\s+found|not\s+enabled).*preset/i.test(message);
+        if (isUnknownPreset) {
+          const reportedPresets = Array.isArray(record?.availablePresets)
+            ? record!.availablePresets.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+            : availablePresets;
+          throw Object.assign(
+            new Error(message || `Unknown agent preset "${preset}" on this host`),
+            {
+              code: 'UNKNOWN_AGENT_PRESET',
+              ...(reportedPresets.length ? { availablePresets: reportedPresets } : {}),
+            },
+          );
+        }
+        throw error;
+      }
+    }
+
+    // Non-standard, non-ACP preset: verify registration via host agentPresets service before returning standard catalog.
+    if (await this.hasRegisteredHostPreset(preset)) {
+      const catalog = await this.modelCatalog();
+      return {
+        kind: 'standard',
+        preset,
+        default: catalog.default,
+        groups: catalog.groups,
+        failures: catalog.failures,
+      };
+    }
+
+    throw Object.assign(
+      new Error(`Unknown agent preset "${preset}" on this host`),
+      { code: 'UNKNOWN_AGENT_PRESET', availablePresets },
+    );
+  }
+
+  /** Collect known preset ids on this host for actionable UNKNOWN_AGENT_PRESET diagnostics. */
+  private availableHostPresets(): string[] {
+    const presets = new Set<string>(['standard']);
+    try {
+      for (const preset of this.sessions?.enabledPresets?.() ?? []) {
+        if (typeof preset === 'string' && preset.trim()) presets.add(preset.trim());
+      }
+    } catch { /* advisory list only */ }
+    const registry = this.agentPresetsHost();
+    if (registry) {
+      try {
+        const listed = typeof registry.list === 'function' ? registry.list() : undefined;
+        if (Array.isArray(listed)) {
+          for (const item of listed) {
+            const id = typeof item === 'string' ? item : (item && typeof item === 'object' ? (item as { id?: unknown }).id : undefined);
+            if (typeof id === 'string' && id.trim()) presets.add(id.trim());
+          }
+        }
+      } catch { /* advisory list only */ }
+    }
+    return [...presets];
+  }
+
+  private agentPresetsHost(): {
+    resolve?: (preset: string) => unknown;
+    has?: (preset: string) => boolean;
+    list?: () => unknown;
+  } | undefined {
+    const record = this.ctx as unknown as { agentPresets?: unknown; get?: (name: string) => unknown };
+    try {
+      const service = record.get?.('agentPresets') ?? record.agentPresets;
+      return service && typeof service === 'object'
+        ? service as { resolve?: (preset: string) => unknown; has?: (preset: string) => boolean; list?: () => unknown }
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async hasRegisteredHostPreset(preset: string): Promise<boolean> {
+    const registry = this.agentPresetsHost();
+    if (!registry) return false;
+    if (typeof registry.resolve === 'function') {
+      try {
+        const resolved = await registry.resolve(preset);
+        return Boolean(resolved);
+      } catch {
+        return false;
+      }
+    }
+    if (typeof registry.has === 'function') {
+      try {
+        return Boolean(registry.has(preset));
+      } catch {
+        return false;
+      }
+    }
+    return false;
   }
 
   /**
