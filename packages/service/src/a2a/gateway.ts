@@ -4738,9 +4738,12 @@ export class RemoteAgentGateway {
       : undefined;
 
     let selectedAcpOptions: A2AAcpOptions | undefined;
+    // Run remote option-catalog preflight even when `confirmDefault === true`, so unknown/disabled
+    // `agentPreset` values still fail fast before `ledger.prepare()`. Downstream
+    // `validateDispatchOptionsAgainstCatalog()` handles `unknown_preset` and `OPTION_KIND_MISMATCH`
+    // first and skips model/option detail checks when `confirmDefault === true`.
     const shouldRunRemoteOptionPreflight = isDynamicHost
       && !awaitOptions
-      && effectiveSelectedOptions?.confirmDefault !== true
       && (
         resolved.agentPreset !== undefined
         || effectiveSelectedOptions !== undefined
