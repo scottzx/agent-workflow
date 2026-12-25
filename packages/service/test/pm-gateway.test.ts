@@ -745,3 +745,80 @@ test('S3: dispatchAsyncTodo inline todo/todos and execution_submit input.todos n
   );
   assert.equal(normalized[0].issueId, issueId);
 });
+
+test('M3-R1: routing.selected.readOnly=true without input.sandboxMode or state.jobs classifies session as cr', async t => {
+  const f = await setupFixture(t);
+  await f.invoke('pm_scope_register', { scopeRoot: f.projRoot, label: 'proj', roleId: 'pm-proj' }, f.saHeaders);
+  await f.invoke('pm_scope_register', { scopeRoot: f.childDir, parentScopeRoot: f.projRoot, label: 'fe', roleId: 'pm-fe' }, f.saHeaders);
+  await f.declareCap('sess-fe-pm-r1', { pm: true, resident: true, homeCwd: f.childDir, roleKind: 'pm', roleId: 'pm-fe' });
+
+  const opened = await f.invoke('pm_pr', {
+    originSessionId: 'sess-fe-pm-r1',
+    action: 'open',
+    kind: 'report',
+    title: 'PR for routing readOnly CR',
+    summary: 'Verify M3-R1 reviewer classification.',
+    payload: { report: {} },
+  });
+  assert.equal(opened.status, 200);
+  const prId = opened.body.prId as string;
+
+  const gw = f.served.gateway as any;
+  const crPrepared = gw.ledger.prepare({
+    originSessionId: 'sess-fe-pm-r1',
+    targetId: 'host:stub',
+    clientRequestId: 'm3-r1-routing-cr',
+    input: { prompt: 'Review PR via routingSlot reviewer', cwd: f.childDir },
+    requestDigestInput: { prompt: 'Review PR via routingSlot reviewer', cwd: f.childDir },
+    targetSnapshot: { targetId: 'host:stub', cwd: f.childDir, binding: { cwd: f.childDir } },
+    operation: 'submit',
+  });
+  gw.ledger.markDispatching(crPrepared.attempt.attemptId);
+  gw.ledger.accept(crPrepared.attempt.attemptId, {
+    remote: 'stub',
+    taskId: 'task-m3-r1-cr',
+    sessionId: 'sess-m3-r1-routing-cr',
+  });
+  gw.ledger.observe(crPrepared.attempt.attemptId, {
+    executionStatus: 'working',
+    routing: {
+      selected: { provider: 'magpie', model: 'group/deepseek-v4.1', readOnly: true },
+      fallbacks: [],
+      elapsedMs: 1,
+    },
+  });
+  // Confirm no state.jobs entry exists and attempt.input has no sandboxMode.
+  assert.equal(gw.state.jobs.some((j: any) => j.sessionId === 'sess-m3-r1-routing-cr'), false);
+
+  const crOpen = await f.invoke('pm_pr', {
+    originSessionId: 'sess-m3-r1-routing-cr',
+    action: 'open',
+    kind: 'report',
+    title: 'Denied open',
+    summary: 'CR cannot open PR.',
+    payload: { report: {} },
+  });
+  assert.equal(crOpen.status, 403);
+  assert.equal(crOpen.body.error, 'PM_ROLE_FORBIDDEN');
+
+  const crMerge = await f.invoke('pm_pr', {
+    originSessionId: 'sess-m3-r1-routing-cr',
+    action: 'merge',
+    prId,
+    expectedRevision: 1,
+    summary: 'Denied merge.',
+  });
+  assert.equal(crMerge.status, 403);
+  assert.equal(crMerge.body.error, 'PM_ROLE_FORBIDDEN');
+
+  const crReview = await f.invoke('pm_pr', {
+    originSessionId: 'sess-m3-r1-routing-cr',
+    action: 'review',
+    prId,
+    verdict: 'approve',
+    expectedRevision: 1,
+    summary: 'Approved via routing.selected.readOnly CR.',
+  });
+  assert.equal(crReview.status, 200);
+  assert.equal(crReview.body.state, 'approved');
+});

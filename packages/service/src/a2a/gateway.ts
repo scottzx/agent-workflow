@@ -3922,7 +3922,18 @@ export class RemoteAgentGateway {
               ? job.stepRuntime.cwd
               : (stateJob && stateJob.ledgerJobId === job.jobId ? stateJob.cwd : undefined);
       const dispatchedCwd = resolveDispatchedCwd(rawCwd, isolationToken);
-      const sandboxMode = attemptInput?.sandboxMode === 'read-only' ? 'read-only' : undefined;
+      const matchingStateMeta = stateJob && stateJob.ledgerJobId === job.jobId && (!stateJob.attemptId || stateJob.attemptId === attempt.attemptId)
+        ? (stateJob.task as { metadata?: Record<string, unknown> } | undefined)?.metadata
+        : undefined;
+      const matchingOneAgentsMeta = matchingStateMeta && typeof matchingStateMeta === 'object'
+        && matchingStateMeta['1agents'] && typeof matchingStateMeta['1agents'] === 'object'
+        ? matchingStateMeta['1agents'] as Record<string, unknown>
+        : undefined;
+      const sandboxMode = attemptInput?.sandboxMode === 'read-only'
+        || attempt.routing?.selected?.readOnly === true
+        || matchingOneAgentsMeta?.sandboxMode === 'read-only'
+        ? 'read-only'
+        : undefined;
 
       const currentStep = attempt.stepId
         ? job.steps?.find(step => step.stepId === attempt.stepId)
@@ -11465,6 +11476,7 @@ export class RemoteAgentGateway {
       ? (baseInput.deliveryMode ?? baseDeclaredResult?.deliveryMode ?? baseAttempt?.routing?.selected?.deliveryMode ?? baseA2aJob?.deliveryMode)
       : undefined;
     const executorDeliveryMode = rawExecutorMode !== undefined ? deliveryModeSchema.safeParse(rawExecutorMode).data : undefined;
+    const stepReadOnly = readOnly || (input.role === 'checker' && (slotConfig?.blind ?? true));
     const baseDispatchPrompt = readOnly ? input.prompt + '\n\n[Routing constraint: this turn must run read-only; do not modify repository files, commit, or push.]' : input.prompt;
     let prepared;
     try {
@@ -11473,6 +11485,7 @@ export class RemoteAgentGateway {
         input: { ...(resolved.cwd ? { cwd: resolved.cwd } : {}), ...(resolved.agentPreset ? { agentPreset: resolved.agentPreset } : {}),
           ...(route ? { provider: route.provider, model: route.model } : {}),
           ...(executorDeliveryMode ? { deliveryMode: executorDeliveryMode } : {}),
+          ...(stepReadOnly ? { sandboxMode: 'read-only' as const } : {}),
           prompt: baseDispatchPrompt },
         stepId: input.stepId, sessionRole: input.role, stepAttemptIndex: step?.attemptCount ?? 1,
       });
@@ -11537,7 +11550,7 @@ export class RemoteAgentGateway {
               ...(stepResultContract ? { resultContract: stepResultContract } : {}),
               ...(candidateProvider && candidateModel ? { provider: candidateProvider, model: candidateModel } : {}),
               // Preserve the legacy blind-checker sandbox even when no routingProfile is declared.
-              ...(readOnly || (input.role === 'checker' && (slotConfig?.blind ?? true)) ? { sandboxMode: 'read-only' as const } : {}),
+              ...(stepReadOnly ? { sandboxMode: 'read-only' as const } : {}),
               execution: {
                 jobId: job.jobId,
                 attemptId: prepared.attempt.attemptId,
