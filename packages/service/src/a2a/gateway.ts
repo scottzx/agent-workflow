@@ -26,6 +26,7 @@ import { formatSessionMessageMetadata, messagePreview, isReservedMessageId, RESE
 import { messageCorrelationSchema, normalizeCorrelation, SESSION_DELIVERY_MODES, type MessageCorrelation } from './session-hosts.js';
 import { artifactLinks, attemptFailureNoticeResult, buildAttemptFailureContext, formatNotice, formatNoticeSummary, formatProcessRequestNotice, formatProcessRequestSummary, formatSubscriberNotice, formatSubscriberNoticeSummary, formatTodoSnapshotBlock, type RemoteAgentNotice, type SubscriberNotice } from './notices.js';
 import { generateResultBrief } from '../execution/result-brief.js';
+import { detectStandaloneProviderErrorText } from '../execution/turn-anomaly.js';
 import { materializeSubscription, notificationListSchema, notificationSubscribeSchema, notificationSubscriptionSchema, notificationUnsubscribeSchema, notifySubscriptionInputSchema, subscriberMessageId, subscriberTargetKey, type NotificationSubscription, type NotifySubscriptionInput } from './notifications.js';
 import { a2aModelCatalogSchema } from './model-catalog.js';
 import {
@@ -6757,14 +6758,39 @@ export class RemoteAgentGateway {
         ...(usage.sampledAt !== undefined ? { sampledAt: usage.sampledAt } : {}),
       }
       : undefined;
-    const resultSummary = failure ? readableErrorDigest(failure) : resultText(task);
-    return { executionStatus: this.standardState(state), providerState: state,
+    const rawText = resultText(task);
+    let effectiveFailure = failure;
+    let executionStatus = this.standardState(state);
+    if (
+      state === 'TASK_STATE_COMPLETED'
+      && !effectiveFailure
+      && !allowManualRecovery
+      && (metadata?.artifacts ?? []).length === 0
+    ) {
+      const banner = detectStandaloneProviderErrorText(rawText);
+      if (banner) {
+        const bannerFailure = safeErrorSummary({
+          category: banner.category,
+          code: banner.code,
+          retryable: banner.retryable,
+          outcomeUnknown: false,
+          origin: 'a2a',
+          message: banner.message,
+        });
+        if (bannerFailure) {
+          effectiveFailure = bannerFailure;
+          executionStatus = 'failed';
+        }
+      }
+    }
+    const resultSummary = effectiveFailure ? readableErrorDigest(effectiveFailure) : rawText;
+    return { executionStatus, providerState: state,
       resultSummary, artifactLinks: artifactLinks(task),
       resultArtifacts: metadata?.artifacts ?? [], ...(metadata?.recordPath ? { structuredResultRef: metadata.recordPath } : {}),
       ...(metrics && Object.keys(metrics).length > 0 ? { metrics } : {}),
       ...(backendSessionId ? { backendSessionId } : {}),
       ...(allowManualRecovery ? { allowManualRecovery: true } : {}),
-      ...(failure ? { error: failure } : {}) };
+      ...(effectiveFailure ? { error: effectiveFailure } : {}) };
   }
   private accept(task: Task, fields: Omit<Job, 'task' | 'taskId' | 'contextId' | 'checkedAt'>): Job {
     const target = task.metadata?.['1agents'] as Record<string, unknown> | undefined;
@@ -6797,8 +6823,9 @@ export class RemoteAgentGateway {
     const stepIncomplete = this.stepJobIncomplete(job);
     /** A newly persisted, owner-bound notice that must be queued on the main path, not left to `reconcile()`. */
     let immediateDelivery: { notice: RemoteAgentNotice; deliveryId: string } | undefined;
+    let observed: LedgerObservation | undefined;
     if (job.attemptId) {
-      const observed = { ...this.resultObservation(task), stale: false, ...(job.routing ? { routing: job.routing } : {}),
+      observed = { ...this.resultObservation(task), stale: false, ...(job.routing ? { routing: job.routing } : {}),
         ...(job.sessionId ? { backendSessionId: job.sessionId } : {}) };
       if (this.ledger.getAttempt(job.attemptId).submissionStatus !== 'accepted') this.ledger.accept(job.attemptId,
         { provider: 'a2a', remote: job.remote, endpoint: job.remoteEndpoint, taskId: task.id, contextId: task.contextId, sessionId: job.sessionId ?? task.metadata?.['1agents']?.sessionId }, observed);
@@ -6808,11 +6835,14 @@ export class RemoteAgentGateway {
         this.safeReconcileCaseNodeForJob(job.originSessionId, job.ledgerJobId);
       }
     }
+    const effectiveState = observed?.executionStatus === 'failed' && state === 'TASK_STATE_COMPLETED'
+      ? 'TASK_STATE_FAILED'
+      : state;
     if (!stepIncomplete) {
-      const emitted = this.emitSingleRoundTerminalNotice(job, task, state);
+      const emitted = this.emitSingleRoundTerminalNotice(job, task, effectiveState, observed?.error);
       if (emitted.created) dirty = true;
       immediateDelivery = emitted.delivery;
-      const awaitingNotice = this.emitAwaitingOptionsNoticeIfNeeded(job, task, state);
+      const awaitingNotice = this.emitAwaitingOptionsNoticeIfNeeded(job, task, effectiveState);
       if (awaitingNotice) {
         dirty = true;
         immediateDelivery = awaitingNotice;
@@ -6921,12 +6951,12 @@ export class RemoteAgentGateway {
     return ownerBound ? { notice, deliveryId } : undefined;
   }
 
-  private emitSingleRoundTerminalNotice(job: Job, task: Task, state: string): {
+  private emitSingleRoundTerminalNotice(job: Job, task: Task, state: string, observedError?: SafeErrorSummary): {
     created: boolean; delivery?: { notice: RemoteAgentNotice; deliveryId: string };
   } {
     if (!actionable.has(state)) return { created: false };
     const reason = state === 'TASK_STATE_CANCELED' && job.attemptId ? this.state.executionCancellations?.[job.attemptId]?.reason : undefined;
-    const failure = failureOf(task);
+    const failure = failureOf(task) ?? observedError;
     // An atomic task's terminal notice carries its gate verdict and gated next steps. Both come from
     // the frozen pre-dispatch spec, never from the worker's own text.
     const atomicOutcome = this.atomicTaskOutcomeOf(job, this.standardState(state), task);
@@ -11008,6 +11038,15 @@ export class RemoteAgentGateway {
           ...(meta.sessionId ? { sessionId: meta.sessionId } : {}), backendRunRef };
       }
       if (terminal.has(initialState)) {
+        const observed = this.resultObservation(task);
+        if (observed.executionStatus === 'failed') {
+          return {
+            status: 'failed',
+            error: observed.error?.message || resultText(task) || `remote ${input.role} turn failed`,
+            ...(meta.sessionId ? { sessionId: meta.sessionId } : {}),
+            backendRunRef,
+          };
+        }
         // Keep 100% compatibility with an immediate-completion mock: consume the finished task in place.
         const artifacts = this.stepTurnArtifacts(task);
         return { status: 'completed', ...(meta.sessionId ? { sessionId: meta.sessionId } : {}), backendRunRef,

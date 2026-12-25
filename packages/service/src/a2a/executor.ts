@@ -19,6 +19,8 @@ import { safeErrorCode, safeErrorText } from '../safe-error-summary.js';
 
 const FAILURE_MESSAGES: Record<NonNullable<A2ARunResult['failureReason']>, string> = {
   'missing-final-answer': 'DSH completed the task without a final answer; ACP final-answer metadata contained no final output',
+  'empty-turn': 'DSH completed the task with empty output and no tool activity',
+  'provider-error-banner': 'Provider returned a standalone error banner instead of completing the task',
   'max-tokens': 'DSH reached the model output token limit',
   forked: 'DSH task turn was closed by a session fork',
   'unsupported-ending': 'DSH returned an unsupported turn ending',
@@ -498,7 +500,10 @@ export class A2ASessionExecutor implements AgentExecutor {
       hostUsage = result.usage;
       returnedError = result.outcome === 'failed' && result.error !== undefined
         ? toSafeError(result.error, { origin: 'a2a', operationId: requestId }) : undefined;
-      returnedFailureMessage = result.outcome === 'failed' && typeof result.failureReason === 'string' && Object.hasOwn(FAILURE_MESSAGES, result.failureReason)
+      returnedFailureMessage = result.outcome === 'failed'
+        && typeof result.failureReason === 'string'
+        && Object.hasOwn(FAILURE_MESSAGES, result.failureReason)
+        && !(result.failureReason === 'provider-error-banner' && returnedError !== undefined)
         ? FAILURE_MESSAGES[result.failureReason] : undefined;
       controller.signal.throwIfAborted();
       // Publish the final answer first so failed artifact validation remains diagnosable.
