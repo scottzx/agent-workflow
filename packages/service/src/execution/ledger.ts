@@ -1938,6 +1938,7 @@ export class JobLedger {
       const completionPolicy = provided('completionPolicy') ? input.completionPolicy : existing.completionPolicy;
       const dependsOn = provided('dependsOn') ? [...input.dependsOn] : [...existing.dependsOn];
       const caseId = provided('caseId') ? input.caseId : existing.caseId;
+      const issueId = provided('issueId') ? input.issueId : existing.issueId;
       const atomicTaskId = provided('atomicTaskId') ? input.atomicTaskId : existing.atomicTaskId;
       const acceptance = provided('acceptance') ? this.asyncTodoAcceptanceOf(input) : existing.acceptance;
       // An omitted gate list keeps its recorded gates; only a *derived* `humanGate` follows a policy change
@@ -1976,6 +1977,7 @@ export class JobLedger {
         ...existing,
         title: input.title, goal: input.goal,
         ...(caseId !== undefined ? { caseId } : {}),
+        ...(issueId !== undefined ? { issueId } : {}),
         dependsOn,
         ...(input.waveId !== undefined ? { waveId: input.waveId } : {}),
         ...(input.replacesTodoId !== undefined ? { replacesTodoId: input.replacesTodoId } : {}),
@@ -1999,6 +2001,7 @@ export class JobLedger {
     const created: TodoItem = {
       todoId, originSessionId: board.originSessionId, title: input.title, goal: input.goal,
       ...(input.caseId !== undefined ? { caseId: input.caseId } : {}),
+      ...(input.issueId !== undefined ? { issueId: input.issueId } : {}),
       dependsOn: [...input.dependsOn],
       ...(input.waveId !== undefined ? { waveId: input.waveId } : {}),
       ...(input.replacesTodoId !== undefined ? { replacesTodoId: input.replacesTodoId } : {}),

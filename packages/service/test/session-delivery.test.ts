@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { serveA2AGateway } from '../src/a2a/gateway.js';
-import { SessionDelivery, sessionHostMigrateSchema } from '../src/a2a/session-delivery.js';
+import { SessionDelivery, sessionCapabilitySchema, sessionHostMigrateSchema } from '../src/a2a/session-delivery.js';
 import { sessionHostSchema } from '../src/a2a/session-hosts.js';
 
 test('restart requires reconciliation of dispatching admission, blocks FIFO, and preserves explicit acceptance', async t => {
@@ -869,4 +869,58 @@ test('enqueue strips binding-only capabilities so session-delivery.json reloads 
   const fetched = reloaded.get({ originSessionId, messageId: 'cap-msg-1' });
   assert.equal(fetched.status, 'pending');
   assert.equal('capabilities' in fetched, false);
+});
+
+test('sessionCapabilitySchema accepts legacy payloads and optional roleKind/roleId, rejects invalid values, and round-trips JSON storage', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'session-cap-role-kind-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  // Legacy payload without roleKind/roleId remains 100% compatible.
+  assert.deepEqual(
+    sessionCapabilitySchema.parse({ pm: true, resident: false, homeCwd: root }),
+    { pm: true, resident: false, homeCwd: root },
+  );
+
+  // All 4 valid roleKind values and trimmed roleId pass validation.
+  for (const roleKind of ['alice', 'bob', 'pm', 'specialist'] as const) {
+    assert.deepEqual(
+      sessionCapabilitySchema.parse({ pm: roleKind === 'pm' || roleKind === 'alice', resident: true, homeCwd: root, roleKind, roleId: '  role-alpha-1  ' }),
+      { pm: roleKind === 'pm' || roleKind === 'alice', resident: true, homeCwd: root, roleKind, roleId: 'role-alpha-1' },
+    );
+  }
+  assert.equal(
+    sessionCapabilitySchema.safeParse({ pm: true, resident: true, homeCwd: root, roleId: 'x'.repeat(128) }).success,
+    true,
+  );
+
+  // Invalid roleKind, blank/overlong roleId, and unknown fields are rejected.
+  assert.equal(sessionCapabilitySchema.safeParse({ pm: true, resident: true, homeCwd: root, roleKind: 'worker' }).success, false);
+  assert.equal(sessionCapabilitySchema.safeParse({ pm: true, resident: true, homeCwd: root, roleKind: 'org-builder' }).success, false);
+  assert.equal(sessionCapabilitySchema.safeParse({ pm: true, resident: true, homeCwd: root, roleId: '' }).success, false);
+  assert.equal(sessionCapabilitySchema.safeParse({ pm: true, resident: true, homeCwd: root, roleId: '   ' }).success, false);
+  assert.equal(sessionCapabilitySchema.safeParse({ pm: true, resident: true, homeCwd: root, roleId: 'x'.repeat(129) }).success, false);
+  assert.equal(sessionCapabilitySchema.safeParse({ pm: true, resident: true, homeCwd: root, extra: true }).success, false);
+
+  // JSON round-trip persistence for both legacy and extended declarations.
+  const hosts = { dsh: sessionHostSchema.parse({ kind: 'dsh', url: 'http://127.0.0.1:1' }) };
+  const first = new SessionDelivery(root, hosts);
+  first.declareCapabilities({
+    originSessionId: 'cap-legacy', host: 'dsh', sessionId: 'cap-legacy',
+    capabilities: { pm: true, resident: false, homeCwd: root },
+  });
+  first.declareCapabilities({
+    originSessionId: 'cap-pm-role', host: 'dsh', sessionId: 'cap-pm-role',
+    capabilities: { pm: true, resident: true, homeCwd: root, roleKind: 'alice', roleId: 'sa-alice-01' },
+  });
+  first.declareCapabilities({
+    originSessionId: 'cap-bob-role', host: 'dsh', sessionId: 'cap-bob-role',
+    capabilities: { pm: false, resident: true, homeCwd: root, roleKind: 'bob', roleId: 'sa-bob-01' },
+  });
+  await first.close();
+
+  const reloaded = new SessionDelivery(root, hosts);
+  t.after(() => reloaded.close());
+  assert.deepEqual(reloaded.capabilitiesOf('cap-legacy'), { pm: true, resident: false, homeCwd: root });
+  assert.deepEqual(reloaded.capabilitiesOf('cap-pm-role'), { pm: true, resident: true, homeCwd: root, roleKind: 'alice', roleId: 'sa-alice-01' });
+  assert.deepEqual(reloaded.capabilitiesOf('cap-bob-role'), { pm: false, resident: true, homeCwd: root, roleKind: 'bob', roleId: 'sa-bob-01' });
 });

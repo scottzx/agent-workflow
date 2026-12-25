@@ -23,7 +23,21 @@ export type CapabilityPackId =
   | 'planning'
   | 'delegation'
   | 'observability'
+  | 'pm'
   | (string & {});
+
+/** PM pack tool names (`issue`, `pr`). Resolved separately from coordinator delegation tools. */
+export const PM_TOOL_NAMES = ['issue', 'pr'] as const;
+export type PmToolName = typeof PM_TOOL_NAMES[number];
+
+/** Optional explicit role classification stamped via `session_capability_declare`. */
+export type SessionCapabilityRoleKind = 'alice' | 'bob' | 'pm' | 'specialist';
+
+export interface SessionCapabilityRoleOptions {
+  isA2AWorker: boolean;
+  pm?: boolean | null;
+  roleKind?: SessionCapabilityRoleKind;
+}
 
 export type CapabilityPackRole =
   | 'all'
@@ -156,6 +170,13 @@ export function buildDefaultToolCatalog(options: {
         tools: coordinatorTools('observe', 'discover'),
         defaultFor: ['pm', 'companion'],
       },
+      {
+        id: 'pm',
+        title: '分层项目管理（Issue 与泛化 PR）',
+        description: '在已登记白名单 PM Scope 内管理跨会话 Issue、提交与评审泛化 PR，并支持根 PM 多级子树穿透检索',
+        tools: [...PM_TOOL_NAMES],
+        defaultFor: ['pm', 'specialist', 'org-builder', 'worker', 'short-lived'],
+      },
     );
   }
   if (options.extraPacks) {
@@ -202,19 +223,22 @@ export function resolveToolsForCapabilityRole(
 }
 
 /**
- * Maps a session's execution state and optional gateway capability stamp to its Phase A
+ * Maps a session's execution state and optional gateway capability stamp to its
  * `CapabilityPackRole`:
  *   - Active A2A Worker (`isA2AWorker: true`) -> `'worker'` (never granted `delegation`)
- *   - Explicitly declared PM (`pm: true`) -> `'pm'` (`planning` + `delegation` + `observability`)
- *   - Explicitly declared non-PM (`pm: false`) -> `'specialist'` (`communication` only)
- *   - Undeclared interactive / external ACP session (`pm: null | undefined`) -> `'short-lived'`
- *     (`communication` + `planning` + `delegation`; `observability` remains PM-only)
+ *   - Explicit `roleKind: 'bob'` -> `'org-builder'`
+ *   - Explicit `roleKind: 'alice' | 'pm'` -> `'pm'`
+ *   - Explicit `roleKind: 'specialist'` -> `'specialist'`
+ *   - When `roleKind` is omitted, preserves backward-compatible `pm` boolean mapping:
+ *     - `pm: true` -> `'pm'` (`planning` + `delegation` + `observability` + `pm`)
+ *     - `pm: false` -> `'specialist'` (`communication` + `pm`)
+ *     - `pm: null | undefined` -> `'short-lived'` (`communication` + `planning` + `delegation` + `pm`)
  */
-export function resolveSessionCapabilityRole(options: {
-  isA2AWorker: boolean;
-  pm?: boolean | null;
-}): CapabilityPackRole {
+export function resolveSessionCapabilityRole(options: SessionCapabilityRoleOptions): CapabilityPackRole {
   if (options.isA2AWorker) return 'worker';
+  if (options.roleKind === 'bob') return 'org-builder';
+  if (options.roleKind === 'alice' || options.roleKind === 'pm') return 'pm';
+  if (options.roleKind === 'specialist') return 'specialist';
   if (options.pm === true) return 'pm';
   if (options.pm === false) return 'specialist';
   return 'short-lived';
@@ -227,13 +251,31 @@ export function resolveSessionCapabilityRole(options: {
  */
 export function resolveCoordinatorToolsForSession(
   catalog: OneAgentsToolCatalog,
-  options: { isA2AWorker: boolean; pm?: boolean | null },
+  options: SessionCapabilityRoleOptions,
 ): ReadonlySet<CoordinatorToolName> {
   if (options.isA2AWorker) return new Set();
   const role = resolveSessionCapabilityRole(options);
   const roleTools = resolveToolsForCapabilityRole(catalog, role);
   const allowed = new Set<CoordinatorToolName>();
   for (const name of COORDINATOR_TOOL_NAMES) {
+    if (roleTools.has(name)) allowed.add(name);
+  }
+  return allowed;
+}
+
+/**
+ * Resolves the subset of PM collaboration tools (`issue`, `pr`) allowed for a session from the
+ * live `CapabilityPack[]` catalog. Intentionally independent of `resolveCoordinatorToolsForSession`
+ * so active A2A Workers receive `pm` tools without ever opening `delegation`.
+ */
+export function resolvePmToolsForSession(
+  catalog: OneAgentsToolCatalog,
+  options: SessionCapabilityRoleOptions,
+): ReadonlySet<PmToolName> {
+  const role = resolveSessionCapabilityRole(options);
+  const roleTools = resolveToolsForCapabilityRole(catalog, role);
+  const allowed = new Set<PmToolName>();
+  for (const name of PM_TOOL_NAMES) {
     if (roleTools.has(name)) allowed.add(name);
   }
   return allowed;

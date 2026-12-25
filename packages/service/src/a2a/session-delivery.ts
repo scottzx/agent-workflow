@@ -76,10 +76,14 @@ export function isReservedMessageId(messageId: string): boolean {
 }
 export const sessionOriginSchema = z.object({ originSessionId: id }).strict();
 export const sessionBindSchema = sessionOriginSchema.extend({ host: id, sessionId: id }).strict();
+export const sessionCapabilityRoleKindSchema = z.enum(['alice', 'bob', 'pm', 'specialist']);
+export type SessionCapabilityRoleKind = z.infer<typeof sessionCapabilityRoleKindSchema>;
 export const sessionCapabilitySchema = z.object({
   pm: z.boolean(),
   resident: z.boolean(),
   homeCwd: z.string().trim().min(1).max(4096),
+  roleKind: sessionCapabilityRoleKindSchema.optional(),
+  roleId: z.string().trim().min(1).max(128).optional(),
 }).strict();
 export const sessionCapabilityDeclareSchema = sessionOriginSchema.extend({
   host: id,
@@ -129,7 +133,13 @@ export const sessionHostMigrateSchema = z.object({
   releaseMismatchUnknown: z.boolean().optional().default(true),
 }).strict();
 
-export interface SessionCapabilities { pm: boolean; resident: boolean; homeCwd: string }
+export interface SessionCapabilities {
+  pm: boolean;
+  resident: boolean;
+  homeCwd: string;
+  roleKind?: SessionCapabilityRoleKind;
+  roleId?: string;
+}
 export interface SessionBinding {
   originSessionId: string;
   host: string;

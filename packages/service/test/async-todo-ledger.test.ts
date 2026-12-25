@@ -18,9 +18,10 @@ import test, { type TestContext } from 'node:test';
 import {
   AsyncTodoError, MAX_NON_TOMBSTONE_TODOS, MAX_TOMBSTONES, RESERVED_SYSTEM_TODO_ID_RE,
   assertTodoDependencyGraph, computeTodoContractDigest, normalizeTodoGates, projectTodoLifecycle,
-  todoAcceptanceSpecSchema, todoDeleteInputSchema, todoItemInputSchema, todoUpdateItemInputSchema,
-  todoWakePolicySchema,
-  type AsyncTodoBoard, type TodoItem, type TodoJobFacts, type TodoUpdateItemInput,
+  todoAcceptanceSpecSchema, todoDeleteInputSchema, todoDispatchInputOf, todoItemInputSchema,
+  todoListSchema, todoUpdateItemInputSchema, todoWakePolicySchema,
+  type AsyncTodoBoard, type TodoItem, type TodoItemView, type TodoJobFacts, type TodoPrSummary,
+  type TodoUpdateItemInput,
 } from '../src/execution/async-todo.js';
 import { JobLedger, type LedgerJob, type LedgerState } from '../src/execution/ledger.js';
 import { buildGatewayServiceManifest } from '../src/a2a/gateway.js';
@@ -1120,4 +1121,66 @@ test('32: a dispatched todo can still patch wakePolicy/waveId/order without a fa
     todoId, title: dispatched.title, goal: dispatched.goal, acceptance: { criteria: ['other'] },
   })]), expectAsyncTodoError('conflict', /already dispatched/));
   assert.equal(ledger.getAsyncTodo(ORIGIN, todoId)!.contractDigest, dispatched.contractDigest);
+});
+
+test('33: issueId passes through without affecting contractDigest, todoListSchema defaults includePrs=true, and TodoItemView carries readonly prs', () => {
+  // Schema validation for issueId (valid, trimmed, omitted, invalid).
+  assert.equal(todoItemInputSchema.parse(item({ issueId: '  iss_01j9pm0001  ' })).issueId, 'iss_01j9pm0001');
+  assert.equal(todoItemInputSchema.parse(item({})).issueId, undefined);
+  assert.equal(todoItemInputSchema.safeParse(item({ issueId: '' })).success, false);
+  assert.equal(todoItemInputSchema.safeParse(item({ issueId: '   ' })).success, false);
+  assert.equal(todoItemInputSchema.safeParse(item({ issueId: 'x'.repeat(129) })).success, false);
+
+  // todoListSchema includePrs defaults to true, accepts false/true, and rejects non-boolean/unknown keys.
+  assert.equal(todoListSchema.parse({}).includePrs, true);
+  assert.equal(todoListSchema.parse({ includePrs: true }).includePrs, true);
+  assert.equal(todoListSchema.parse({ includePrs: false }).includePrs, false);
+  assert.equal(todoListSchema.safeParse({ includePrs: 'yes' }).success, false);
+  assert.equal(todoListSchema.safeParse({ extraField: 1 }).success, false);
+
+  // Ledger round-trip: issueId persists, survives metadata-only patch, and never alters contractDigest.
+  const { ledger } = jsonLedger();
+  const withoutIssue = ledger.upsertAsyncTodos(ORIGIN, [
+    todoItemInputSchema.parse({ todoId: 'todo-digest-a', title: 'Same', goal: 'Same contract goal' }),
+  ]).items[0]!;
+  const withIssue = ledger.upsertAsyncTodos(ORIGIN, [
+    todoItemInputSchema.parse({ todoId: 'todo-digest-a', title: 'Same', goal: 'Same contract goal', issueId: 'iss_01j9pm0001' }),
+  ]).items[0]!;
+  assert.equal(withIssue.issueId, 'iss_01j9pm0001');
+  assert.equal(withIssue.contractDigest, withoutIssue.contractDigest, 'issueId must never enter contractDigest');
+  assert.equal(withIssue.contractRevision, withoutIssue.contractRevision, 'issueId change must not bump contractRevision');
+
+  // Omitting issueId on a subsequent patch keeps the recorded issueId intact.
+  const kept = ledger.upsertAsyncTodos(ORIGIN, [
+    todoItemInputSchema.parse({ todoId: 'todo-digest-a', title: 'Same', goal: 'Same contract goal', order: 5 }),
+  ]).items[0]!;
+  assert.equal(kept.issueId, 'iss_01j9pm0001');
+  assert.equal(kept.contractDigest, withoutIssue.contractDigest);
+  assert.equal(todoDispatchInputOf(kept).issueId, 'iss_01j9pm0001');
+
+  // Changing issueId after dispatch does not trip the frozen-contract guard.
+  const job = prepareJob(ledger, 'issue linked job');
+  ledger.bindJobToAsyncTodo(ORIGIN, 'todo-digest-a', job.jobId);
+  const relinked = ledger.upsertAsyncTodos(ORIGIN, [
+    todoItemInputSchema.parse({ todoId: 'todo-digest-a', title: 'Same', goal: 'Same contract goal', issueId: 'iss_01j9pm0002' }),
+  ]).items[0]!;
+  assert.equal(relinked.issueId, 'iss_01j9pm0002');
+  assert.equal(relinked.contractDigest, withoutIssue.contractDigest);
+
+  // Verify TodoPrSummary / TodoItemView readonly projection typing.
+  const prSummary: TodoPrSummary = {
+    prId: 'pr_01j9pm0010',
+    shortRef: '!1',
+    scopeRoot: '/workspace/monorepo',
+    revision: 2,
+    kind: 'code',
+    state: 'open',
+    latestVerdict: 'comment',
+    summary: '实现前置契约扩展',
+    filePath: '/workspace/monorepo/.1agents/pm/prs/0001-prereq/PR.md',
+    updatedAt: at(10),
+  };
+  const viewWithPrs: TodoItemView = { ...relinked, prs: [prSummary] };
+  assert.equal(viewWithPrs.prs?.[0]?.prId, 'pr_01j9pm0010');
+  assert.equal(viewWithPrs.prs?.[0]?.latestVerdict, 'comment');
 });

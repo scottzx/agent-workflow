@@ -608,6 +608,7 @@ const asyncTodoListSchema = z.object({ ...originFields,
   /** S1: depth cap of a root expansion; only effective together with `rootTodoId`. */
   maxDepth: z.number().int().min(0).max(64).optional(),
   includePredecessors: z.boolean().optional(),
+  includePrs: z.boolean().default(true),
   limit: z.number().int().min(1).max(100).default(50),
   offset: z.number().int().min(0).default(0),
 }).strict();
