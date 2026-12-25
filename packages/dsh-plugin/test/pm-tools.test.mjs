@@ -26,6 +26,7 @@ import {
   validatePmArguments,
 } from '../dist/pm-spec.js';
 import { runPmToolText } from '../dist/pm-tools.js';
+import { createTicketGateway } from '../dist/ticket-tools.js';
 import { PM_MCP_PATH, REVIEW_MCP_HTTP_PATH } from '../dist/review.js';
 import { CONVERSATION_MCP_SERVER_NAME } from '../dist/mcp-registry.js';
 import {
@@ -677,4 +678,93 @@ test('S8: ReviewHandBack.pmHandler maps PM_* error codes to exact HTTP 4xx statu
     const body = await res.json();
     assert.equal(body.code, code);
   }
+});
+
+test('S8-R1: real serveA2AGateway -> createTicketGateway -> runPmToolText -> pmHandler preserves PM_* status and code', async t => {
+  const { ReviewHandBack } = await import('../dist/review.js');
+  const root = await mkdtemp(join(tmpdir(), 'pm-s8-r1-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const projRoot = join(root, 'proj');
+  const unregistered = join(root, 'unregistered');
+  await mkdir(projRoot, { recursive: true });
+  await mkdir(unregistered, { recursive: true });
+  const prevSaToken = process.env.ONEAGENTS_SUPERAGENT_TOKEN;
+  process.env.ONEAGENTS_SUPERAGENT_TOKEN = 'sa-secret-s8-r1';
+  t.after(() => {
+    if (prevSaToken === undefined) delete process.env.ONEAGENTS_SUPERAGENT_TOKEN;
+    else process.env.ONEAGENTS_SUPERAGENT_TOKEN = prevSaToken;
+  });
+
+  const served = await serveA2AGateway({
+    stateDirectory: join(root, 'state'),
+    port: 0,
+    storageBackend: 'json',
+    remotes: {},
+    sessionHosts: { 'dsh-local': { kind: 'dsh', url: 'http://127.0.0.1:9', timeoutMs: 2000 } },
+    pollIntervalMs: 60_000,
+    superagentCapabilityTokenEnv: 'ONEAGENTS_SUPERAGENT_TOKEN',
+    workbench: { token: 'wb-s8-r1', reviewerId: 'owner', reviewerName: 'Owner', requestTimeoutMinutes: 5 },
+  }, { report: false });
+  t.after(() => served.close());
+  const gwUrl = `http://127.0.0.1:${served.port}`;
+  const saHeaders = { 'Content-Type': 'application/json', 'x-1agents-superagent-token': 'sa-secret-s8-r1' };
+  const gwPost = (method, params, headers = { 'Content-Type': 'application/json' }) =>
+    fetch(`${gwUrl}/invoke`, { method: 'POST', headers, body: JSON.stringify({ method, params }) });
+
+  assert.equal((await gwPost('pm_scope_register', { scopeRoot: projRoot, label: 'proj', roleId: 'pm-proj' }, saHeaders)).status, 200);
+  assert.equal((await gwPost('session_capability_declare', {
+    originSessionId: 'sess-alice-s8',
+    host: 'dsh-local',
+    sessionId: 'sess-alice-s8',
+    capabilities: { pm: true, resident: true, homeCwd: projRoot, roleKind: 'alice', roleId: 'alice' },
+  }, saHeaders)).status, 200);
+  assert.equal((await gwPost('session_capability_declare', {
+    originSessionId: 'sess-pm-s8',
+    host: 'dsh-local',
+    sessionId: 'sess-pm-s8',
+    capabilities: { pm: true, resident: true, homeCwd: projRoot, roleKind: 'pm', roleId: 'pm-proj' },
+  }, saHeaders)).status, 200);
+
+  const ticketGateway = createTicketGateway({ url: gwUrl });
+  const handBack = await ReviewHandBack.open(join(root, 'secret'));
+  const handler = handBack.pmHandler(async (sessionId, tool, args) => {
+    const cwd = sessionId === 'sess-unreg-s8' ? unregistered : projRoot;
+    return runPmToolText(ticketGateway, { sessionId, cwd }, tool, args);
+  });
+  const server = createServer((req, res) => { void handler(req, res); });
+  const origin = await listen(server);
+  t.after(() => close(server));
+
+  const callPm = async (sessionId, tool, args) => {
+    const spec = handBack.mcpServer(sessionId, origin, { transport: 'stdio', pm: { url: `${origin}${PM_MCP_PATH}` } });
+    const env = Object.fromEntries(spec.env.map(e => [e.name, e.value]));
+    const res = await fetch(`${origin}${PM_MCP_PATH}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Oneagents-Session': env.ONEAGENTS_REVIEW_SESSION,
+        Authorization: `Bearer ${env.ONEAGENTS_REVIEW_TOKEN}`,
+      },
+      body: JSON.stringify({ tool, arguments: args }),
+    });
+    return { status: res.status, body: await res.json() };
+  };
+
+  // 404 PM_NOT_FOUND
+  const missing = await callPm('sess-pm-s8', 'issue', { action: 'get', issueId: 'iss_does_not_exist' });
+  assert.equal(missing.status, 404);
+  assert.equal(missing.body.code, 'PM_NOT_FOUND');
+
+  // 403 PM_ROLE_FORBIDDEN (Alice cannot merge PR)
+  const opened = JSON.parse(await runPmToolText(ticketGateway, { sessionId: 'sess-pm-s8', cwd: projRoot }, 'pr', {
+    action: 'open', kind: 'report', title: 'S8-R1', summary: 'Check 403 propagation.',
+  }));
+  const forbidden = await callPm('sess-alice-s8', 'pr', { action: 'merge', prId: opened.prId, expectedRevision: 1 });
+  assert.equal(forbidden.status, 403);
+  assert.equal(forbidden.body.code, 'PM_ROLE_FORBIDDEN');
+
+  // 400 PM_SCOPE_UNREGISTERED
+  const unreg = await callPm('sess-unreg-s8', 'issue', { action: 'list' });
+  assert.equal(unreg.status, 400);
+  assert.equal(unreg.body.code, 'PM_SCOPE_UNREGISTERED');
 });
