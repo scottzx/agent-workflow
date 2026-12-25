@@ -73,10 +73,12 @@ import { normalizeHiddenAgents, partitionPresets, presetCatalog, presetVisibilit
 import { loadDshTools } from './host-runtime.js';
 import { ACP_MCP_SERVICE_NAME, AcpMcpServerRegistry, CONVERSATION_MCP_SERVER_NAME } from './mcp-registry.js';
 import {
+  PM_TOOL_NAMES,
   TOOL_CATALOG_SERVICE_NAME,
   buildDefaultToolCatalog,
   createToolCatalogService,
   resolveCoordinatorToolsForSession,
+  resolvePmToolsForSession,
   resolveSessionCapabilityRole,
   resolveToolsForCapabilityRole,
 } from './tool-catalog.js';
@@ -95,10 +97,12 @@ export {
   type DreammateSessionAuthService,
 } from './mcp-registry.js';
 export {
+  PM_TOOL_NAMES,
   TOOL_CATALOG_SERVICE_NAME,
   buildDefaultToolCatalog,
   createToolCatalogService,
   resolveCoordinatorToolsForSession,
+  resolvePmToolsForSession,
   resolveSessionCapabilityRole,
   resolveToolsForCapabilityRole,
   type CapabilityPack,
@@ -108,6 +112,9 @@ export {
   type OneAgentsToolCatalogListener,
   type OneAgentsToolCatalogRegistry,
   type OneAgentsToolCatalogService,
+  type PmToolName,
+  type SessionCapabilityRoleKind,
+  type SessionCapabilityRoleOptions,
 } from './tool-catalog.js';
 
 /** Kept identical to packages/service/src/dsh.ts. Do not re-export them from the package root: that cycle breaks HMR. */

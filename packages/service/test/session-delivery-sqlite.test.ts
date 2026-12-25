@@ -904,3 +904,20 @@ test('SQLite + JSON P2-1: O(1) lookup maps stay exact across upsert/insert/delet
     assert.equal(store.findDelivery('o-json', 'm-json'), store.listActiveDeliveries()[0]);
   }
 });
+
+test('SQLite backend round-trips legacy capabilities and optional roleKind/roleId fields', async t => {
+  const root = await makeRoot(t);
+  const hosts = hostsFor('http://127.0.0.1:9');
+  const legacyCaps = { pm: true, resident: false, homeCwd: root };
+  const extendedCaps = { pm: true, resident: true, homeCwd: root, roleKind: 'pm' as const, roleId: 'sa-pm-root' };
+
+  const first = new SessionDelivery(root, hosts, { storageBackend: 'sqlite' });
+  first.declareCapabilities({ originSessionId: 'sq-legacy', host: 'dsh', sessionId: 's-legacy', capabilities: legacyCaps });
+  first.declareCapabilities({ originSessionId: 'sq-extended', host: 'dsh', sessionId: 's-extended', capabilities: extendedCaps });
+  first.close();
+
+  const reloaded = new SessionDelivery(root, hosts, { storageBackend: 'sqlite' });
+  t.after(() => reloaded.close());
+  assert.deepEqual(reloaded.capabilitiesOf('sq-legacy'), legacyCaps);
+  assert.deepEqual(reloaded.capabilitiesOf('sq-extended'), extendedCaps);
+});
