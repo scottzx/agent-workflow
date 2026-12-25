@@ -10,6 +10,7 @@ import {
   expectedDshA2AFiles,
   expectedDshFiles,
   expectedDshPathFenceFiles,
+  expectedPmFiles,
   expectedRuntimeFiles,
 } from './package-embed.mjs';
 
@@ -40,6 +41,7 @@ export function verifyPackageBuild(root = resolve(import.meta.dirname, '..')) {
   const service = join(root, 'packages/service');
   const manifest = JSON.parse(readFileSync(join(service, 'package.json'), 'utf8'));
   const runtimeManifest = JSON.parse(readFileSync(join(root, 'packages/runtime/package.json'), 'utf8'));
+  const pmManifest = JSON.parse(readFileSync(join(root, 'packages/pm/package.json'), 'utf8'));
   const pluginManifest = JSON.parse(readFileSync(join(root, 'packages/dsh-plugin/package.json'), 'utf8'));
   const dshA2AManifest = JSON.parse(readFileSync(join(root, 'packages/dsh-a2a/package.json'), 'utf8'));
   const pathFenceManifest = JSON.parse(readFileSync(join(root, 'packages/dsh-path-fence/package.json'), 'utf8'));
@@ -49,6 +51,7 @@ export function verifyPackageBuild(root = resolve(import.meta.dirname, '..')) {
   for (const target of Object.values(manifest.bin)) accessSync(join(service, target));
   for (const target of [
     'vendor/runtime/package.json',
+    'vendor/pm/dist/index.js',
     'vendor/dsh/service-worker.js',
     'vendor/dsh-a2a/index.js',
     'vendor/dsh-a2a/cli.js',
@@ -76,14 +79,17 @@ export function verifyPackageBuild(root = resolve(import.meta.dirname, '..')) {
   );
   const client = readFileSync(join(service, manifest.exports['./client']), 'utf8');
   assert.ok(client.includes(`id:"${manifest.name}"`), 'Client registration must match the public package name');
+  assert.ok(!manifest.dependencies['@1agents/acp-pm'], 'PM package must be embedded');
   assert.ok(!manifest.dependencies['@1agents/dsh-acp'], 'DSH plugin must be embedded');
   assert.ok(!manifest.dependencies['@1agents/dsh-a2a'], 'DSH A2A plugin must be embedded');
   assert.ok(!manifest.dependencies['@1agents/dsh-path-fence'], 'DSH Path Fence plugin must be embedded');
   assertServiceDeclaresRuntimeDeps(manifest, runtimeManifest);
+  assertPluginDepsDeclared(pmManifest, manifest);
   assertPluginDepsDeclared(pluginManifest, manifest);
   assertPluginDepsDeclared(dshA2AManifest, manifest);
   assertPluginDepsDeclared(pathFenceManifest, manifest, { allowZeroDeps: true });
   assertSameFiles(expectedRuntimeFiles(join(root, 'packages/runtime')), join(service, 'vendor/runtime'), 'vendor/runtime');
+  assertSameFiles(expectedPmFiles(join(root, 'packages/pm')), join(service, 'vendor/pm'), 'vendor/pm');
   assertSameFiles(expectedDshFiles(join(root, 'packages/dsh-plugin')), join(service, 'vendor/dsh'), 'vendor/dsh');
   assertSameFiles(expectedDshA2AFiles(join(root, 'packages/dsh-a2a')), join(service, 'vendor/dsh-a2a'), 'vendor/dsh-a2a');
   assertSameFiles(expectedDshPathFenceFiles(join(root, 'packages/dsh-path-fence')), join(service, 'vendor/dsh-path-fence'), 'vendor/dsh-path-fence');
