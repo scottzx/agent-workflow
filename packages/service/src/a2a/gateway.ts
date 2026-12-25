@@ -3668,7 +3668,7 @@ export class RemoteAgentGateway {
     }
     void this.sessions.reconcile().catch(() => {});
   }
-  private notifyTaskSubscribers(job: Job, task: Task): void {
+  private notifyTaskSubscribers(job: Job, task: Task, stateOverride?: string, observedError?: SafeErrorSummary): void {
     if (!job.ledgerJobId) return;
     // A multi-step job folds its own status; a single step's task completion must never fan out a terminal
     // "completed" to subscribers while later steps are still locked/running (design §4.4 invariant 3).
@@ -3676,13 +3676,17 @@ export class RemoteAgentGateway {
     let view: { caseId?: string; purpose?: string; targetId: string; title?: string };
     try { view = this.ledger.get(job.originSessionId, job.ledgerJobId); }
     catch { return; }
-    const state = taskState(job);
+    const state = stateOverride ?? taskState(job);
     const status = this.standardState(state);
     const attemptId = job.attemptId ?? job.taskId;
-    const failure = failureOf(task);
+    const rawFailure = failureOf(task);
+    const failure = rawFailure ?? observedError;
+    const summary = !rawFailure && observedError
+      ? readableErrorDigest(observedError)
+      : resultText(task).slice(0, 500);
     const base = {
       originSessionId: job.originSessionId, jobId: job.ledgerJobId, caseId: view.caseId, purpose: view.purpose, targetId: view.targetId,
-      title: job.title ?? view.title, summary: resultText(task).slice(0, 500),
+      title: job.title ?? view.title, summary,
       artifacts: artifactLinks(task).map(link => ({ name: link.name, url: link.url })),
     };
     if (state === 'TASK_STATE_SUBMITTED') this.fanoutSubscribers({ ...base, event: 'progress', eventKey: `progress:submitted:${attemptId}`, status: 'submitted' });
@@ -6759,6 +6763,7 @@ export class RemoteAgentGateway {
       }
       : undefined;
     const rawText = resultText(task);
+    const links = artifactLinks(task);
     let effectiveFailure = failure;
     let executionStatus = this.standardState(state);
     if (
@@ -6766,6 +6771,7 @@ export class RemoteAgentGateway {
       && !effectiveFailure
       && !allowManualRecovery
       && (metadata?.artifacts ?? []).length === 0
+      && links.length === 0
     ) {
       const banner = detectStandaloneProviderErrorText(rawText);
       if (banner) {
@@ -6785,7 +6791,7 @@ export class RemoteAgentGateway {
     }
     const resultSummary = effectiveFailure ? readableErrorDigest(effectiveFailure) : rawText;
     return { executionStatus, providerState: state,
-      resultSummary, artifactLinks: artifactLinks(task),
+      resultSummary, artifactLinks: links,
       resultArtifacts: metadata?.artifacts ?? [], ...(metadata?.recordPath ? { structuredResultRef: metadata.recordPath } : {}),
       ...(metrics && Object.keys(metrics).length > 0 ? { metrics } : {}),
       ...(backendSessionId ? { backendSessionId } : {}),
@@ -6878,7 +6884,7 @@ export class RemoteAgentGateway {
       void this.sessions.reconcile().catch(() => {});
     }
     if (oneShotShouldClose(job.lifecycle, state, this.taskAcknowledged(job, state))) this.releaseOneShot(job);
-    try { this.notifyTaskSubscribers(job, task); } catch { /* subscriber fan-out must not block the owner */ }
+    try { this.notifyTaskSubscribers(job, task, effectiveState, observed?.error); } catch { /* subscriber fan-out must not block the owner */ }
   }
   /**
    * Build and persist the single-round terminal notice for a wrapper Job. This is the ONE formula for
@@ -7164,7 +7170,13 @@ export class RemoteAgentGateway {
     // exactly one notice is produced whichever path gets there first.
     if (currentAttempt?.operation === 'continue' && stepFlowIsTerminal(view.steps)) {
       if (raw && terminal.has(taskState(raw))) {
-        const emitted = this.emitSingleRoundTerminalNotice(raw, Task.fromJSON(raw.task), taskState(raw));
+        const rawTask = Task.fromJSON(raw.task);
+        const rawState = taskState(raw);
+        const observed = this.resultObservation(rawTask);
+        const effectiveState = observed.executionStatus === 'failed' && rawState === 'TASK_STATE_COMPLETED'
+          ? 'TASK_STATE_FAILED'
+          : rawState;
+        const emitted = this.emitSingleRoundTerminalNotice(raw, rawTask, effectiveState, observed.error);
         if (emitted.created) {
           this.save();
           if (emitted.delivery && this.sessions.healthy && this.sessions.hasBinding(originSessionId)) {

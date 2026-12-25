@@ -523,6 +523,18 @@ test('a ghost empty turn with no output and no tool activity fails with empty-tu
   assert.equal(value.error.operationId, 'ghost-empty');
 });
 
+for (const blockType of ['tool-call', 'tool_use', 'tool-result', 'tool_result']) {
+  test(`tool-only completed turn with ${blockType} content block is not misclassified as empty-turn`, async t => {
+    const f = await fixture(t), target = await f.backend.prepare({ cwd: f.cwd });
+    const agent = f.agents.get(target.sessionId);
+    const result = f.backend.run(target, 'task', { requestId: `tool-${blockType}`, signal: new AbortController().signal });
+    await f.admitted.promise; f.claim(agent, `tool-${blockType}`, 8);
+    f.content(agent, 8, [{ type: blockType, id: 'call-1', name: 'noop' }]);
+    f.finish(agent, 8, { kind: 'completed' });
+    assert.deepEqual(await result, { outcome: 'completed', text: '' });
+  });
+}
+
 test('a standalone quota banner fails with provider-error-banner without leaking raw provider prose', async t => {
   const f = await fixture(t), target = await f.backend.prepare({ cwd: f.cwd });
   const agent = f.agents.get(target.sessionId);

@@ -12,6 +12,7 @@ export interface StandaloneProviderErrorMatch {
 }
 
 const BANNER_PREFIX = String.raw`^(?:[\u26a0\u274c\u2757]\ufe0f?\s*)?(?:(?:api\s+)?error(?:\s*\(\d{3}\))?:\s*)?`;
+const BANNER_TAIL = String.raw`(?:(?:\s*[:—–-]\s*|\s*[\(\[]|\s*[.!?]*(?:\s*$))|(?:\s*[.!?]*\r?\n(?:please|try|retry|switch|upgrade|visit|see|check|contact|your|you|we|run|re-?authenticate|log\s*in|sign\s*in|wait|error|code|status|details?)\b)|(?:\.\s+(?:please|try|retry|switch|upgrade|visit|see|check|contact|your|you|we|run|re-?authenticate|log\s*in|sign\s*in|wait|billing|quota)\b))`;
 
 const BANNER_RULES: ReadonlyArray<{
   pattern: RegExp;
@@ -19,7 +20,7 @@ const BANNER_RULES: ReadonlyArray<{
 }> = [
   {
     pattern: new RegExp(
-      `${BANNER_PREFIX}(?:third[- ]party\\s+quota\\s+reached|quota\\s+(?:reached|exceeded|exhausted)|insufficient[_\\s]+quota|quota_exhausted|ACCOUNT_QUOTA|you\\s+have\\s+reached\\s+your\\s+(?:usage|quota|plan)\\s+limit|usage\\s+limit\\s+reached|credit\\s+balance\\s+is\\s+too\\s+low|billing\\s+hard\\s+limit\\s+has\\s+been\\s+reached)`,
+      `${BANNER_PREFIX}(?:third[- ]party\\s+quota\\s+reached|quota\\s+(?:reached|exceeded|exhausted)|insufficient[_\\s]+quota|quota_exhausted|ACCOUNT_QUOTA|you\\s+have\\s+reached\\s+your\\s+(?:usage|quota|plan)\\s+limit|usage\\s+limit\\s+reached|credit\\s+balance\\s+is\\s+too\\s+low|billing\\s+hard\\s+limit\\s+has\\s+been\\s+reached)${BANNER_TAIL}`,
       'i',
     ),
     match: {
@@ -31,7 +32,7 @@ const BANNER_RULES: ReadonlyArray<{
   },
   {
     pattern: new RegExp(
-      `${BANNER_PREFIX}(?:rate\\s*limit\\s*(?:reached|exceeded)|too\\s+many\\s+requests|(?:http\\s*)?429\\b(?:\\s+too\\s+many\\s+requests)?)`,
+      `${BANNER_PREFIX}(?:rate\\s*limit\\s*(?:reached|exceeded)|too\\s+many\\s+requests|(?:http\\s*)?429\\b(?:\\s+too\\s+many\\s+requests)?)${BANNER_TAIL}`,
       'i',
     ),
     match: {
@@ -43,7 +44,7 @@ const BANNER_RULES: ReadonlyArray<{
   },
   {
     pattern: new RegExp(
-      `${BANNER_PREFIX}(?:invalid\\s+api\\s+key|authentication\\s+failed|unauthorized\\b|not\\s+logged\\s+in|please\\s+run\\s+\`?\\/?login\`?|sign[- ]?in\\s+required)`,
+      `${BANNER_PREFIX}(?:invalid\\s+api\\s+key|authentication\\s+failed|unauthorized\\b|not\\s+logged\\s+in|please\\s+run\\s+\`?\\/?login\`?|sign[- ]?in\\s+required)${BANNER_TAIL}`,
       'i',
     ),
     match: {
@@ -55,7 +56,7 @@ const BANNER_RULES: ReadonlyArray<{
   },
   {
     pattern: new RegExp(
-      `${BANNER_PREFIX}(?:overloaded_error|service\\s+unavailable\\b|bad\\s+gateway\\b|gateway\\s+timeout\\b|request\\s+timed?\\s*out\\b|etimedout\\b|econnreset\\b|econnrefused\\b|fetch\\s+failed\\b|socket\\s+hang\\s+up\\b)`,
+      `${BANNER_PREFIX}(?:overloaded_error|service\\s+unavailable\\b|bad\\s+gateway\\b|gateway\\s+timeout\\b|request\\s+timed?\\s*out\\b|etimedout\\b|econnreset\\b|econnrefused\\b|fetch\\s+failed\\b|socket\\s+hang\\s+up\\b)${BANNER_TAIL}`,
       'i',
     ),
     match: {
