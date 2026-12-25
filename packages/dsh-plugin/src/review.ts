@@ -859,7 +859,7 @@ export class ReviewHandBack {
       try { reply(200, { text: await run(call.sessionId, tool, validated.value) }); }
       catch (error) {
         const code = (error as { code?: unknown } | null)?.code;
-        const status = code === 'PM_ROLE_FORBIDDEN' || code === 'PM_SCOPE_FORBIDDEN' ? 403 : 409;
+        const status = pmErrorHttpStatus(code);
         reply(status, { error: error instanceof Error ? error.message : String(error), ...(typeof code === 'string' ? { code } : {}) });
       }
     };
@@ -1120,6 +1120,30 @@ export class ReviewHandBack {
       catch (error) { return failure(message(error)); }
     }
     return failure(`Unknown tool: ${name}`);
+  }
+}
+
+function pmErrorHttpStatus(code: unknown): number {
+  switch (code) {
+    case 'PM_ROLE_FORBIDDEN':
+    case 'PM_SCOPE_FORBIDDEN':
+      return 403;
+    case 'PM_NOT_FOUND':
+      return 404;
+    case 'PM_REVISION_CONFLICT':
+    case 'PM_IDEMPOTENCY_CONFLICT':
+    case 'PM_INVALID_STATE':
+    case 'PM_LINK_CYCLE':
+      return 409;
+    case 'PM_SUMMARY_TOO_LARGE':
+    case 'PM_BODY_TOO_LARGE':
+      return 413;
+    case 'PM_SCOPE_UNREGISTERED':
+      return 400;
+    case 'PM_INDEX_UNAVAILABLE':
+      return 422;
+    default:
+      return 409;
   }
 }
 

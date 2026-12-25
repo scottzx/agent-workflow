@@ -1235,12 +1235,23 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
       try { parsed = text ? JSON.parse(text) : undefined; }
       catch { parsed = undefined; }
       if (!response.ok) {
-        const message = parsed && typeof parsed === 'object' && typeof (parsed as { message?: unknown }).message === 'string' && (parsed as { message: string }).message.trim()
-          ? (parsed as { message: string }).message
-          : parsed && typeof parsed === 'object' && typeof (parsed as { error?: unknown }).error === 'string'
-            ? (parsed as { error: string }).error
+        const bodyObj = parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : undefined;
+        const message = bodyObj && typeof bodyObj.message === 'string' && bodyObj.message.trim()
+          ? bodyObj.message
+          : bodyObj && typeof bodyObj.error === 'string'
+            ? bodyObj.error
             : `Gateway returned HTTP ${response.status}: ${text || response.statusText}`;
-        throw new Error(message);
+        const err = new Error(message) as Error & { code?: string; status?: number };
+        const rawCode = bodyObj && typeof bodyObj.error === 'string'
+          ? bodyObj.error
+          : bodyObj && typeof bodyObj.code === 'string'
+            ? bodyObj.code
+            : undefined;
+        if (rawCode && rawCode.startsWith('PM_')) {
+          err.code = rawCode;
+        }
+        err.status = response.status;
+        throw err;
       }
       return parsed;
     } catch (error) {
@@ -1916,7 +1927,12 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
         return { content: [{ type: 'text', text: JSON.stringify(error.outcome) }], structuredContent: error.outcome };
       }
       const message = formatError(error);
-      return { content: [{ type: 'text', text: message }], structuredContent: { error: message }, isError: true };
+      const code = (error as { code?: unknown } | null)?.code;
+      return {
+        content: [{ type: 'text', text: message }],
+        structuredContent: { error: message, ...(typeof code === 'string' ? { code } : {}) },
+        isError: true,
+      };
     }
   }
 

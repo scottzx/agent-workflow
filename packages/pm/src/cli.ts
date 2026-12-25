@@ -12,6 +12,7 @@
  */
 import os from 'node:os';
 import path from 'node:path';
+import { ZodError } from 'zod';
 import { PmError, isPmError, type IssueKind, type PmActor, type PrKind, type PrVerdict, type ScopeMode, type GroupBy } from './schema.js';
 import { PmService } from './service.js';
 
@@ -288,6 +289,13 @@ export async function runPmCli(
   } catch (error) {
     if (isPmError(error)) {
       io.stderr(JSON.stringify(error.toJSON()));
+    } else if (error instanceof ZodError) {
+      io.stderr(JSON.stringify({
+        code: 'PM_INVALID_STATE',
+        message: `Invalid PM input: ${error.issues.map(i => `${i.path.join('.') || '<root>'}: ${i.message}`).join('; ')}`,
+        retryable: false,
+        details: { issues: error.issues },
+      }));
     } else {
       io.stderr(JSON.stringify({
         code: 'PM_INDEX_UNAVAILABLE',

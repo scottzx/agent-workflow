@@ -15,12 +15,8 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path, { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
-import {
-  buildGatewayServiceManifest,
-  REMOTE_AGENT_METHODS,
-  serveA2AGateway,
-  type A2AGatewayConfig,
-} from '../src/a2a/gateway.js';
+import { buildGatewayServiceManifest, REMOTE_AGENT_METHODS, serveA2AGateway, type A2AGatewayConfig } from '../src/a2a/gateway.js';
+import { createA2AApprovalMcpHandler } from '../src/a2a/approval-mcp.js';
 import { resolveWorktreeOriginalCwdFromMappings } from '../src/a2a/pm-gateway.js';
 
 const SUPERAGENT_TOKEN = 'test-superagent-pm-token';
@@ -508,4 +504,244 @@ test('worktree isolation mapping restores originalCwd cleanly without inspecting
     { worktreePath: wt, originalCwd: orig, status: 'removed' },
   ]);
   assert.equal(ignored, undefined);
+
+  // N1: awaiting_manual_merge worktree mapping is still restored.
+  const awaiting = resolveWorktreeOriginalCwdFromMappings(join(wt, 'src'), [
+    { worktreePath: wt, originalCwd: orig, status: 'awaiting_manual_merge' },
+  ]);
+  assert.equal(awaiting, path.join(orig, 'src'));
+});
+
+test('M2, M3, M4: worker scope anchored to dispatchedCwd, identity resolved from ledger (cold/CR/alias), and PM Todo->Worker PR->todo(list) closed loop', async t => {
+  const f = await setupFixture(t);
+  await f.invoke('pm_scope_register', { scopeRoot: f.projRoot, label: 'proj', roleId: 'pm-root' }, f.saHeaders);
+  await f.invoke('pm_scope_register', { scopeRoot: f.childDir, label: 'fe', roleId: 'pm-fe' }, f.saHeaders);
+  await f.declareCap('sess-root-pm', { pm: true, resident: true, homeCwd: f.projRoot, roleKind: 'pm', roleId: 'pm-root' });
+  await f.declareCap('sess-fe-pm', { pm: true, resident: true, homeCwd: f.childDir, roleKind: 'pm', roleId: 'pm-fe' });
+
+  // Create root issue and child issue.
+  const rootIss = await f.invoke('pm_issue', { originSessionId: 'sess-root-pm', action: 'create', title: 'Root secret' });
+  assert.equal(rootIss.status, 200);
+  const feIss = await f.invoke('pm_issue', { originSessionId: 'sess-fe-pm', action: 'create', title: 'FE task' });
+  assert.equal(feIss.status, 200);
+
+  // PM creates an AsyncTodo in its own session.
+  const todoRes = await f.invoke('async_todo_upsert', {
+    originSessionId: 'sess-fe-pm',
+    items: [{ todoId: 'todo-fe-1', title: 'Implement login', goal: 'Implement login screen and submit PR' }],
+  });
+  assert.equal(todoRes.status, 200);
+
+  // Seed persisted ledger job/attempt for a Worker bound to todo-fe-1 and dispatched to childDir.
+  // Deliberately omit any entry in gateway.state.jobs to simulate a cold/archived/restarted state!
+  const gw = f.served.gateway as any;
+  const workerPrepared = gw.ledger.prepare({
+    originSessionId: 'sess-fe-pm',
+    targetId: 'host:stub',
+    clientRequestId: 'cr1-worker-1',
+    input: { prompt: 'Work on login', cwd: f.childDir },
+    requestDigestInput: { prompt: 'Work on login', cwd: f.childDir },
+    targetSnapshot: { targetId: 'host:stub', cwd: f.childDir, binding: { cwd: f.childDir } },
+    operation: 'submit',
+  });
+  gw.ledger.markDispatching(workerPrepared.attempt.attemptId);
+  gw.ledger.accept(workerPrepared.attempt.attemptId, {
+    remote: 'stub',
+    taskId: 'task-w-1',
+    sessionId: 'sess-cold-worker',
+  });
+  // Attach asyncTodoId directly on persisted job/attempt for closed-loop test.
+  gw.ledger.state.jobs[workerPrepared.job.jobId].asyncTodoId = 'todo-fe-1';
+  gw.ledger.state.attempts[workerPrepared.attempt.attemptId].asyncTodoId = 'todo-fe-1';
+
+  // Register an alias pointing to the worker session and verify alias lookup works.
+  const aliasRes = await f.invoke('session_alias_register', {
+    originSessionId: 'sess-cold-worker',
+    aliases: ['sess-cold-worker-alias'],
+  });
+  assert.equal(aliasRes.status, 200);
+
+  // M2: Child worker passing root cwd `/proj` to escape its dispatched scope -> 403 PM_SCOPE_FORBIDDEN.
+  const escapeList = await f.invoke('pm_issue', {
+    originSessionId: 'sess-cold-worker',
+    action: 'list',
+    cwd: f.projRoot,
+  });
+  assert.equal(escapeList.status, 403);
+  assert.equal(escapeList.body.error, 'PM_SCOPE_FORBIDDEN');
+
+  // M2: Child worker referencing root issue -> 403 PM_SCOPE_FORBIDDEN.
+  const escapeGet = await f.invoke('pm_issue', {
+    originSessionId: 'sess-cold-worker',
+    action: 'get',
+    issueId: rootIss.body.issueId,
+  });
+  assert.equal(escapeGet.status, 403);
+  assert.equal(escapeGet.body.error, 'PM_SCOPE_FORBIDDEN');
+
+  // M3: Archived/hidden worker (absent from state.jobs) is NOT downgraded to interactive: cannot create issue.
+  const workerCreate = await f.invoke('pm_issue', {
+    originSessionId: 'sess-cold-worker',
+    action: 'create',
+    title: 'Must be denied',
+  });
+  assert.equal(workerCreate.status, 403);
+  assert.equal(workerCreate.body.error, 'PM_ROLE_FORBIDDEN');
+
+  // M4: Worker opens PR via alias omitting todoId -> auto-injects todo-fe-1 and originSessionId = sess-fe-pm!
+  const workerPr = await f.invoke('pm_pr', {
+    originSessionId: 'sess-cold-worker-alias',
+    action: 'open',
+    kind: 'report',
+    title: 'Login PR from worker',
+    summary: 'Completed login screen.',
+    closesIssues: [feIss.body.issueId],
+    payload: { report: { reportPaths: ['docs/login.md'] } },
+  });
+  assert.equal(workerPr.status, 200);
+  assert.equal(workerPr.body.todoId, 'todo-fe-1');
+  assert.equal(workerPr.body.originSessionId, 'sess-fe-pm');
+
+  // M4: Worker trying to spoof a foreign todoId -> 403 PM_SCOPE_FORBIDDEN.
+  const spoofTodo = await f.invoke('pm_pr', {
+    originSessionId: 'sess-cold-worker',
+    action: 'open',
+    kind: 'report',
+    todoId: 'foreign-todo-999',
+    title: 'Spoofed todo PR',
+    summary: 'Should fail.',
+    payload: { report: {} },
+  });
+  assert.equal(spoofTodo.status, 403);
+  assert.equal(spoofTodo.body.error, 'PM_SCOPE_FORBIDDEN');
+
+  // M4 closed loop: PM calls async_todo_list and sees worker's PR projected in prs[]!
+  const todoList = await f.invoke('async_todo_list', { originSessionId: 'sess-fe-pm' });
+  assert.equal(todoList.status, 200);
+  const row = todoList.body.items.find((item: any) => item.todoId === 'todo-fe-1');
+  assert.ok(row, 'PM todo must exist');
+  assert.equal(Array.isArray(row.prs), true, 'PM todo(list) must project worker PR in prs[]');
+  assert.equal(row.prs.length, 1);
+  assert.equal(row.prs[0].prId, workerPr.body.prId);
+
+  // M3: Read-only CR worker from persisted attempt.input.sandboxMode='read-only' WITHOUT task.metadata.
+  const crPrepared = gw.ledger.prepare({
+    originSessionId: 'sess-fe-pm',
+    targetId: 'host:stub',
+    clientRequestId: 'cr1-cr-1',
+    input: { prompt: 'Review PR', cwd: f.childDir, sandboxMode: 'read-only' },
+    requestDigestInput: { prompt: 'Review PR', cwd: f.childDir, sandboxMode: 'read-only' },
+    targetSnapshot: { targetId: 'host:stub', cwd: f.childDir, binding: { cwd: f.childDir } },
+    operation: 'submit',
+  });
+  gw.ledger.markDispatching(crPrepared.attempt.attemptId);
+  gw.ledger.accept(crPrepared.attempt.attemptId, {
+    remote: 'stub',
+    taskId: 'task-cr-1',
+    sessionId: 'sess-cr-readonly',
+  });
+  // Deliberately inject misleading writable task.metadata on state.jobs — ledger must still win!
+  gw.state.jobs.push({
+    sessionId: 'sess-cr-readonly',
+    ledgerJobId: crPrepared.job.jobId,
+    attemptId: crPrepared.attempt.attemptId,
+    task: { metadata: { '1agents': { sandboxMode: 'read-write' } } },
+  });
+  const crOpen = await f.invoke('pm_pr', {
+    originSessionId: 'sess-cr-readonly',
+    action: 'open',
+    kind: 'report',
+    title: 'CR cannot open PR',
+    summary: 'Denied.',
+    payload: { report: {} },
+  });
+  assert.equal(crOpen.status, 403);
+  assert.equal(crOpen.body.error, 'PM_ROLE_FORBIDDEN');
+  const crReview = await f.invoke('pm_pr', {
+    originSessionId: 'sess-cr-readonly',
+    action: 'review',
+    prId: workerPr.body.prId,
+    verdict: 'approve',
+    expectedRevision: 1,
+    summary: 'LGTM from read-only CR.',
+  });
+  assert.equal(crReview.status, 200);
+  assert.equal(crReview.body.state, 'approved');
+
+  // M2: Worker with missing dispatchedCwd fails closed with 400 PM_SCOPE_UNREGISTERED even if homeCwd is registered.
+  await f.declareCap('sess-no-cwd-worker', { pm: false, resident: false, homeCwd: f.childDir });
+  gw.state.jobs.push({
+    sessionId: 'sess-no-cwd-worker',
+    ledgerJobId: 'missing-ledger-job',
+    task: { metadata: {} },
+  });
+  const noCwdRes = await f.invoke('pm_issue', { originSessionId: 'sess-no-cwd-worker', action: 'list' });
+  assert.equal(noCwdRes.status, 400);
+  assert.equal(noCwdRes.body.error, 'PM_SCOPE_UNREGISTERED');
+
+  // S4: approval-mcp invokeTool preserves structured PM_* error code on 4xx response.
+  const mcp = createA2AApprovalMcpHandler({
+    gatewayUrl: f.baseUrl,
+    defaultOriginSessionId: 'sess-cold-worker',
+  });
+  const mcpRes = await mcp.invokeTool('issue', { action: 'create', title: 'Denied via MCP' });
+  assert.equal(mcpRes.isError, true);
+  assert.equal(mcpRes.structuredContent?.code, 'PM_ROLE_FORBIDDEN');
+});
+
+test('S3: dispatchAsyncTodo inline todo/todos and execution_submit input.todos normalize #N issueIds fail-closed', async t => {
+  const f = await setupFixture(t);
+  await f.invoke('pm_scope_register', { scopeRoot: f.projRoot, label: 'proj', roleId: 'pm-proj' }, f.saHeaders);
+  await f.declareCap('sess-pm-s3', { pm: true, resident: true, homeCwd: f.projRoot, roleKind: 'pm', roleId: 'pm-proj' });
+
+  const issue = await f.invoke('pm_issue', { originSessionId: 'sess-pm-s3', action: 'create', title: 'S3 target issue' });
+  assert.equal(issue.status, 200);
+  const issueId = issue.body.issueId as string;
+
+  // Direct check on inline todo normalization failure (fail-closed before target lookup/prepare).
+  const badInlineTodo = await f.invoke('async_todo_dispatch', {
+    originSessionId: 'sess-pm-s3',
+    targetId: 'host:missing',
+    cwd: f.projRoot,
+    optionMode: 'select',
+    todo: { todoId: 'inline-1', title: 'Bad issue ref', goal: 'Should fail on missing short ref', issueId: '#999' },
+  });
+  assert.equal(badInlineTodo.status, 400);
+  assert.match(String(badInlineTodo.body.message ?? badInlineTodo.body.error), /#999/);
+
+  const badInlineTodos = await f.invoke('async_todo_dispatch', {
+    originSessionId: 'sess-pm-s3',
+    targetId: 'host:missing',
+    cwd: f.projRoot,
+    optionMode: 'select',
+    todos: [
+      { todoId: 'q-1', title: 'Valid ref', goal: 'First step referencing valid issue #1', issueId: '#1' },
+      { todoId: 'q-2', title: 'Bad ref', goal: 'Second step referencing missing issue #999', issueId: '#999' },
+    ],
+  });
+  assert.equal(badInlineTodos.status, 400);
+  assert.match(String(badInlineTodos.body.message ?? badInlineTodos.body.error), /#999/);
+
+  const badSubmitTodos = await f.invoke('execution_submit', {
+    originSessionId: 'sess-pm-s3',
+    targetId: 'host:missing',
+    input: {
+      cwd: f.projRoot,
+      todos: [
+        { todoId: 's-1', title: 'Valid ref', goal: 'Submit step referencing valid issue #1', issueId: '#1' },
+        { todoId: 's-2', title: 'Bad ref', goal: 'Submit step referencing missing issue #999', issueId: '#999' },
+      ],
+    },
+  });
+  assert.equal(badSubmitTodos.status, 400);
+  assert.match(String(badSubmitTodos.body.message ?? badSubmitTodos.body.error), /#999/);
+
+  // Verify valid #1 normalizes to global iss_* (checked directly via normalizeAsyncTodoIssueIds).
+  const gw = f.served.gateway as any;
+  const normalized = await gw.normalizeAsyncTodoIssueIds(
+    'sess-pm-s3',
+    [{ todoId: 't1', title: 'Valid', goal: 'Valid inline todo goal', issueId: '#1' }],
+    f.projRoot,
+  );
+  assert.equal(normalized[0].issueId, issueId);
 });

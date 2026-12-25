@@ -52,6 +52,20 @@ export interface PmGatewayOptions {
   now?: () => Date;
 }
 
+export interface WorkerPmInfo {
+  sandboxMode?: 'read-only';
+  jobId?: string;
+  attemptId?: string;
+  /** Persisted dispatched cwd (restored from managed isolation worktree when applicable). */
+  dispatchedCwd?: string;
+  /** Upstream dispatching PM session ID (`job.originSessionId`). */
+  originSessionId?: string;
+  /** Async Todo IDs bound to this worker's job/attempt. */
+  boundTodoIds?: string[];
+  /** Current or unique Async Todo ID to auto-inject on `pr(open)` when omitted. */
+  currentTodoId?: string;
+}
+
 export interface PmActorDerivationInput {
   originSessionId: string;
   capabilities?: SessionCapabilities;
@@ -60,8 +74,12 @@ export interface PmActorDerivationInput {
   sandboxMode?: 'read-only';
   jobId?: string;
   attemptId?: string;
-  /** Server-resolved PM scope root for `capabilities.homeCwd` (when applicable). */
+  /** Server-resolved PM scope root for `capabilities.homeCwd` (or worker `dispatchedCwd`). */
   authorizedScopeRoots?: string[];
+  /** Upstream dispatching PM session ID for worker PR `origin_session_id` attribution. */
+  todoOwnerSessionId?: string;
+  /** Async Todo IDs bound to this worker's job/attempt. */
+  boundTodoIds?: string[];
 }
 
 const pmRpcEnvelopeSchema = z.object({
@@ -110,7 +128,9 @@ export function resolveWorktreeOriginalCwdFromMappings(
   } catch {
     return undefined;
   }
-  const active = mappings.filter(m => !m.status || m.status === 'active');
+  const active = mappings.filter(
+    m => !m.status || m.status === 'active' || m.status === 'awaiting_manual_merge',
+  );
   let bestLen = -1;
   let bestResolved: string | undefined;
 
@@ -162,6 +182,8 @@ export function buildPmActorFromCapabilities(input: PmActorDerivationInput): PmA
     jobId,
     attemptId,
     authorizedScopeRoots,
+    todoOwnerSessionId,
+    boundTodoIds,
   } = input;
 
   if (isA2AWorker) {
@@ -170,10 +192,12 @@ export function buildPmActorFromCapabilities(input: PmActorDerivationInput): PmA
       actorKind: 'agent',
       actorId: originSessionId,
       sessionId: originSessionId,
-      ...(cwd ? { cwd } : capabilities?.homeCwd ? { cwd: capabilities.homeCwd } : {}),
+      ...(cwd ? { cwd } : {}),
       ...(authorizedScopeRoots && authorizedScopeRoots.length > 0 ? { authorizedScopeRoots } : {}),
       ...(jobId ? { jobId } : {}),
       ...(attemptId ? { attemptId } : {}),
+      ...(todoOwnerSessionId ? { todoOwnerSessionId } : {}),
+      ...(boundTodoIds !== undefined ? { boundTodoIds } : {}),
     };
   }
 
@@ -288,9 +312,10 @@ export class PmGateway {
    */
   private async prepareToolCall(
     params: unknown,
+    toolKind: 'issue' | 'pr',
     context: {
       capabilitiesOf: (originSessionId: string) => SessionCapabilities | undefined;
-      workerInfoOf?: (originSessionId: string) => { sandboxMode?: 'read-only'; jobId?: string; attemptId?: string } | undefined;
+      workerInfoOf?: (originSessionId: string) => WorkerPmInfo | undefined;
     },
   ): Promise<{ service: PmService; toolInput: Record<string, unknown>; actor: PmActor }> {
     const parsed = pmRpcEnvelopeSchema.parse(params);
@@ -306,33 +331,63 @@ export class PmGateway {
     const isA2AWorker = workerInfo !== undefined;
 
     let authorizedScopeRoots: string[] | undefined;
-    const roleKind = isA2AWorker
-      ? (workerInfo.sandboxMode === 'read-only' ? 'cr' : 'worker')
-      : (capabilities?.roleKind ?? (capabilities?.pm ? 'pm' : capabilities?.resident ? 'specialist' : 'interactive'));
+    let actorCwd: string | undefined;
 
-    // Anchor own scope for pm/specialist/worker/cr to homeCwd's resolved PM scope when available.
-    if (capabilities?.homeCwd && (roleKind === 'pm' || roleKind === 'specialist' || roleKind === 'worker' || roleKind === 'cr')) {
-      const translatedHome = this.translateCwd(capabilities.homeCwd);
-      try {
-        authorizedScopeRoots = [service.resolveScope(translatedHome)];
-      } catch (err) {
-        // Let pm with roleId still fall back to DB role lookup, or fail-closed inside executeIssue/executePr.
-        if (roleKind !== 'pm' || !capabilities.roleId) {
-          throw err;
+    if (isA2AWorker) {
+      // M2: Anchor worker/CR strictly to the persisted dispatched directory (never caller toolInput.cwd or homeCwd).
+      const rawDispatched = workerInfo.dispatchedCwd?.trim();
+      if (!rawDispatched) {
+        throw new PmError(
+          'PM_SCOPE_UNREGISTERED',
+          'A2A worker dispatched directory is missing; refusing PM access (fail-closed).',
+          { sessionId: originSessionId, jobId: workerInfo.jobId ?? null },
+        );
+      }
+      const dispatchedCwd = this.translateCwd(rawDispatched);
+      const dispatchedScope = service.resolveScope(dispatchedCwd);
+      authorizedScopeRoots = [dispatchedScope];
+      actorCwd = dispatchedCwd;
+
+      // M4: Auto-inject current/unique bound AsyncTodo on pr(open) when worker omits todoId.
+      if (
+        toolKind === 'pr'
+        && toolInput.action === 'open'
+        && toolInput.todoId === undefined
+        && workerInfo.currentTodoId
+      ) {
+        toolInput.todoId = workerInfo.currentTodoId;
+      }
+    } else {
+      const roleKind = capabilities?.roleKind ?? (capabilities?.pm ? 'pm' : capabilities?.resident ? 'specialist' : 'interactive');
+      // Anchor own scope for pm/specialist to homeCwd's resolved PM scope when available.
+      if (capabilities?.homeCwd && (roleKind === 'pm' || roleKind === 'specialist')) {
+        const translatedHome = this.translateCwd(capabilities.homeCwd);
+        try {
+          authorizedScopeRoots = [service.resolveScope(translatedHome)];
+        } catch (err) {
+          // Let pm with roleId still fall back to DB role lookup, or fail-closed inside executeIssue/executePr.
+          if (roleKind !== 'pm' || !capabilities.roleId) {
+            throw err;
+          }
         }
       }
+      const requestedCwd = typeof toolInput.cwd === 'string' ? toolInput.cwd : undefined;
+      actorCwd = requestedCwd ?? (capabilities?.homeCwd ? this.translateCwd(capabilities.homeCwd) : undefined);
     }
 
-    const requestedCwd = typeof toolInput.cwd === 'string' ? toolInput.cwd : undefined;
     const actor = buildPmActorFromCapabilities({
       originSessionId,
       capabilities,
-      cwd: requestedCwd ?? (capabilities?.homeCwd ? this.translateCwd(capabilities.homeCwd) : undefined),
+      cwd: actorCwd,
       isA2AWorker,
       sandboxMode: workerInfo?.sandboxMode,
       jobId: workerInfo?.jobId,
       attemptId: workerInfo?.attemptId,
       authorizedScopeRoots,
+      ...(isA2AWorker ? {
+        todoOwnerSessionId: workerInfo.originSessionId,
+        boundTodoIds: workerInfo.boundTodoIds ?? [],
+      } : {}),
     });
 
     return { service, toolInput, actor };
@@ -342,10 +397,10 @@ export class PmGateway {
     params: unknown,
     context: {
       capabilitiesOf: (originSessionId: string) => SessionCapabilities | undefined;
-      workerInfoOf?: (originSessionId: string) => { sandboxMode?: 'read-only'; jobId?: string; attemptId?: string } | undefined;
+      workerInfoOf?: (originSessionId: string) => WorkerPmInfo | undefined;
     },
   ): Promise<unknown> {
-    const { service, toolInput, actor } = await this.prepareToolCall(params, context);
+    const { service, toolInput, actor } = await this.prepareToolCall(params, 'issue', context);
     return service.executeIssue(toolInput, actor);
   }
 
@@ -353,10 +408,10 @@ export class PmGateway {
     params: unknown,
     context: {
       capabilitiesOf: (originSessionId: string) => SessionCapabilities | undefined;
-      workerInfoOf?: (originSessionId: string) => { sandboxMode?: 'read-only'; jobId?: string; attemptId?: string } | undefined;
+      workerInfoOf?: (originSessionId: string) => WorkerPmInfo | undefined;
     },
   ): Promise<unknown> {
-    const { service, toolInput, actor } = await this.prepareToolCall(params, context);
+    const { service, toolInput, actor } = await this.prepareToolCall(params, 'pr', context);
     return service.executePr(toolInput, actor);
   }
 

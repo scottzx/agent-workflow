@@ -103,7 +103,9 @@ export function restoreWorktreePath(
   normalizedPath: string,
   mappings: readonly WorktreeMapping[],
 ): string {
-  const activeMappings = mappings.filter(m => !m.status || m.status === 'active');
+  const activeMappings = mappings.filter(
+    m => !m.status || m.status === 'active' || m.status === 'awaiting_manual_merge',
+  );
   if (activeMappings.length === 0) return normalizedPath;
 
   let bestMatchLen = -1;

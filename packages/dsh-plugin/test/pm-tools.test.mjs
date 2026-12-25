@@ -472,6 +472,7 @@ test('end-to-end against real A2AGateway: enforces action-level permissions, lin
     sessionId: 'sess-e2e-worker',
     ledgerJobId: 'job-e2e-1',
     attemptId: 'att-e2e-1',
+    cwd: childDir,
     task: { metadata: {} },
   });
   await declare('sess-e2e-worker', { pm: false, resident: false, homeCwd: childDir });
@@ -623,4 +624,57 @@ test('end-to-end against real A2AGateway: enforces action-level permissions, lin
   const closedIssue = parseOkJson(await call(childPmServer, 'issue', { action: 'get', issueId: createdIssue.issueId }));
   assert.equal(closedIssue.issue.state, 'closed');
   assert.equal(closedIssue.issue.closedByPrId, openedPr.prId);
+});
+
+test('S8: ReviewHandBack.pmHandler maps PM_* error codes to exact HTTP 4xx statuses', async t => {
+  const { ReviewHandBack } = await import('../dist/review.js');
+  const root = await mkdtemp(join(tmpdir(), 'pm-s8-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const handBack = await ReviewHandBack.open(join(root, 'secret'));
+
+  const cases = [
+    ['PM_SCOPE_UNREGISTERED', 400],
+    ['PM_ROLE_FORBIDDEN', 403],
+    ['PM_SCOPE_FORBIDDEN', 403],
+    ['PM_NOT_FOUND', 404],
+    ['PM_REVISION_CONFLICT', 409],
+    ['PM_IDEMPOTENCY_CONFLICT', 409],
+    ['PM_INVALID_STATE', 409],
+    ['PM_LINK_CYCLE', 409],
+    ['PM_SUMMARY_TOO_LARGE', 413],
+    ['PM_BODY_TOO_LARGE', 413],
+    ['PM_INDEX_UNAVAILABLE', 422],
+  ];
+
+  let activeCode = 'PM_NOT_FOUND';
+  const handler = handBack.pmHandler(async () => {
+    const err = new Error(`boom:${activeCode}`);
+    err.code = activeCode;
+    throw err;
+  });
+
+  const server = createServer((req, res) => { void handler(req, res); });
+  const origin = await listen(server);
+  t.after(() => close(server));
+  const spec = handBack.mcpServer('sess-s8', origin, {
+    transport: 'stdio',
+    pm: { url: `${origin}${PM_MCP_PATH}` },
+  });
+  const env = Object.fromEntries(spec.env.map(e => [e.name, e.value]));
+
+  for (const [code, expectedStatus] of cases) {
+    activeCode = code;
+    const res = await fetch(`${origin}${PM_MCP_PATH}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Oneagents-Session': env.ONEAGENTS_REVIEW_SESSION,
+        Authorization: `Bearer ${env.ONEAGENTS_REVIEW_TOKEN}`,
+      },
+      body: JSON.stringify({ tool: 'issue', arguments: { action: 'list' } }),
+    });
+    assert.equal(res.status, expectedStatus, `${code} must map to HTTP ${expectedStatus}`);
+    const body = await res.json();
+    assert.equal(body.code, code);
+  }
 });
