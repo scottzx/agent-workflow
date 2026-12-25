@@ -1,7 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Task } from '@a2a-js/sdk';
-import { artifactLinks, formatNotice, formatNoticeSummary, formatProcessRequestNotice, formatProcessRequestSummary, type RemoteAgentNotice } from '../src/a2a/notices.js';
+import {
+  artifactLinks,
+  extractTodoSnapshotBlocks,
+  formatNotice,
+  formatNoticeSummary,
+  formatProcessRequestNotice,
+  formatProcessRequestSummary,
+  pickLatestTodoSnapshot,
+  type RemoteAgentNotice,
+} from '../src/a2a/notices.js';
 
 const notice: RemoteAgentNotice = {
   noticeId: 'synthetic-notice', originSessionId: 'synthetic-origin', remote: 'synthetic-remote',
@@ -114,4 +123,59 @@ test('process request wakeup wraps tool permission, plan and question in a bound
   assert.ok(capped.endsWith('…'));
   assert.equal(formatNoticeSummary({ ...notice, title: '方案B实测' }), 'A2A任务通知 · 任务已完成（方案B实测）');
   assert.equal(formatNoticeSummary({ ...notice, state: 'TASK_STATE_CANCELED', title: '方案B实测' }), 'A2A任务通知 · 任务已取消（方案B实测）');
+});
+
+test('extractTodoSnapshotBlocks preserves ordinary prose untouched and pickLatestTodoSnapshot selects the highest revision', () => {
+  const ordinary = [
+    '普通正文里提到了 [Async Todo Snapshot · board r3]，但不构成快照块。',
+    '',
+    '[Async Todo Snapshot · board r3]',
+    '这里不是 totals 行，必须原样保留。',
+    '- 普通列表项',
+    '  - 普通缩进子项',
+  ].join('\n');
+  const ordinaryExtracted = extractTodoSnapshotBlocks(ordinary);
+  assert.equal(ordinaryExtracted.body, ordinary);
+  assert.deepEqual(ordinaryExtracted.snapshots, []);
+  assert.equal(pickLatestTodoSnapshot([]), undefined);
+
+  const snap5 = [
+    '[Async Todo Snapshot · board r5]',
+    'active 1 · parked_waiting 0 · blocked_human 0 · terminal 1',
+    '- todo-a “任务 A” [running] job=job-a step 1/2',
+    '  旧版两空格缩进提示行',
+    '（已结束 1 项已折叠；完整列表查 todo）',
+  ].join('\n');
+  const snap8 = [
+    '[Async Todo Snapshot · board r8]',
+    'active 0 · parked_waiting 0 · blocked_human 0 · terminal 2',
+    '（无待处理项；已结束 2 项已折叠；完整列表查 todo）',
+  ].join('\n');
+  const mixed = ['前段正文。', '', snap5, '', '中间正文。', '', snap8, '', '尾段正文。'].join('\n');
+  const mixedExtracted = extractTodoSnapshotBlocks(mixed);
+  assert.equal(mixedExtracted.body, '前段正文。\n\n中间正文。\n\n尾段正文。');
+  assert.deepEqual(mixedExtracted.snapshots, [
+    { revision: 5, block: snap5 },
+    { revision: 8, block: snap8 },
+  ]);
+
+  const snap7 = '[Async Todo Snapshot · board r7]\nactive 1 · parked_waiting 0 · blocked_human 0 · terminal 0';
+  assert.equal(
+    pickLatestTodoSnapshot([
+      { revision: 5, block: snap5 },
+      { revision: 8, block: snap8 },
+      { revision: 7, block: snap7 },
+    ]),
+    snap8,
+  );
+
+  const snap8First = `${snap8}\n（先出现）`;
+  const snap8Last = `${snap8}\n（后出现）`;
+  assert.equal(
+    pickLatestTodoSnapshot([
+      { revision: 8, block: snap8First },
+      { revision: 8, block: snap8Last },
+    ]),
+    snap8Last,
+  );
 });
