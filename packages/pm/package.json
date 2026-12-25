@@ -1,0 +1,80 @@
+{
+  "name": "@1agents/acp-pm",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Pure domain package for 1ACP hierarchical PM scopes, Issues, generalized PRs, SQLite subtree index, and standalone CLI core (acp-pm/v1). Zero DSH/React/DOM dependencies.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/scottzx/agent-workflow.git",
+    "directory": "packages/pm"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./schema": {
+      "types": "./dist/schema.d.ts",
+      "import": "./dist/schema.js"
+    },
+    "./scope": {
+      "types": "./dist/scope.d.ts",
+      "import": "./dist/scope.js"
+    },
+    "./markdown": {
+      "types": "./dist/markdown.d.ts",
+      "import": "./dist/markdown.js"
+    },
+    "./events": {
+      "types": "./dist/events.d.ts",
+      "import": "./dist/events.js"
+    },
+    "./permissions": {
+      "types": "./dist/permissions.d.ts",
+      "import": "./dist/permissions.js"
+    },
+    "./store/db": {
+      "types": "./dist/store/db.d.ts",
+      "import": "./dist/store/db.js"
+    },
+    "./store/queries": {
+      "types": "./dist/store/queries.d.ts",
+      "import": "./dist/store/queries.js"
+    },
+    "./store/reindex": {
+      "types": "./dist/store/reindex.d.ts",
+      "import": "./dist/store/reindex.js"
+    },
+    "./service": {
+      "types": "./dist/service.d.ts",
+      "import": "./dist/service.js"
+    },
+    "./cli": {
+      "types": "./dist/cli.d.ts",
+      "import": "./dist/cli.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.test.json --noEmit",
+    "test": "tsc -p tsconfig.build.json && tsc -p tsconfig.test.json && node --test dist-test/test/*.test.js",
+    "test:only": "tsc -p tsconfig.test.json && node --test dist-test/test/*.test.js"
+  },
+  "dependencies": {
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "typescript": "^6.0.2"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  }
+}
