@@ -61,6 +61,8 @@ export { sessionHostSchema, deliverSessionMessage, messageCorrelationSchema, Ses
 export type { MessageCorrelation, SessionDeliveryMode, SessionHost, SessionNoticeMeta } from './session-hosts.js';
 export { formatNoticeSummary, formatProcessRequestNotice, formatProcessRequestSummary, formatSubscriberNotice, formatSubscriberNoticeSummary } from './notices.js';
 export type { ProcessRequestNotice } from './notices.js';
+export { detectStandaloneProviderErrorText } from '../execution/turn-anomaly.js';
+export type { StandaloneProviderErrorMatch } from '../execution/turn-anomaly.js';
 // S1 read-only derived Todo relations. The gateway PM maps these into A2A/workbench responses;
 // no gateway schema or contract accepts these non-authoritative values.
 export {

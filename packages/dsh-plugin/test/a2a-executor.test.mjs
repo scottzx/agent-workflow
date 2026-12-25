@@ -508,6 +508,60 @@ test('an unphased tool-only ACP turn completes without missing-final-answer', as
   assert.deepEqual(await result, { outcome: 'completed', text: '' });
 });
 
+test('a ghost empty turn with no output and no tool activity fails with empty-turn', async t => {
+  const f = await fixture(t), target = await f.backend.prepare({ cwd: f.cwd });
+  const agent = f.agents.get(target.sessionId);
+  const result = f.backend.run(target, 'task', { requestId: 'ghost-empty', signal: new AbortController().signal });
+  await f.admitted.promise; f.claim(agent, 'ghost-empty', 8);
+  f.finish(agent, 8, { kind: 'completed' });
+  const value = await result;
+  assert.equal(value.outcome, 'failed');
+  assert.equal(value.failureReason, 'empty-turn');
+  assert.equal(value.error.code, 'ACP_TURN_FAILED');
+  assert.equal(value.error.retryable, true);
+  assert.equal(value.error.outcomeUnknown, true);
+  assert.equal(value.error.operationId, 'ghost-empty');
+});
+
+for (const blockType of ['tool-call', 'tool_use', 'tool-result', 'tool_result']) {
+  test(`tool-only completed turn with ${blockType} content block is not misclassified as empty-turn`, async t => {
+    const f = await fixture(t), target = await f.backend.prepare({ cwd: f.cwd });
+    const agent = f.agents.get(target.sessionId);
+    const result = f.backend.run(target, 'task', { requestId: `tool-${blockType}`, signal: new AbortController().signal });
+    await f.admitted.promise; f.claim(agent, `tool-${blockType}`, 8);
+    f.content(agent, 8, [{ type: blockType, id: 'call-1', name: 'noop' }]);
+    f.finish(agent, 8, { kind: 'completed' });
+    assert.deepEqual(await result, { outcome: 'completed', text: '' });
+  });
+}
+
+test('a standalone quota banner fails with provider-error-banner without leaking raw provider prose', async t => {
+  const f = await fixture(t), target = await f.backend.prepare({ cwd: f.cwd });
+  const agent = f.agents.get(target.sessionId);
+  const result = f.backend.run(target, 'task', { requestId: 'quota-banner', signal: new AbortController().signal });
+  await f.admitted.promise; f.claim(agent, 'quota-banner', 8);
+  f.output(agent, 8, '⚠ Third-party quota reached. Please switch to Gemini models or upgrade.');
+  f.finish(agent, 8, { kind: 'completed' });
+  const value = await result;
+  assert.equal(value.outcome, 'failed');
+  assert.equal(value.failureReason, 'provider-error-banner');
+  assert.equal(value.error.category, 'quota');
+  assert.equal(value.error.providerCode, 'quota_exhausted');
+  assert.equal(value.error.message, 'Provider quota exhausted.');
+  assert.ok(!value.error.message.includes('Third-party'));
+  assert.equal(value.error.operationId, 'quota-banner');
+});
+
+test('a legitimate report mentioning quota completes normally', async t => {
+  const f = await fixture(t), target = await f.backend.prepare({ cwd: f.cwd });
+  const agent = f.agents.get(target.sessionId);
+  const result = f.backend.run(target, 'task', { requestId: 'legit-quota', signal: new AbortController().signal });
+  await f.admitted.promise; f.claim(agent, 'legit-quota', 8);
+  f.output(agent, 8, '## VERDICT\nPASS\n已核验 quota 逻辑与限流分支。');
+  f.finish(agent, 8, { kind: 'completed' });
+  assert.deepEqual(await result, { outcome: 'completed', text: '## VERDICT\nPASS\n已核验 quota 逻辑与限流分支。' });
+});
+
 for (const reason of [{ kind: 'max-tokens' }, { kind: 'aborted', reason: { kind: 'user' } }]) {
   test(`ACP final metadata preserves failed outcome for ${reason.kind}`, async t => {
     const f = await fixture(t), target = await f.backend.prepare({ cwd: f.cwd });

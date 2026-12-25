@@ -219,6 +219,37 @@ const HTML_TITLE_RE = /<title[^>]*>([^<]{1,120})<\/title>/i;
 const FENCED_BLOCK_RE = /^```([a-zA-Z0-9_+-]*)[ \t]*\r?\n/;
 const PROSE_FENCE_LANGS = new Set(['md', 'markdown', 'text', 'txt']);
 const JSON_OBJECT_PREFIX_RE = /^[\[{]\s*"[^"]+"\s*:/;
+const INTERNAL_RESULT_METADATA_RE = /^result-metadata\.[^/\\]+\.json$/i;
+
+function isInternalResultMetadataPath(path: string): boolean {
+  const trimmed = path.trim();
+  const slash = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+  const base = slash >= 0 ? trimmed.slice(slash + 1) : trimmed;
+  return INTERNAL_RESULT_METADATA_RE.test(base);
+}
+
+function classifyNonProsePayload(trimmed: string): 'html' | 'code_fence' | 'json' | undefined {
+  if (!trimmed) return undefined;
+  if (HTML_DOC_PREFIX_RE.test(trimmed)) return 'html';
+  const fenceMatch = FENCED_BLOCK_RE.exec(trimmed);
+  if (fenceMatch) {
+    const lang = (fenceMatch[1] ?? '').toLowerCase();
+    if (!PROSE_FENCE_LANGS.has(lang)) return 'code_fence';
+  }
+  if (trimmed.length > 160 && (trimmed.startsWith('{') || trimmed.startsWith('['))) {
+    let isJsonBlob = JSON_OBJECT_PREFIX_RE.test(trimmed);
+    if (!isJsonBlob) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        isJsonBlob = Boolean(parsed && typeof parsed === 'object');
+      } catch {
+        isJsonBlob = false;
+      }
+    }
+    if (isJsonBlob) return 'json';
+  }
+  return undefined;
+}
 
 /**
  * Prevent raw HTML/CSS/code/JSON payloads from leaking into completion `resultBrief` text.
@@ -234,7 +265,8 @@ export function sanitizeNoticeBrief(
   }
   const trimmed = text.trim();
   if (!trimmed) return '';
-  if (HTML_DOC_PREFIX_RE.test(trimmed)) {
+  const nonProse = classifyNonProsePayload(trimmed);
+  if (nonProse === 'html') {
     const titleMatch = HTML_TITLE_RE.exec(trimmed);
     const title = titleMatch ? safeErrorText(titleMatch[1]!, 120) : '';
     return title
@@ -242,27 +274,17 @@ export function sanitizeNoticeBrief(
       : '已生成 HTML 文档（正文为源码，请按 jobId 查详情）。';
   }
   const fenceMatch = FENCED_BLOCK_RE.exec(trimmed);
-  if (fenceMatch) {
-    const lang = (fenceMatch[1] ?? '').toLowerCase();
-    if (PROSE_FENCE_LANGS.has(lang)) {
-      const inner = trimmed.slice(fenceMatch[0].length).replace(/\r?\n```\s*$/, '');
-      return boundedSentenceSummary(inner, maxChars);
-    }
+  if (fenceMatch && !nonProse) {
+    const inner = trimmed.slice(fenceMatch[0].length).replace(/\r?\n```\s*$/, '');
+    return boundedSentenceSummary(inner, maxChars);
+  }
+  if (nonProse === 'code_fence') {
     const paths = options.artifactPaths?.filter(Boolean) ?? [];
     const artifactHint = paths.length ? `产物：${paths.slice(0, 3).join('、')}；` : '';
     return `已输出代码内容（${artifactHint}请按 jobId 查详情）。`;
   }
-  if (trimmed.length > 160 && (trimmed.startsWith('{') || trimmed.startsWith('['))) {
-    let isJsonBlob = JSON_OBJECT_PREFIX_RE.test(trimmed);
-    if (!isJsonBlob) {
-      try {
-        const parsed = JSON.parse(trimmed) as unknown;
-        isJsonBlob = Boolean(parsed && typeof parsed === 'object');
-      } catch {
-        isJsonBlob = false;
-      }
-    }
-    if (isJsonBlob) return '已返回结构化 JSON 数据（请按 jobId 查详情）。';
+  if (nonProse === 'json') {
+    return '已返回结构化 JSON 数据（请按 jobId 查详情）。';
   }
   if (options.preserveShortProse && trimmed.length <= maxChars && Buffer.byteLength(trimmed) <= 48 * 1024) {
     return trimmed;
@@ -290,14 +312,19 @@ export function collectTextArtifactPaths(input: {
   for (const raw of input.resultArtifacts ?? []) {
     const item = raw as { path?: unknown; mediaType?: unknown };
     if (typeof item.path !== 'string') continue;
+    if (isInternalResultMetadataPath(item.path)) continue;
     if (isBinaryArtifact(item.path, item.mediaType)) continue;
     if (isTextMediaType(item.mediaType) || isTextArtifactPath(item.path)) push(item.path);
   }
   if (typeof input.structuredResultRef === 'string') {
-    if (!isBinaryArtifact(input.structuredResultRef, undefined)) push(input.structuredResultRef);
+    if (!isInternalResultMetadataPath(input.structuredResultRef) && !isBinaryArtifact(input.structuredResultRef, undefined)) {
+      push(input.structuredResultRef);
+    }
   } else if (input.structuredResultRef && typeof input.structuredResultRef === 'object') {
     for (const value of Object.values(input.structuredResultRef as Record<string, unknown>)) {
-      if (typeof value === 'string' && !isBinaryArtifact(value, undefined) && isTextArtifactPath(value)) push(value);
+      if (typeof value === 'string' && !isInternalResultMetadataPath(value) && !isBinaryArtifact(value, undefined) && isTextArtifactPath(value)) {
+        push(value);
+      }
     }
   }
   return paths;
@@ -417,8 +444,20 @@ export function generateResultBrief(input: ResultBriefInput): ResultBriefOutput 
     warnings.push('unsafe_session_id');
   }
   if (!text && combinedArtifacts.trim()) {
-    text = combinedArtifacts;
-    warnings.push('brief_from_text_artifacts');
+    const trimmedArtifacts = combinedArtifacts.trim();
+    const trimmedSummary = input.resultSummary?.trim() ?? '';
+    if (
+      allowSummarize
+      && classifyNonProsePayload(trimmedArtifacts) !== undefined
+      && trimmedSummary
+      && classifyNonProsePayload(trimmedSummary) === undefined
+    ) {
+      text = input.resultSummary;
+      warnings.push('brief_summary_over_non_prose_artifact');
+    } else {
+      text = combinedArtifacts;
+      warnings.push('brief_from_text_artifacts');
+    }
   }
   if (!text) text = input.resultSummary ?? '';
   const resultBrief = sanitizeNoticeBrief(text, { artifactPaths: paths, executionStatus: input.executionStatus });

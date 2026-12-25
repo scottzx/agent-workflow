@@ -387,3 +387,72 @@ test('S2/S3/S4: excludes binary final-report.pdf, preserves emoji surrogate pair
   assert.ok(!sessionLine.includes('\n'));
   assert.ok(sessionLine.length <= 'sessionId='.length + 200);
 });
+
+test('collectTextArtifactPaths excludes internal result-metadata.*.json while keeping business JSON artifacts', () => {
+  const metaPath = '/workspace/.1agents/jobs/job-1/result-metadata.task-1.json';
+  assert.deepEqual(
+    collectTextArtifactPaths({
+      resultArtifacts: [
+        { path: metaPath, mediaType: 'application/json' },
+        { path: 'reports/final.json', mediaType: 'application/json' },
+      ],
+      structuredResultRef: metaPath,
+    }),
+    ['reports/final.json'],
+  );
+  assert.deepEqual(
+    collectTextArtifactPaths({
+      structuredResultRef: {
+        meta: metaPath,
+        report: 'reports/final.json',
+      },
+    }),
+    ['reports/final.json'],
+  );
+});
+
+test('generateResultBrief ignores on-disk result-metadata.*.json and prefers prose resultSummary over non-prose JSON artifacts', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'result-brief-meta-'));
+  t.after(async () => { await rm(dir, { recursive: true, force: true }); });
+  const jobDir = join(dir, '.1agents', 'jobs', 'job-1');
+  await mkdir(jobDir, { recursive: true });
+  const metaPath = join(jobDir, 'result-metadata.task-1.json');
+  await writeFile(metaPath, JSON.stringify({ version: 1, producer: '1agents/a2a-host', padding: 'x'.repeat(240) }), 'utf8');
+  const oldReader = await fakeReader(t, '0.12.13', 'summarize');
+
+  const crBrief = generateResultBrief({
+    cwd: dir,
+    executionStatus: 'completed',
+    sessionId: 'session-cr',
+    sessionReaderExecutable: oldReader,
+    structuredResultRef: metaPath,
+    resultSummary: '## VERDICT\nPASS\n\n## MUST\n无',
+  });
+  assert.match(crBrief.resultBrief, /## VERDICT/);
+  assert.match(crBrief.resultBrief, /PASS/);
+  assert.ok(!crBrief.resultBrief.includes('已返回结构化 JSON 数据'));
+  assert.equal(crBrief.meta.textArtifactPaths, undefined);
+
+  const jsonArtifactPath = join(jobDir, 'compliance.json');
+  await writeFile(jsonArtifactPath, JSON.stringify({ checks: 'ok', payload: 'y'.repeat(240) }), 'utf8');
+  const preferProse = generateResultBrief({
+    cwd: dir,
+    executionStatus: 'completed',
+    sessionId: 'session-json',
+    sessionReaderExecutable: oldReader,
+    resultArtifacts: [{ path: jsonArtifactPath, mediaType: 'application/json' }],
+    resultSummary: '已完成全部合规检查，无阻塞项。',
+  });
+  assert.equal(preferProse.resultBrief, '已完成全部合规检查，无阻塞项。');
+  assert.ok(preferProse.meta.warnings?.includes('brief_summary_over_non_prose_artifact'));
+
+  const noProse = generateResultBrief({
+    cwd: dir,
+    executionStatus: 'completed',
+    sessionId: 'session-json-only',
+    sessionReaderExecutable: oldReader,
+    resultArtifacts: [{ path: jsonArtifactPath, mediaType: 'application/json' }],
+    resultSummary: '',
+  });
+  assert.equal(noProse.resultBrief, '已返回结构化 JSON 数据（请按 jobId 查详情）。');
+});

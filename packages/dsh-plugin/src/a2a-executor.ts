@@ -9,7 +9,7 @@ import type { ContentBlock, MessageId, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent, SessionId, TurnEndReason } from '@deepseek-ai/dsh-session';
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller';
 import type {} from '@deepseek-ai/dsh-api-settings-controller';
-import { A2ADispatchRejectedError, A2APreflightError, bindA2AExecution, clearHostUsage, recordHostUsage, runA2APreflight, unbindA2AExecution, type A2AAcpOptions, type A2ABackend, type A2AExecutionRef, type A2AHostUsage, type A2AOptionCatalog, type A2AOptionCatalogInput, type A2APreflightInput, type A2APreflightReport, type A2APrepareInput, type A2ARunResult, type A2ATarget } from '@1agents/acp-service/a2a';
+import { A2ADispatchRejectedError, A2APreflightError, bindA2AExecution, clearHostUsage, detectStandaloneProviderErrorText, recordHostUsage, runA2APreflight, unbindA2AExecution, type A2AAcpOptions, type A2ABackend, type A2AExecutionRef, type A2AHostUsage, type A2AOptionCatalog, type A2AOptionCatalogInput, type A2APreflightInput, type A2APreflightReport, type A2APrepareInput, type A2ARunResult, type A2ATarget } from '@1agents/acp-service/a2a';
 import { revokeDreamMateJobToken } from './mcp-registry.js';
 import { toSafeError } from '@1agents/acp-service/runtime';
 import { nativeTurnSafeError } from './native-failure.js';
@@ -546,11 +546,40 @@ async function detectGitWorktree(cwd: string): Promise<GitWorktreeFacts> {
  * @param diagnostic The durable ACP diagnostic of this turn, when one exists.
  * @param turnFailure The failure facts of a same-turn error event, when the host published one.
  */
-export function resultOf(reason: TurnEndReason, text: string, finalAnswerExpected: boolean, operationId: string, diagnostic?: ReturnType<typeof toSafeError>, turnFailure?: unknown): A2ARunResult {
+export function resultOf(reason: TurnEndReason, text: string, finalAnswerExpected: boolean, operationId: string, diagnostic?: ReturnType<typeof toSafeError>, turnFailure?: unknown, hadToolActivity = true): A2ARunResult {
   switch (reason.kind) {
-    case 'completed': return finalAnswerExpected && !text.trim()
-      ? { outcome: 'failed', text, failureReason: 'missing-final-answer', detail: 'DSH completed the task without a final answer; ACP final-answer metadata contained no final output' }
-      : { outcome: 'completed', text };
+    case 'completed': {
+      if (finalAnswerExpected && !text.trim()) {
+        return { outcome: 'failed', text, failureReason: 'missing-final-answer', detail: 'DSH completed the task without a final answer; ACP final-answer metadata contained no final output' };
+      }
+      if (!text.trim() && !hadToolActivity) {
+        return {
+          outcome: 'failed',
+          text,
+          failureReason: 'empty-turn',
+          detail: 'DSH completed the task with empty output and no tool activity',
+          error: toSafeError({ category: 'unknown', code: 'ACP_TURN_FAILED', retryable: true, outcomeUnknown: true, origin: 'dsh' }, { trustedProjection: true, operationId }),
+        };
+      }
+      const banner = detectStandaloneProviderErrorText(text);
+      if (banner) {
+        const signal = banner.category === 'quota'
+          ? { providerCode: 'quota_exhausted' }
+          : banner.category === 'rate_limit'
+            ? { providerCode: 'rateLimitExceeded' }
+            : banner.category === 'auth'
+              ? { providerCode: 'unauthorized' }
+              : { code: 'TIMEOUT' };
+        return {
+          outcome: 'failed',
+          text,
+          failureReason: 'provider-error-banner',
+          detail: banner.message,
+          error: toSafeError({ category: banner.category, ...signal, retryable: banner.retryable, outcomeUnknown: false, origin: 'dsh' }, { trustedProjection: true, operationId }),
+        };
+      }
+      return { outcome: 'completed', text };
+    }
     case 'blocked': return { outcome: 'input-required', text, detail: 'DSH blocked the task before its next model step' };
     case 'error': {
       // A native DSH turn has no ACP diagnostic. Its own failure record names
@@ -631,6 +660,19 @@ export function hostUsageOf(events: readonly unknown[], turn: number | undefined
 }
 
 /** Read durable ACP metadata, leaving ordinary DSH messages compatible. */
+function hasToolActivity(content: readonly ContentBlock[], turn: number): boolean {
+  for (const raw of content) {
+    const part = raw as { type?: unknown; acpTool?: { turn?: unknown } };
+    if (part.type === 'tool-call' || part.type === 'tool_use' || part.type === 'tool-result' || part.type === 'tool_result') {
+      return true;
+    }
+    if (part.acpTool && (part.acpTool.turn === undefined || part.acpTool.turn === turn)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function answerOf(content: readonly ContentBlock[], turn: number): { text: string; authoritative: boolean; phased: boolean } {
   const blocks = content.filter(part => part.type === 'text') as (ContentBlock & {
     text: string;
@@ -1461,6 +1503,7 @@ export class DshA2ABackend implements A2ABackend {
     let text = '';
     let finalAnswerExpected = false;
     let authoritativeAnswer = false;
+    let hadToolActivity = false;
     let settled = false;
     /** The failure facts of this turn's own error event, when the host published one. */
     let turnFailure: unknown;
@@ -1498,7 +1541,7 @@ export class DshA2ABackend implements A2ABackend {
       catch { usage = undefined; }
       try { recordHostUsage(options.requestId, usage); }
       catch { /* telemetry must never block the business result */ }
-      settle({ ...resultOf(reason, text, finalAnswerExpected, options.requestId, diagnostic, turnFailure),
+      settle({ ...resultOf(reason, text, finalAnswerExpected, options.requestId, diagnostic, turnFailure, hadToolActivity),
         ...(usage ? { usage } : {}) });
     };
     const cancel = (): void => {
@@ -1535,6 +1578,7 @@ export class DshA2ABackend implements A2ABackend {
       messageId = undefined;
       turn = event.turn;
       turnFailure = undefined;
+      hadToolActivity = false;
       if (options.signal.aborted) cancel();
     }));
     listeners.push(agent.ctx.on('agent/inbox/discarded', event => {
@@ -1560,6 +1604,7 @@ export class DshA2ABackend implements A2ABackend {
     listeners.push(agent.ctx.on('session/event', (session, event) => {
       if (session !== agent.session || turn === undefined) return;
       if (event.type === 'assistant/message' && event.data.turn === turn) {
+        if (hasToolActivity(event.data.message.content, turn)) hadToolActivity = true;
         const next = answerOf(event.data.message.content, turn);
         if (next.authoritative) { text = next.text; authoritativeAnswer = true; finalAnswerExpected = true; }
         else if (!authoritativeAnswer && next.phased) { text = next.text; finalAnswerExpected = true; }

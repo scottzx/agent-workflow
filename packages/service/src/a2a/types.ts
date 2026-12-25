@@ -193,7 +193,7 @@ export interface A2ARunResult {
   /** Bounded, safe failure context; execution state is independent of recovery policy. */
   error?: SafeError;
   /** Known host endings select a fixed explanation without forwarding raw detail. */
-  failureReason?: 'missing-final-answer' | 'max-tokens' | 'forked' | 'unsupported-ending'
+  failureReason?: 'missing-final-answer' | 'empty-turn' | 'provider-error-banner' | 'max-tokens' | 'forked' | 'unsupported-ending'
     | 'discarded' | 'disposed' | 'aborted' | 'interrupted';
   /**
    * The host's authoritative usage for the turn it just ran (PR-T4).
