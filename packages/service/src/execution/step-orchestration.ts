@@ -13,6 +13,7 @@
  * without a ledger, filesystem or network.
  */
 import type { BackendRunRef, ExecutionStatus, LedgerTargetSnapshot } from './ledger.js';
+import type { CompletionPolicyPatch } from './completion-policy.js';
 
 /** A contract violation or an illegal state transition. Fail-closed: callers must not mutate on catch. */
 export class StepOrchestrationError extends Error {
@@ -49,8 +50,8 @@ export type JobCompanionSessions = Partial<Record<CompanionSessionRole, Companio
 export type StepStatus = 'locked' | 'running' | 'checking' | 'awaiting_approval' | 'passed' | 'blocked' | 'canceled';
 /** The auto gate sub-stage; only present while `status === 'checking'`. */
 export type GateStage = 'script' | 'checklist' | 'rubric';
-export type BlockedReason = 'bounce_limit_exceeded' | 'session_lost' | 'gate_error';
-export type StepSubmitMode = 'turn_end' | 'ticket_submit';
+export type BlockedReason = 'bounce_limit_exceeded' | 'session_lost' | 'gate_error' | 'explicit_blocked' | 'missing_submit';
+export type StepSubmitMode = 'turn_end' | 'explicit_submit' | 'ticket_submit';
 export type RubricEnforcement = 'observe' | 'block';
 
 /** A frozen artifact receipt captured when a step passes (`resultRevision` / `resultDigest` bind it).
@@ -169,6 +170,8 @@ export interface StepRecord {
    * compiler; absent on every step written before it or seeded from a plain workflow.
    */
   goal?: string;
+  /** Optional per-step completion policy patch (Tier 3 override over workflow/dispatch/role defaults). */
+  completionPolicy?: CompletionPolicyPatch;
   /** The Async Todo this step belongs to (vertical queue item); the state machine never reads it. */
   asyncTodoId?: string;
 }
@@ -185,6 +188,7 @@ export interface StepDefinition {
   dependsOn?: string[];
   submitMode?: StepSubmitMode;
   gates?: Partial<StepGatesConfig> | null;
+  completionPolicy?: CompletionPolicyPatch;
   /**
    * The goal text for THIS step (Async Todo v1, PR-A schema only). Declared here so the PR-B compiler
    * can emit it without changing this state machine; nothing in the transition rules reads it.
@@ -217,6 +221,7 @@ export interface StepGatePassAction {
 export interface StepGateBounceAction { type: 'gate_bounce'; stage?: GateStage; note?: string }
 export interface StepSessionLostAction { type: 'session_lost'; role: CompanionSessionRole; detail?: string }
 export interface StepGateErrorAction { type: 'gate_error'; stage?: GateStage; detail?: string }
+export interface StepBlockAction { type: 'block'; reason: 'explicit_blocked' | 'missing_submit'; detail: string; role?: CompanionSessionRole }
 export interface StepApproveAction {
   type: 'approve'; decidedBy: StepDecider; resultRevision: string; resultDigest: string;
   frozenArtifacts?: FrozenStepArtifact[]; note?: string;
@@ -238,6 +243,7 @@ export type StepAction =
   | StepGateBounceAction
   | StepSessionLostAction
   | StepGateErrorAction
+  | StepBlockAction
   | StepApproveAction
   | StepRequestChangesAction
   | StepStaleCandidateAction
@@ -366,6 +372,7 @@ export function initializeSteps(definitions: readonly StepDefinition[], nowIso: 
       // Async Todo v1: the compiler's per-step goal / queue item travel onto the record so a restart
       // re-reads the disclosure contract from the ledger alone. Absent on every pre-PR-B step.
       ...(definition.goal !== undefined ? { goal: definition.goal } : {}),
+      ...(definition.completionPolicy !== undefined ? { completionPolicy: structuredClone(definition.completionPolicy) } : {}),
       ...(definition.asyncTodoId !== undefined ? { asyncTodoId: definition.asyncTodoId } : {}),
       ...(first ? { startedAt: nowIso } : {}),
       updatedAt: nowIso,
@@ -578,6 +585,10 @@ export function transitionStep(
         return advanceAfterGate('rubric', { rubricWarning: true });
       }
       return block('gate_error', undefined, action.detail ?? `gate error at stage '${stage}'`, { stage });
+    }
+    case 'block': {
+      if (from !== 'running') throw new StepOrchestrationError(`block is only legal from running (step '${stepId}' is ${from})`);
+      return block(action.reason, action.role, action.detail, {});
     }
     case 'approve': {
       if (from !== 'awaiting_approval') throw new StepOrchestrationError(`approve is only legal from awaiting_approval (step '${stepId}' is ${from})`);

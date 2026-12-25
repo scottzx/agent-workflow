@@ -659,6 +659,26 @@ export function hostUsageOf(events: readonly unknown[], turn: number | undefined
   };
 }
 
+function updatePendingAcpTools(content: readonly ContentBlock[], turn: number, pending: Map<string, string>): void {
+  for (const raw of content) {
+    const part = raw as { type?: unknown; acpTool?: { turn?: unknown; tool?: { toolCallId?: unknown; id?: unknown; title?: unknown; status?: unknown } } };
+    const acp = part.acpTool;
+    if (!acp || (acp.turn !== undefined && acp.turn !== turn)) continue;
+    const tool = acp.tool;
+    if (!tool || typeof tool.status !== 'string') continue;
+    const status = tool.status.trim().toLowerCase();
+    const key = typeof tool.toolCallId === 'string' && tool.toolCallId
+      ? tool.toolCallId
+      : typeof tool.id === 'string' && tool.id
+        ? tool.id
+        : typeof tool.title === 'string' && tool.title
+          ? tool.title
+          : 'acp-tool';
+    if (status === 'running' || status === 'in_progress') pending.set(key, status);
+    else pending.delete(key);
+  }
+}
+
 /** Read durable ACP metadata, leaving ordinary DSH messages compatible. */
 function hasToolActivity(content: readonly ContentBlock[], turn: number): boolean {
   for (const raw of content) {
@@ -1504,6 +1524,7 @@ export class DshA2ABackend implements A2ABackend {
     let finalAnswerExpected = false;
     let authoritativeAnswer = false;
     let hadToolActivity = false;
+    const pendingTools = new Map<string, string>();
     let settled = false;
     /** The failure facts of this turn's own error event, when the host published one. */
     let turnFailure: unknown;
@@ -1541,8 +1562,13 @@ export class DshA2ABackend implements A2ABackend {
       catch { usage = undefined; }
       try { recordHostUsage(options.requestId, usage); }
       catch { /* telemetry must never block the business result */ }
-      settle({ ...resultOf(reason, text, finalAnswerExpected, options.requestId, diagnostic, turnFailure, hadToolActivity),
-        ...(usage ? { usage } : {}) });
+      const outcome = resultOf(reason, text, finalAnswerExpected, options.requestId, diagnostic, turnFailure, hadToolActivity);
+      const backgroundTasksPending = outcome.outcome === 'completed' && pendingTools.size > 0;
+      settle({
+        ...outcome,
+        ...(backgroundTasksPending ? { backgroundTasksPending: true } : {}),
+        ...(usage ? { usage } : {}),
+      });
     };
     const cancel = (): void => {
       if (settled) return;
@@ -1579,6 +1605,7 @@ export class DshA2ABackend implements A2ABackend {
       turn = event.turn;
       turnFailure = undefined;
       hadToolActivity = false;
+      pendingTools.clear();
       if (options.signal.aborted) cancel();
     }));
     listeners.push(agent.ctx.on('agent/inbox/discarded', event => {
@@ -1605,6 +1632,7 @@ export class DshA2ABackend implements A2ABackend {
       if (session !== agent.session || turn === undefined) return;
       if (event.type === 'assistant/message' && event.data.turn === turn) {
         if (hasToolActivity(event.data.message.content, turn)) hadToolActivity = true;
+        updatePendingAcpTools(event.data.message.content, turn, pendingTools);
         const next = answerOf(event.data.message.content, turn);
         if (next.authoritative) { text = next.text; authoritativeAnswer = true; finalAnswerExpected = true; }
         else if (!authoritativeAnswer && next.phased) { text = next.text; finalAnswerExpected = true; }

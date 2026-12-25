@@ -69,6 +69,7 @@ export const TICKET_TOOL_SPECS: readonly TicketToolSpec[] = [
       '必填自检已打卡、任务单上的意见全部处理完后提交，交给宿主检查；还有未打卡的必填自检或待处理意见时会被拒绝。'
       + '再次提交时可选 clientRequestId（幂等键）、guidanceMessageId（会话内弱提示，不作强证据）、forceResubmit（强制新建提交版本）。',
     parameters: {
+      summary: { type: 'string', description: '可选交付摘要（≤4000 字符）；提交后将作为完成通知最高优先级摘要。' },
       clientRequestId: { type: 'string', description: '可选幂等键；同键重复提交由网关返回原 submission。' },
       guidanceMessageId: { type: 'string', description: '可选会话消息提示 id，仅弱提示，不作强证据。' },
       forceResubmit: { type: 'boolean', description: '为 true 时即使内容 digest 与上一版相同也强制新建 revision（仅 worker 会话）。' },
@@ -173,6 +174,7 @@ export function ticketDshParameters(spec: TicketToolSpec): Record<string, Ticket
 /** Optional `ticket_submit` fields forwarded on the gateway RPC params (execution side still owns semantics). */
 export function ticketSubmitRpcFields(value: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
+  if (typeof value.summary === 'string') out.summary = value.summary;
   if (typeof value.clientRequestId === 'string') out.clientRequestId = value.clientRequestId;
   if (typeof value.guidanceMessageId === 'string') out.guidanceMessageId = value.guidanceMessageId;
   if (typeof value.forceResubmit === 'boolean') out.forceResubmit = value.forceResubmit;

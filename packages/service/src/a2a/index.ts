@@ -63,6 +63,29 @@ export { formatNoticeSummary, formatProcessRequestNotice, formatProcessRequestSu
 export type { ProcessRequestNotice } from './notices.js';
 export { detectStandaloneProviderErrorText } from '../execution/turn-anomaly.js';
 export type { StandaloneProviderErrorMatch } from '../execution/turn-anomaly.js';
+export {
+  classifyTurnCompletionAttribution,
+  completionPolicyPatchSchema,
+  completionPolicySchema,
+  decideCompletionAction,
+  DEFAULT_COMPLETION_POLICY,
+  ON_BACKGROUND_PENDING_MODES,
+  ON_EMPTY_TURN_MODES,
+  ON_MISSING_SUBMIT_MODES,
+  ON_PROVIDER_ERROR_MODES,
+  resolveCompletionPolicy,
+  TURN_COMPLETION_ATTRIBUTIONS,
+} from '../execution/completion-policy.js';
+export type {
+  CompletionDecision,
+  CompletionDecisionInput,
+  CompletionPolicy,
+  CompletionPolicyPatch,
+  TurnCompletionAttribution,
+  TurnCompletionAttributionInput,
+} from '../execution/completion-policy.js';
+export { EXPLICIT_SUBMIT_STATUSES, explicitSubmitPayloadSchema } from '../execution/explicit-submit.js';
+export type { ExplicitSubmissionRecord, ExplicitSubmitPayload, ExplicitSubmitStatus } from '../execution/explicit-submit.js';
 // S1 read-only derived Todo relations. The gateway PM maps these into A2A/workbench responses;
 // no gateway schema or contract accepts these non-authoritative values.
 export {

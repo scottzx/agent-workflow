@@ -13,6 +13,7 @@ export interface ExecutorTicketArgs {
   status?: string;
   note?: string;
   /** P1-6: idempotency key scoped to (jobId, stepId, ticket.round). */
+  summary?: string;
   clientRequestId?: string;
   guidanceMessageId?: string;
   forceResubmit?: boolean;
@@ -97,6 +98,7 @@ export async function runExecutorTicket(invoke: (method: string, params: Record<
   const extra = tool === 'ticket_mark' ? { itemId: args.id, state: args.state, note: args.note }
     : tool === 'ticket_self_check' ? { checkId: args.id, status: args.status, note: args.note }
       : tool === 'ticket_submit' ? {
+        ...(args.summary ? { summary: args.summary } : {}),
         ...(args.clientRequestId ? { clientRequestId: args.clientRequestId } : {}),
         ...(args.guidanceMessageId ? { guidanceMessageId: args.guidanceMessageId } : {}),
         ...(args.forceResubmit ? { forceResubmit: args.forceResubmit } : {}),

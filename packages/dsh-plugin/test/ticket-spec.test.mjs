@@ -37,6 +37,7 @@ test('submitSchema.parse accepts empty and optional ticket_submit arguments and 
   // Empty payload and every subset of optional fields parse cleanly.
   assert.deepEqual(submitSchema.parse({}), {});
   assert.deepEqual(submitSchema.parse({ clientRequestId: 'req-1' }), { clientRequestId: 'req-1' });
+  assert.deepEqual(submitSchema.parse({ summary: 'done summary' }), { summary: 'done summary' });
   assert.deepEqual(submitSchema.parse({ guidanceMessageId: 'msg-9' }), { guidanceMessageId: 'msg-9' });
   assert.deepEqual(submitSchema.parse({ forceResubmit: true }), { forceResubmit: true });
   assert.deepEqual(
@@ -121,10 +122,10 @@ test('ticket_* three-channel schema parity (spec, DSH native DSL, HTTP/stdio MCP
   const submitSpec = TICKET_TOOL_SPECS.find(s => s.name === 'ticket_submit');
   const submitDsh = ticketDshParameters(submitSpec);
   const submitMcp = mcpTools.find(t => t.name === 'ticket_submit');
-  assert.deepEqual(Object.keys(submitDsh).sort(), ['clientRequestId', 'forceResubmit', 'guidanceMessageId']);
-  assert.deepEqual(Object.keys(submitMcp.inputSchema.properties).sort(), ['clientRequestId', 'forceResubmit', 'guidanceMessageId']);
+  assert.deepEqual(Object.keys(submitDsh).sort(), ['clientRequestId', 'forceResubmit', 'guidanceMessageId', 'summary']);
+  assert.deepEqual(Object.keys(submitMcp.inputSchema.properties).sort(), ['clientRequestId', 'forceResubmit', 'guidanceMessageId', 'summary']);
   assert.deepEqual(submitMcp.inputSchema.required, []);
-  for (const key of ['clientRequestId', 'forceResubmit', 'guidanceMessageId']) {
+  for (const key of ['clientRequestId', 'forceResubmit', 'guidanceMessageId', 'summary']) {
     assert.notEqual(submitDsh[key].required, true);
   }
 });

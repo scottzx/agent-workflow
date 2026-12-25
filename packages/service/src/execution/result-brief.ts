@@ -28,7 +28,7 @@ const VERSION_PROBE_TIMEOUT_MS = 2_000;
 const VERSION_CACHE_TTL_MS = 10 * 60_000;
 
 export interface ResultBriefMeta {
-  source: 'summarize' | 'fallback';
+  source: 'explicit_submit' | 'summarize' | 'fallback';
   sessionReaderVersion?: string;
   textArtifactPaths?: string[];
   warnings?: string[];
@@ -38,6 +38,8 @@ export interface ResultBriefMeta {
 export interface ResultBriefInput {
   cwd?: string;
   executionStatus?: string;
+  /** Highest-priority summary explicitly submitted via `task_submit` or `ticket_submit.summary`. */
+  explicitSummary?: string;
   resultSummary?: string;
   sessionId?: string;
   resultArtifacts?: unknown[];
@@ -434,7 +436,12 @@ export function generateResultBrief(input: ResultBriefInput): ResultBriefOutput 
   let text: string | undefined;
   let source: ResultBriefMeta['source'] = 'fallback';
   const allowSummarize = input.executionStatus === undefined || input.executionStatus === 'completed';
-  if (!allowSummarize) {
+  const explicitSummary = input.explicitSummary?.trim() ?? '';
+  if (allowSummarize && explicitSummary) {
+    text = explicitSummary;
+    source = 'explicit_submit';
+    warnings.push('brief_from_explicit_submit');
+  } else if (!allowSummarize) {
     warnings.push('summarize_skipped_non_completed');
   } else if (input.sessionId?.trim() && /^[\w:.-]+$/.test(input.sessionId.trim())) {
     const fromReader = summarizeViaSessionReader(executable, input.sessionId.trim(), version ?? '0.0.0');
@@ -460,7 +467,11 @@ export function generateResultBrief(input: ResultBriefInput): ResultBriefOutput 
     }
   }
   if (!text) text = input.resultSummary ?? '';
-  const resultBrief = sanitizeNoticeBrief(text, { artifactPaths: paths, executionStatus: input.executionStatus });
+  const resultBrief = sanitizeNoticeBrief(text, {
+    artifactPaths: paths,
+    executionStatus: input.executionStatus,
+    ...(source === 'explicit_submit' ? { preserveShortProse: true } : {}),
+  });
   if (!resultBrief) {
     return {
       resultBrief: emptyBriefPlaceholder(input.executionStatus),

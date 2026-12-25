@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
+import { completionPolicyPatchSchema } from '../execution/completion-policy.js';
 import type { CheckResult, Ticket } from '../execution/ticket.js';
 import { pendingSelfChecks } from '../execution/ticket.js';
 import { effectiveEnforcement, type CheckEnforcement, type NormalizedChecklist, type RsiMode } from './checklist.js';
@@ -70,7 +71,8 @@ const stepSchema = z.object({
   id: z.string().min(1),
   title: z.string().min(1),
   dependsOn: z.array(z.string().min(1)).optional(),
-  submitMode: z.enum(['turn_end', 'ticket_submit']).optional(),
+  submitMode: z.enum(['turn_end', 'explicit_submit', 'ticket_submit']).optional(),
+  completionPolicy: completionPolicyPatchSchema.optional(),
   promptTemplate: z.string().min(1).optional(),
   injectArtifactsFrom: z.array(z.string().min(1)).optional(),
   requiredArtifacts: z.array(z.string().min(1)).optional(),
@@ -112,6 +114,7 @@ const stepWorkflowObjectSchema = z.object({
     checker: sessionSlotSchema.optional(),
     evaluator: sessionSlotSchema.optional(),
   }).strict().optional(),
+  completionPolicy: completionPolicyPatchSchema.optional(),
   steps: z.array(stepSchema).min(1),
 }).strict();
 

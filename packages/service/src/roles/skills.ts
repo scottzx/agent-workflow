@@ -11,6 +11,7 @@ import { cp, lstat, mkdir, readFile, realpath, rename, rm, stat, symlink } from 
 import { randomUUID } from 'node:crypto';
 import { dirname, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
+import { completionPolicyPatchSchema } from '../execution/completion-policy.js';
 
 const identifier = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/);
 const requirement = z.object({ key: identifier, name: z.string().min(1) }).strict();
@@ -21,6 +22,8 @@ const requirement = z.object({ key: identifier, name: z.string().min(1) }).stric
  */
 export const roleSkillProfileSchema = z.object({ id: identifier, version: z.string().min(1), instructionsPath: z.string().min(1).optional(),
   defaultWorkflowId: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,127}$/i, 'defaultWorkflowId must be a single safe path segment').optional(),
+  defaultSubmitMode: z.enum(['turn_end', 'explicit_submit', 'ticket_submit']).optional(),
+  completionPolicy: completionPolicyPatchSchema.optional(),
   skills: z.array(requirement).min(1).max(100), entrySkill: identifier.optional() }).strict().superRefine((value, ctx) => {
   if (new Set(value.skills.map(skill => skill.key)).size !== value.skills.length) ctx.addIssue({ code: 'custom', message: 'Duplicate skill key' });
   if (value.entrySkill && !value.skills.some(skill => skill.key === value.entrySkill)) ctx.addIssue({ code: 'custom', message: 'Unknown entrySkill' });

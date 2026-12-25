@@ -107,12 +107,10 @@ export interface A2AResultMetadata {
   artifacts: A2AVerifiedArtifact[];
   /** Set for a completed workspace_git task when the cwd is a readable git checkout. */
   gitDelivery?: A2AGitDelivery;
-  /**
-   * Authoritative usage the execution host measured for this turn (PR-T2). Identifiers, counts, money
-   * and one timestamp only — never prompt text, tool arguments, credentials or `.env` values. Absent
-   * when the host reported nothing, which is a missing fact rather than a measured zero.
-   */
+  /** Authoritative usage the execution host measured for this turn (PR-T2). */
   usage?: A2AHostUsage;
+  /** True when the turn ended while host/ACP tool tasks were still running in the background. */
+  backgroundTasksPending?: boolean;
   validation: { status: 'not-requested' | 'passed' | 'failed'; code?: string };
   recordPath?: string;
 }
@@ -421,7 +419,7 @@ export function clearHostUsage(requestId: string): void {
 export async function createA2AResultMetadata(input: {
   taskId: string; contextId: string; requestId: string; startedAt: string;
   outcome: A2AResultMetadata['outcome']; target?: A2ATarget; contract?: A2AResultContract;
-  validationCode?: string; preflight?: A2APreflightReport; usage?: A2AHostUsage;
+  validationCode?: string; preflight?: A2APreflightReport; usage?: A2AHostUsage; backgroundTasksPending?: boolean;
 }): Promise<A2AResultMetadata> {
   const { target, contract } = input;
   // An explicit sample wins; otherwise use the one the execution host recorded for this request.
@@ -443,6 +441,7 @@ export async function createA2AResultMetadata(input: {
     ...(contract ? { lineage: { ...contract, source: 'caller-declared' } } : {}),
     ...(target?.preflight || input.preflight ? { preflight: target?.preflight ?? input.preflight } : {}), artifacts: [],
     ...(usage ? { usage } : {}),
+    ...(input.backgroundTasksPending ? { backgroundTasksPending: true } : {}),
     validation: input.validationCode ? { status: 'failed', code: input.validationCode } : { status: 'not-requested' },
   };
   if (contract?.deliveryMode === 'workspace_git' && input.outcome === 'completed' && target?.cwd) {

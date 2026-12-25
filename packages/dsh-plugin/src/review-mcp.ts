@@ -23,11 +23,12 @@ import {
 import { HANDOFF_TOOLS } from './handoff-spec.js';
 import { ROLE_RULES_TOOL, roleRulesArguments } from './role-rules-spec.js';
 import { TICKET_TOOL_SPECS, ticketMcpTools, validateTicketArguments } from './ticket-spec.js';
+import { TASK_SUBMIT_TOOL, taskSubmitMcpTool, validateTaskSubmitArguments } from './explicit-submit-spec.js';
 import { COORDINATOR_TOOL_NAMES, coordinatorMcpTools } from './coordinator-spec.js';
 import { ROOM_TOOL_NAMES } from './room-tools.js';
 import { isDshTimelineToolName, type McpBridgedToolDef } from './timeline-bridge.js';
 
-const url = process.env.ONEAGENTS_REVIEW_URL, ticketUrl = process.env.ONEAGENTS_TICKET_URL, handoffUrl = process.env.ONEAGENTS_HANDOFF_URL, roleRulesUrl = process.env.ONEAGENTS_ROLE_RULES_URL;
+const url = process.env.ONEAGENTS_REVIEW_URL, ticketUrl = process.env.ONEAGENTS_TICKET_URL, taskSubmitUrl = process.env.ONEAGENTS_TASK_SUBMIT_URL, handoffUrl = process.env.ONEAGENTS_HANDOFF_URL, roleRulesUrl = process.env.ONEAGENTS_ROLE_RULES_URL;
 const conversationSendUrl = process.env.ONEAGENTS_CONVERSATION_SEND_URL;
 const conversationReplyUrl = process.env.ONEAGENTS_CONVERSATION_REPLY_URL;
 const conversationInboxUrl = process.env.ONEAGENTS_CONVERSATION_INBOX_URL;
@@ -53,6 +54,7 @@ const coreTools = CORE_MCP_TOOLS.filter(tool => {
 const tools = [
   ...coreTools,
   ...(ticketUrl ? ticketMcpTools() : []),
+  ...(taskSubmitUrl || ticketUrl ? [taskSubmitMcpTool()] : []),
   ...(handoffUrl ? HANDOFF_TOOLS.map(spec => ({ name: spec.name, description: spec.description,
     inputSchema: { type: 'object', properties: spec.parameters, required: Object.keys(spec.parameters), additionalProperties: false } })) : []),
   // Layer B coordinator tools appear only when the host injected their loopback endpoint, i.e. the
@@ -171,6 +173,12 @@ async function call(name: string, args: unknown): Promise<{ content: { type: 'te
     if (!parsed.ok) return { content: [{ type: 'text', text: 'error' in parsed ? parsed.error : 'invalid arguments' }], isError: true };
     if (!ticketUrl) return { content: [{ type: 'text', text: 'This MCP server was started without its DSH session binding' }], isError: true };
     return postJson(ticketUrl, { tool: name, arguments: parsed.value });
+  }
+  if (name === TASK_SUBMIT_TOOL) {
+    const parsed = validateTaskSubmitArguments(args);
+    if (!parsed.ok) return { content: [{ type: 'text', text: 'error' in parsed ? parsed.error : 'invalid arguments' }], isError: true };
+    if (!taskSubmitUrl) return { content: [{ type: 'text', text: 'This MCP server was started without its DSH session binding' }], isError: true };
+    return postJson(taskSubmitUrl, { tool: name, arguments: parsed.value });
   }
   const target = name === SUBMIT_TOOL ? url : handoff ? handoffUrl : ticketUrl;
   if (!target) return { content: [{ type: 'text', text: 'This MCP server was started without its DSH session binding' }], isError: true };

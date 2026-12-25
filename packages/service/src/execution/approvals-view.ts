@@ -185,6 +185,7 @@ function proposalItem(source: WorkbenchSource, jobId: string, ticket: Ticket, pr
 
 const BLOCKED_REASON_LABEL: Record<BlockedReason, string> = {
   bounce_limit_exceeded: '打回超限', session_lost: '会话断连', gate_error: '门禁异常',
+  explicit_blocked: '主动受阻', missing_submit: '未显式交卷',
 };
 const SESSION_ROLE_LABEL: Record<CompanionSessionRole, string> = {
   executor: '执行工位', checker: '交叉复审', evaluator: '评分评价',

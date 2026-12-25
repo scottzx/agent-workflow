@@ -21,7 +21,7 @@ const ORIGIN = 'http://127.0.0.1:57020';
 const SESSION = 'sess-http-9';
 const CORE_TOOL_NAMES = ['session_identity', 'session_bind', 'conversation_send', 'conversation_reply', 'conversation_inbox', 'role_rules_get',
   'room_create', 'room_members', 'room_post', 'room_history', 'submit_to_review'];
-const A2A_TOOL_NAMES = ['ticket_show', 'ticket_mark', 'ticket_self_check', 'ticket_submit', 'handoff_propose'];
+const A2A_TOOL_NAMES = ['ticket_show', 'ticket_mark', 'ticket_self_check', 'ticket_submit', 'task_submit', 'handoff_propose'];
 const TOOL_NAMES = [...CORE_TOOL_NAMES, ...A2A_TOOL_NAMES];
 
 async function openReview(t) {
@@ -59,7 +59,7 @@ function invoke(handler, { method = 'POST', headers = {}, body, remoteAddress = 
 }
 
 function makeHandler(review, options = {}) {
-  const log = { ticket: [], handoff: [], role: [], conversation: [], reply: [], inbox: [], bind: [], ...options.calls };
+  const log = { ticket: [], taskSubmit: [], handoff: [], role: [], conversation: [], reply: [], inbox: [], bind: [], ...options.calls };
   const handler = review.mcpHttpHandler({
     origin: ORIGIN,
     defaultHost: 'dsh-local',
@@ -67,6 +67,10 @@ function makeHandler(review, options = {}) {
       log.ticket.push({ sessionId, tool, args });
       if (tool === 'ticket_submit') throw new Error('ticket not ready: 未打卡');
       return `ticket:${tool}`;
+    },
+    runTaskSubmit: async (sessionId, args) => {
+      log.taskSubmit.push({ sessionId, args });
+      return `task_submit:${args.status}`;
     },
     runHandoff: async (sessionId, tool, args) => { log.handoff.push({ sessionId, tool, args }); return `handoff:${args.toTargetId}`; },
     runRoleRules: async (sessionId, args) => { log.role.push({ sessionId, args }); return JSON.stringify({ sessionId, roleId: args.roleId, phase: args.phase ?? 'all' }); },
@@ -184,6 +188,14 @@ test('review MCP HTTP endpoint runs every tool in-process through the passed han
   const failedTicket = await call('ticket_submit', {});
   assert.equal(failedTicket.json.result.isError, true);
   assert.match(failedTicket.json.result.content[0].text, /ticket not ready/);
+
+  const submittedTask = await call('task_submit', { summary: '等待子任务完成', status: 'waiting' });
+  assert.equal(submittedTask.json.result.isError, undefined);
+  assert.equal(submittedTask.json.result.content[0].text, 'task_submit:waiting');
+  assert.deepEqual(log.taskSubmit.at(-1), { sessionId: SESSION, args: { summary: '等待子任务完成', status: 'waiting' } });
+  const forbiddenTaskSubmit = await call('task_submit', { summary: 'x', jobId: 'j1' });
+  assert.equal(forbiddenTaskSubmit.json.result.isError, true);
+  assert.match(forbiddenTaskSubmit.json.result.content[0].text, /unexpected argument: jobId/);
 
   const handoff = await call('handoff_propose', { toTargetId: 'host:dsh-host', purpose: 'make', reason: '版本可交' });
   assert.equal(handoff.json.result.content[0].text, 'handoff:host:dsh-host');
@@ -325,6 +337,7 @@ test('tools/list hides ticket_* and handoff_propose for a non-A2A session and sh
   const namesNon = listedNon.json.result.tools.map(tool => tool.name);
   assert.deepEqual(namesNon, CORE_TOOL_NAMES);
   assert.ok(!namesNon.some(name => name.startsWith('ticket_')));
+  assert.ok(!namesNon.includes('task_submit'));
   assert.ok(!namesNon.includes('handoff_propose'));
 
   // An old cached client that still calls a hidden ticket tool is recognized (no protocol fault) and runs the same logic.
@@ -332,7 +345,7 @@ test('tools/list hides ticket_* and handoff_propose for a non-A2A session and sh
   assert.equal(hiddenCall.json.error, undefined, 'a hidden tool must remain a recognized tool name');
   assert.equal(hiddenCall.json.result.content[0].text, 'ticket:ticket_show');
 
-  // During an A2A execution task the full 12-tool catalogue is exposed.
+  // During an A2A execution task the full 13-tool catalogue is exposed.
   const a2a = makeHandler(review, { hasA2AExecution: () => true }).handler;
   const listedA2A = await send(a2a, { jsonrpc: '2.0', id: 3, method: 'tools/list' });
   assert.deepEqual(listedA2A.json.result.tools.map(tool => tool.name), TOOL_NAMES);

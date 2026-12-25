@@ -15,6 +15,13 @@ import {
   type TicketTool,
   type TicketToolSpec,
 } from './ticket-spec.js';
+import {
+  TASK_SUBMIT_DESCRIPTION,
+  TASK_SUBMIT_TOOL,
+  taskSubmitDshParameters,
+  taskSubmitRpcFields,
+  validateTaskSubmitArguments,
+} from './explicit-submit-spec.js';
 import { loadDshToolsSync } from './host-runtime.js';
 
 export interface TicketGateway {
@@ -88,5 +95,47 @@ export function ticketTools(gateway: TicketGateway, defineToolFn: typeof defineT
       return { message: await runTicketTool(gateway, exec.agent.id, spec.name, parsed.value) };
     },
   }));
+}
+
+/** Runs the lightweight explicit-submit tool (`task_submit`) for an active A2A execution session. */
+export async function runTaskSubmitTool(
+  gateway: TicketGateway,
+  sessionId: string,
+  args: Record<string, unknown> = {},
+  via: 'dsh' | 'mcp' = 'dsh',
+): Promise<string> {
+  const execution = currentA2AExecution(sessionId);
+  if (!execution) throw new Error('本会话不是正在执行的 A2A 任务会话，不能调用 task_submit。');
+  const parsed = validateTaskSubmitArguments(args);
+  if (!parsed.ok) throw new Error('error' in parsed ? parsed.error : 'invalid arguments');
+  try {
+    const res = await gateway.invoke('execution_result_submit', {
+      jobId: execution.jobId,
+      attemptId: execution.attemptId,
+      sessionId,
+      via,
+      ...taskSubmitRpcFields(parsed.value),
+    }) as { submission?: { submissionId?: string; status?: string }; replayed?: boolean };
+    const status = res?.submission?.status ?? parsed.value.status;
+    const subId = res?.submission?.submissionId ?? '';
+    return `已显式提交（status=${status}${subId ? ` submissionId=${subId}` : ''}${res?.replayed ? ' replayed=true' : ''}）。`;
+  } catch (error) {
+    return `task_submit 被拒绝：${error instanceof Error ? error.message : String(error)}`;
+  }
+}
+
+export function taskSubmitTool(gateway: TicketGateway, defineToolFn: typeof defineTool = loadDshToolsSync().defineTool) {
+  return defineToolFn({
+    name: TASK_SUBMIT_TOOL,
+    description: TASK_SUBMIT_DESCRIPTION,
+    output,
+    parameters: taskSubmitDshParameters(),
+    execute: async (rawArgs: unknown, exec: { agent?: { id: string } }) => {
+      if (!exec.agent) throw new Error(`${TASK_SUBMIT_TOOL} requires an owning agent session`);
+      const parsed = validateTaskSubmitArguments(rawArgs ?? {});
+      if (!parsed.ok) throw new Error('error' in parsed ? parsed.error : 'invalid arguments');
+      return { message: await runTaskSubmitTool(gateway, exec.agent.id, parsed.value, 'dsh') };
+    },
+  });
 }
 

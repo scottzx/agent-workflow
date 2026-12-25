@@ -151,6 +151,7 @@ export interface A2ASessionStatus {
   attached: boolean;
   activeTurn: boolean;
   lastUsedAt?: string;
+  runningBackgroundTask?: boolean;
 }
 
 /** Omitted location and preset reuse a saved context or the host defaults. */
@@ -195,6 +196,8 @@ export interface A2ARunResult {
   /** Known host endings select a fixed explanation without forwarding raw detail. */
   failureReason?: 'missing-final-answer' | 'empty-turn' | 'provider-error-banner' | 'max-tokens' | 'forked' | 'unsupported-ending'
     | 'discarded' | 'disposed' | 'aborted' | 'interrupted';
+  /** True when the turn ended while host/ACP tool tasks were still running in the background. */
+  backgroundTasksPending?: boolean;
   /**
    * The host's authoritative usage for the turn it just ran (PR-T4).
    *

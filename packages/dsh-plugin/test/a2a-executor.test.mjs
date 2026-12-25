@@ -535,6 +535,20 @@ for (const blockType of ['tool-call', 'tool_use', 'tool-result', 'tool_result'])
   });
 }
 
+test('completed turn with an acpTool still in running state sets backgroundTasksPending', async t => {
+  const f = await fixture(t), target = await f.backend.prepare({ cwd: f.cwd });
+  const agent = f.agents.get(target.sessionId);
+  const result = f.backend.run(target, 'task', { requestId: 'bg-running', signal: new AbortController().signal });
+  await f.admitted.promise; f.claim(agent, 'bg-running', 8);
+  f.content(agent, 8, [
+    { type: 'text', text: '正在后台构建...', acpTool: { turn: 8, tool: { toolCallId: 'tc-1', title: 'Build', status: 'running' } } },
+  ]);
+  f.finish(agent, 8, { kind: 'completed' });
+  const value = await result;
+  assert.equal(value.outcome, 'completed');
+  assert.equal(value.backgroundTasksPending, true);
+});
+
 test('a standalone quota banner fails with provider-error-banner without leaking raw provider prose', async t => {
   const f = await fixture(t), target = await f.backend.prepare({ cwd: f.cwd });
   const agent = f.agents.get(target.sessionId);

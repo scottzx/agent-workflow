@@ -57,7 +57,8 @@ import { ROLE_RULES_PATH, type RoleRulesPhaseName } from './role-rules-spec.js';
 import { COORDINATOR_TOOLS, coordinatorDshParameters } from './coordinator-spec.js';
 import { runCoordinatorToolText } from './coordinator-tools.js';
 import { readSessionRoleRules } from './role-rules-session.js';
-import { createTicketGateway, runTicketTool, ticketTools } from './ticket-tools.js';
+import { createTicketGateway, runTaskSubmitTool, runTicketTool, taskSubmitTool, ticketTools } from './ticket-tools.js';
+import { TASK_SUBMIT_PATH } from './explicit-submit-spec.js';
 import { createTimelineBridge } from './timeline-bridge.js';
 import { writePiMcpBridgeDescriptor } from './pi-mcp-bridge.js';
 import { HANDOFF_PATH, type HandoffTool } from './handoff-spec.js';
@@ -472,6 +473,7 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
       // The stdio callbacks and the in-process HTTP endpoint run the same ticket/handoff/conversation logic; only
       // the workbench exposes them, so they stay undefined otherwise (the tools are still listed, calls report unavailable).
       let runTicket: ((sessionId: string, tool: TicketTool, args: Record<string, unknown>) => Promise<string>) | undefined;
+      let runTaskSubmit: ((sessionId: string, args: Record<string, unknown>) => Promise<string>) | undefined;
       let runHandoff: ((sessionId: string, tool: HandoffTool, args: Record<string, unknown>) => Promise<string>) | undefined;
       let runConversationSend: ((sessionId: string, args: ConversationSendArgs) => Promise<string>) | undefined;
       let runConversationReply: ((sessionId: string, args: ConversationReplyArgs) => Promise<string>) | undefined;
@@ -601,10 +603,13 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
             { blocked: sessionId => a2aEnabled && Boolean(currentA2AExecution(sessionId)), isPm: coordinatorPm!, allowedTools: allowedCoordinatorTools! }) }));
         if (a2aEnabled) {
           for (const tool of ticketTools(gateway, defineTool)) registerTool(tool);
+          registerTool(taskSubmitTool(gateway, defineTool));
           for (const tool of handoffTools(gateway, defineTool)) registerTool(tool);
           runTicket = (sessionId, tool, args) => runTicketTool(gateway, sessionId, tool, args as ExecutorTicketArgs, 'mcp');
+          runTaskSubmit = (sessionId, args) => runTaskSubmitTool(gateway, sessionId, args, 'mcp');
           runHandoff = (sessionId, tool, args) => runHandoffTool(gateway, sessionId, tool, args, 'mcp');
           track(webServer.register({ kind: 'exact', path: TICKET_PATH, auth: 'anonymous', handler: reviewServer.ticketHandler(runTicket) }));
+          track(webServer.register({ kind: 'exact', path: TASK_SUBMIT_PATH, auth: 'anonymous', handler: reviewServer.taskSubmitHandler(runTaskSubmit) }));
           track(webServer.register({ kind: 'exact', path: HANDOFF_PATH, auth: 'anonymous', handler: reviewServer.handoffHandler(runHandoff) }));
         }
         // Native `standard` DSH sessions get the same identity-anchor tools, bound from `exec.agent.id`.
@@ -675,7 +680,7 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
       // HTTP-capable ACP agents (agy/claude/codex and their profiles) connect here without spawning review-mcp.js.
       track(webServer.register({ kind: 'exact', path: REVIEW_MCP_HTTP_PATH, auth: 'anonymous',
         handler: reviewServer.mcpHttpHandler({
-          origin, defaultHost, runTicket, runHandoff, runRoleRules, runConversationSend, runConversationReply, runConversationInbox, runSessionBind, runRoom,
+          origin, defaultHost, runTicket, runTaskSubmit, runHandoff, runRoleRules, runConversationSend, runConversationReply, runConversationInbox, runSessionBind, runRoom,
           // Assigned above only when a workbench gateway is configured; undefined keeps the tools hidden.
           runCoordinator,
           coordinatorPm,

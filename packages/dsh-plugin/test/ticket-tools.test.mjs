@@ -153,7 +153,7 @@ test('ticket_submit optional parameters are optional on all three channels and o
   const spec = TICKET_TOOL_SPECS.find(tool => tool.name === 'ticket_submit');
   assert.ok(spec);
   assert.deepEqual(spec.required, []);
-  assert.deepEqual(Object.keys(spec.parameters).sort(), ['clientRequestId', 'forceResubmit', 'guidanceMessageId']);
+  assert.deepEqual(Object.keys(spec.parameters).sort(), ['clientRequestId', 'forceResubmit', 'guidanceMessageId', 'summary']);
   assert.ok(!('questions' in spec.parameters));
   const mcp = ticketMcpTools().find(tool => tool.name === 'ticket_submit');
   assert.deepEqual(mcp.inputSchema.required, []);

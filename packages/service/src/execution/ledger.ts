@@ -17,10 +17,15 @@ import {
   type TicketSubmitIdempotencyRecord,
 } from './ticket-submission.js';
 import type { SafeErrorSummary } from '../safe-error-summary.js';
+import type {
+  CompletionPolicyPatch,
+  TurnCompletionAttribution,
+} from './completion-policy.js';
+import type { ExplicitSubmissionRecord, ExplicitSubmitStatus } from './explicit-submit.js';
 import {
   foldStepsToExecutionStatus, initializeSteps, transitionStep,
   type CompanionSessionRef, type CompanionSessionRole, type JobCompanionSessions,
-  type StepAction, type StepDefinition, type StepGatesConfig, type StepRecord, type StepTransitionResult,
+  type StepAction, type StepDefinition, type StepGatesConfig, type StepRecord, type StepSubmitMode, type StepTransitionResult,
 } from './step-orchestration.js';
 import { stepWorkflowSchema, type StepWorkflow } from '../rsi/engine.js';
 import {
@@ -107,6 +112,8 @@ export interface LedgerResult {
   artifactLinks: unknown[];
   /** Artifact byte receipts supplied by the execution host, when available. */
   resultArtifacts?: unknown[];
+  /** True when the execution host reported running background/ACP tool tasks at turn end. */
+  backgroundTasksPending?: boolean;
   resultAvailable: boolean;
   observedAt: string;
 }
@@ -208,6 +215,13 @@ export interface LedgerAttempt {
    * non-Todo attempt and on records written before it existed.
    */
   asyncTodoId?: string;
+  /** Lightweight explicit submission recorded via `task_submit` (no ticket required). */
+  explicitSubmission?: ExplicitSubmissionRecord;
+  /** Durable completion-policy counters & waiting anchor (stored in `extra_json`). */
+  completionPolicyNudges?: number;
+  completionPolicyRetries?: number;
+  backgroundWaitSince?: string;
+  completionAttribution?: TurnCompletionAttribution;
 }
 /**
  * Which workflow a job was seeded from, frozen at prepare time. `source: 'file'` names a first-class
@@ -280,6 +294,9 @@ export interface LedgerJob {
    * `BusinessAcceptance` was already recorded. Never persisted on the todo board.
    */
   queueDelivery?: QueueDeliveryBinding;
+  /** Optional job-level submit mode (`turn_end` default when omitted) & completion policy patch. */
+  submitMode?: StepSubmitMode;
+  completionPolicy?: CompletionPolicyPatch;
 }
 export interface LedgerEvent {
   eventId: string; sourceId: string; sequence: number; jobId: string; attemptId?: string;
@@ -375,13 +392,16 @@ export interface LedgerPrepareInput {
    * continuing or replaying under the same `clientRequestId`, without creating a duplicate attempt.
    */
   submissionUnknownConvergence?: 'awaiting_options';
+  /** Optional job-level submit mode and layered completion-policy patch (Tier 2). */
+  submitMode?: StepSubmitMode;
+  completionPolicy?: CompletionPolicyPatch;
 }
 export interface LedgerObservation {
   executionStatus?: ExecutionStatus; providerState?: string; phase?: string; checkedAt?: string; stale?: boolean;
   resultSummary?: string; structuredResultRef?: unknown; resultDigest?: string; resultRevision?: string;
   resultBrief?: string;
   resultBriefMeta?: LedgerResult['resultBriefMeta'];
-  artifactLinks?: unknown[]; resultArtifacts?: unknown[]; resultAvailable?: boolean; diagnostic?: string;
+  artifactLinks?: unknown[]; resultArtifacts?: unknown[]; backgroundTasksPending?: boolean; resultAvailable?: boolean; diagnostic?: string;
   /** Actual selected route & fallback trail recorded at dispatch acceptance. */
   routing?: AttemptRoutingRecord;
   /** The whitelisted failure facts of a failed round. */
@@ -634,7 +654,7 @@ const isResultBriefOnlyObservation = (input: LedgerObservation): boolean =>
   && input.executionStatus === undefined && input.providerState === undefined && input.phase === undefined
   && input.checkedAt === undefined && input.stale === undefined && input.resultSummary === undefined
   && input.structuredResultRef === undefined && input.resultDigest === undefined && input.resultRevision === undefined
-  && input.artifactLinks === undefined && input.resultArtifacts === undefined && input.resultAvailable === undefined
+  && input.artifactLinks === undefined && input.resultArtifacts === undefined && input.backgroundTasksPending === undefined && input.resultAvailable === undefined
   && input.diagnostic === undefined && input.routing === undefined && input.error === undefined
   && input.metrics === undefined && input.backendSessionId === undefined && input.allowManualRecovery === undefined;
 function nonempty(value: unknown, name: string): asserts value is string {
@@ -1858,6 +1878,7 @@ export class JobLedger {
       todoId, originSessionId, title: input.title, goal: input.goal,
       ...(input.caseId !== undefined ? { caseId: input.caseId } : {}),
       dependsOn: input.dependsOn, advancePolicy: input.advancePolicy, submitMode: input.submitMode,
+      ...(input.completionPolicy !== undefined ? { completionPolicy: clone(input.completionPolicy) } : {}),
       gates, acceptance, ...(input.atomicTaskId !== undefined ? { atomicTaskId: input.atomicTaskId } : {}),
     };
   }
@@ -1907,6 +1928,7 @@ export class JobLedger {
       const provided = (key: string): boolean => JobLedger.provided(raw, key);
       const advancePolicy = provided('advancePolicy') ? input.advancePolicy : existing.advancePolicy;
       const submitMode = provided('submitMode') ? input.submitMode : existing.submitMode;
+      const completionPolicy = provided('completionPolicy') ? input.completionPolicy : existing.completionPolicy;
       const dependsOn = provided('dependsOn') ? [...input.dependsOn] : [...existing.dependsOn];
       const caseId = provided('caseId') ? input.caseId : existing.caseId;
       const atomicTaskId = provided('atomicTaskId') ? input.atomicTaskId : existing.atomicTaskId;
@@ -1923,7 +1945,9 @@ export class JobLedger {
       const digest = computeTodoContractDigest({
         todoId, originSessionId: board.originSessionId, title: input.title, goal: input.goal,
         ...(caseId !== undefined ? { caseId } : {}),
-        dependsOn, advancePolicy, submitMode, gates, acceptance,
+        dependsOn, advancePolicy, submitMode,
+        ...(completionPolicy !== undefined ? { completionPolicy: clone(completionPolicy) } : {}),
+        gates, acceptance,
         ...(atomicTaskId !== undefined ? { atomicTaskId } : {}),
       });
       const contractChanged = digest !== existing.contractDigest;
@@ -1948,7 +1972,9 @@ export class JobLedger {
         dependsOn,
         ...(input.waveId !== undefined ? { waveId: input.waveId } : {}),
         ...(input.replacesTodoId !== undefined ? { replacesTodoId: input.replacesTodoId } : {}),
-        advancePolicy, submitMode, gates, acceptance,
+        advancePolicy, submitMode,
+        ...(completionPolicy !== undefined ? { completionPolicy: clone(completionPolicy) } : {}),
+        gates, acceptance,
         ...(atomicTaskId !== undefined ? { atomicTaskId } : {}),
         contractRevision: existing.contractRevision + (contractChanged ? 1 : 0), contractDigest: digest,
         order: input.order ?? existing.order,
@@ -1969,7 +1995,9 @@ export class JobLedger {
       dependsOn: [...input.dependsOn],
       ...(input.waveId !== undefined ? { waveId: input.waveId } : {}),
       ...(input.replacesTodoId !== undefined ? { replacesTodoId: input.replacesTodoId } : {}),
-      advancePolicy: input.advancePolicy, submitMode: input.submitMode, gates, acceptance,
+      advancePolicy: input.advancePolicy, submitMode: input.submitMode,
+      ...(input.completionPolicy !== undefined ? { completionPolicy: clone(input.completionPolicy) } : {}),
+      gates, acceptance,
       ...(input.atomicTaskId !== undefined ? { atomicTaskId: input.atomicTaskId } : {}),
       contractRevision: 1, contractDigest: digest, lifecycle: 'active',
       jobs: [], reviews: [],
@@ -3370,7 +3398,9 @@ export class JobLedger {
           ...(queuePlan ? { asyncTodoQueueId: queuePlan.queueId, queueRevision: 1 } : {}),
           ...(singlePlan ? { asyncTodoId: singlePlan.todoId } : {}),
           ...(mountedSkills ? { mountedSkills: clone(mountedSkills) } : {}),
-          ...(acceptanceLock ? { acceptanceLock: clone(acceptanceLock) } : {}) };
+          ...(acceptanceLock ? { acceptanceLock: clone(acceptanceLock) } : {}),
+          ...(input.submitMode ? { submitMode: input.submitMode } : {}),
+          ...(input.completionPolicy ? { completionPolicy: clone(input.completionPolicy) } : {}) };
         // A brand-new job roots its own trace unless the caller resolved an upstream one. A continue
         // (the branch above) never reaches here, so an existing traceId is never overwritten.
         job.traceId = input.traceId ?? job.jobId;
@@ -3544,7 +3574,7 @@ export class JobLedger {
       if (terminal.has(attempt.executionStatus)) stampAttemptTiming(attempt, { terminalAt: timestamp });
     }
     if (!conflict && (input.resultSummary !== undefined || input.structuredResultRef !== undefined || input.resultDigest !== undefined
-      || input.artifactLinks !== undefined || input.resultArtifacts !== undefined || input.resultAvailable !== undefined || input.resultRevision !== undefined
+      || input.artifactLinks !== undefined || input.resultArtifacts !== undefined || input.backgroundTasksPending !== undefined || input.resultAvailable !== undefined || input.resultRevision !== undefined
       || input.resultBrief !== undefined)) {
       const previous = attempt.result;
       const result: LedgerResult = { ...previous, attemptId: attempt.attemptId, artifactLinks: clone(input.artifactLinks ?? previous?.artifactLinks ?? []),
@@ -3552,6 +3582,7 @@ export class JobLedger {
         ...(input.resultSummary !== undefined ? { resultSummary: input.resultSummary } : {}),
         ...(input.structuredResultRef !== undefined ? { structuredResultRef: clone(input.structuredResultRef) } : {}),
         ...(input.resultArtifacts !== undefined ? { resultArtifacts: clone(input.resultArtifacts) } : {}),
+        ...(input.backgroundTasksPending !== undefined ? { backgroundTasksPending: input.backgroundTasksPending } : {}),
         ...(input.resultDigest !== undefined ? { resultDigest: input.resultDigest } : {}),
         ...(input.resultRevision !== undefined ? { resultRevision: input.resultRevision } : {}) };
       if (manualRecovery) {
@@ -4255,5 +4286,80 @@ export class JobLedger {
         }
       }
     }
+  }
+  /**
+   * Record a lightweight explicit submission (`task_submit`) on the current unfinished attempt,
+   * requiring NO pre-opened `Ticket`. Idempotent on `clientRequestId` within the attempt.
+   */
+  recordExplicitSubmit(
+    originSessionId: string,
+    jobId: string,
+    caller: { attemptId: string; sessionId?: string; via?: 'dsh' | 'mcp' | 'cli'; [key: string]: unknown },
+    payload: { summary: string; status: ExplicitSubmitStatus; artifacts?: string[]; clientRequestId?: string },
+  ): { submission: ExplicitSubmissionRecord; replayed: boolean } {
+    let result!: { submission: ExplicitSubmissionRecord; replayed: boolean };
+    this.mutate(state => {
+      const job = this.job(state, originSessionId, jobId);
+      const attempt = Object.hasOwn(state.attempts, caller.attemptId) ? state.attempts[caller.attemptId] : undefined;
+      if (!attempt || attempt.jobId !== jobId || job.currentAttemptId !== caller.attemptId) {
+        throw new TicketError('这一轮执行不是该任务的当前轮次');
+      }
+      if (terminal.has(attempt.executionStatus)) {
+        throw new TicketError('这一轮执行已经结束，不能再调用 task_submit');
+      }
+      if (payload.clientRequestId && attempt.explicitSubmission?.clientRequestId === payload.clientRequestId) {
+        result = { submission: clone(attempt.explicitSubmission), replayed: true };
+        return;
+      }
+      const submission: ExplicitSubmissionRecord = {
+        submissionId: randomUUID(),
+        status: payload.status,
+        summary: payload.summary.trim(),
+        ...(payload.artifacts?.length ? { artifacts: [...payload.artifacts] } : {}),
+        ...(payload.clientRequestId ? { clientRequestId: payload.clientRequestId } : {}),
+        submittedAt: now(),
+        ...(caller.via ? { via: caller.via } : {}),
+        ...(attempt.stepId ?? job.currentStepId ? { stepId: attempt.stepId ?? job.currentStepId } : {}),
+      };
+      attempt.explicitSubmission = submission;
+      attempt.updatedAt = submission.submittedAt;
+      this.event(state, job, attempt.attemptId, 'execution.explicit_submitted', {
+        ...submission,
+        ...(caller.sessionId ? { sessionId: caller.sessionId } : {}),
+      });
+      result = { submission: clone(submission), replayed: false };
+    });
+    return result;
+  }
+  /** Persist durable completion-policy counters, waiting anchor, and factual attribution on one attempt. */
+  recordCompletionPolicyState(
+    attemptId: string,
+    patch: {
+      completionPolicyNudges?: number;
+      completionPolicyRetries?: number;
+      backgroundWaitSince?: string | null;
+      completionAttribution?: TurnCompletionAttribution;
+    },
+  ): void {
+    this.mutate(state => {
+      const attempt = Object.hasOwn(state.attempts, attemptId) ? state.attempts[attemptId] : undefined;
+      if (!attempt) return;
+      if (patch.completionPolicyNudges !== undefined) attempt.completionPolicyNudges = patch.completionPolicyNudges;
+      if (patch.completionPolicyRetries !== undefined) attempt.completionPolicyRetries = patch.completionPolicyRetries;
+      if (patch.backgroundWaitSince === null) delete attempt.backgroundWaitSince;
+      else if (patch.backgroundWaitSince !== undefined) attempt.backgroundWaitSince = patch.backgroundWaitSince;
+      if (patch.completionAttribution !== undefined) attempt.completionAttribution = patch.completionAttribution;
+      attempt.updatedAt = now();
+    });
+  }
+  /** True when any non-terminal job in the same origin names `parentJobId` as its parent. */
+  hasActiveChildJobs(originSessionId: string, parentJobId: string): boolean {
+    const state = this.readonlyState();
+    for (const job of Object.values(state.jobs)) {
+      if (job.originSessionId !== originSessionId) continue;
+      if (job.parentJobRef?.jobId !== parentJobId) continue;
+      if (!terminal.has(job.executionStatus)) return true;
+    }
+    return false;
   }
 }
