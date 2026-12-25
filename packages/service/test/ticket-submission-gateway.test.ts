@@ -250,7 +250,7 @@ test('V4/V5: gateway RPC consumes execution single-A submissions, idempotency, f
   assert.equal(proj2.body.history.length, 2);
   assert.equal(deliveries().length, 2);
   assert.match(deliveries()[1].text, /forced=true/);
-  assert.match(deliveries()[1].text, /revision 2/);
+  assert.match(deliveries()[1].text, /r2|revision 2/);
 
   // No acceptance written, no completed mapping, six-status vocabulary unchanged.
   const view = await rpc(f.base, 'execution_get', { originSessionId: f.origin, jobId });

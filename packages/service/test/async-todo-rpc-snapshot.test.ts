@@ -650,22 +650,37 @@ test('A29/S2: a REAL SessionDelivery merge splits at 200KiB and never cuts a loc
   }, () => undefined, { generatedAt: '2026-12-10T00:00:00.000Z' });
   const notice = {
     noticeId: 'n1', originSessionId: ORIGIN, remote: 'remote', taskId: 't', contextId: 'c', cwd: '/w',
-    state: 'TASK_STATE_COMPLETED', result: '完成', asyncTodoSnapshot: snapshot, createdAt: '2026-12-10T00:00:00.000Z',
+    state: 'TASK_STATE_COMPLETED', result: '完成\n' + '明细'.repeat(2800), asyncTodoSnapshot: snapshot, createdAt: '2026-12-10T00:00:00.000Z',
   };
   const text = formatNotice(notice);
-  // The pure merge contract first: one entry is representable, and no segment may be cut mid-JSON.
+  // The pure merge contract first: one entry is representable, and no segment may be cut mid-locator.
   const batch = Array.from({ length: 60 }, (_value, index) => ({ messageId: `a2a-notice:${index}`, notice: { form: 'notice' as const, summary: 's' }, createdAt: 'c', text }));
   assert.equal(noticeTextIntact(formatMergedBatchText([batch[0]!])), true);
+  // Merging multiple snapshot notices keeps ONLY ONE snapshot block (highest boardRevision) at the end.
+  const snapshotR10 = formatNotice({ ...notice, noticeId: 'n2', asyncTodoSnapshot: { ...snapshot, boardRevision: 10, items: [
+    ...snapshot.items.slice(0, 1),
+    { ...snapshot.items[0]!, todoId: 'done-1', title: '已完成任务', readiness: 'done' },
+  ], totals: { active: 1, parked_waiting: 0, blocked_human: 0, terminal: 1 } } });
+  assert.ok(!snapshotR10.includes('done-1'), 'done items are folded out of the rendered snapshot');
+  assert.ok(snapshotR10.includes('已结束 1 项已折叠'), 'folded terminal count is summarized');
+  assert.ok(!snapshotR10.includes('goalPreview'), 'goalPreview is omitted from the rendered snapshot');
+  const deduped = formatMergedBatchText([
+    { messageId: 'a2a-notice:n1', notice: { form: 'notice' as const, summary: 's1' }, createdAt: 'c', text },
+    { messageId: 'a2a-notice:n2', notice: { form: 'notice' as const, summary: 's2' }, createdAt: 'c', text: snapshotR10 },
+  ]);
+  assert.equal((deduped.match(/\[Async Todo Snapshot · board r\d+\]/g) ?? []).length, 1, 'merged batch keeps only one snapshot');
+  assert.ok(deduped.endsWith(snapshotR10.slice(snapshotR10.indexOf('[Async Todo Snapshot · board r10]'))), 'latest revision wins at the end');
 
-  // Then the REAL path: enqueue the same snapshot notice many times on the owner FIFO and let
+  // Then the REAL path: enqueue padded snapshot notices on the owner FIFO and let
   // `SessionDelivery.reconcile()` → `collectBatch()` → `formatMergedBatchText()` deliver it to the host.
   // `collectBatch` is what enforces `MAX_BATCH_BYTES`; the assertion below is on what the host received.
   await f.invoke('session_bind', { originSessionId: ORIGIN, host: 'dsh', sessionId: 'owner-batch' });
   const queued = 40;
+  const pad = '补齐批次体量的唯一内容。'.repeat(260);
   for (let index = 0; index < queued; index += 1) {
     const sent = await f.invoke('session_send', {
       originSessionId: ORIGIN, messageId: `prc-batch-${index}`,
-      text: `${text}\n\n（批次序号 ${index}）`,
+      text: `${text}\n\n（批次序号 ${index}）${pad}`,
     });
     assert.equal(sent.status, 200, JSON.stringify(sent.body));
   }
@@ -677,23 +692,33 @@ test('A29/S2: a REAL SessionDelivery merge splits at 200KiB and never cuts a loc
   for (const delivery of deliveries) {
     assert.ok(Buffer.byteLength(delivery.text, 'utf8') <= MAX_BATCH_BYTES,
       `one merged delivery is ${Buffer.byteLength(delivery.text, 'utf8')} bytes, over MAX_BATCH_BYTES`);
-    assert.equal(noticeTextIntact(delivery.text), true, 'no merged segment is cut mid-JSON');
+    assert.equal(noticeTextIntact(delivery.text), true, 'no merged segment is cut mid-locator');
+    assert.ok((delivery.text.match(/\[Async Todo Snapshot · board r\d+\]/g) ?? []).length <= 1,
+      'each merged batch renders at most one snapshot block');
   }
   const merged = deliveries.map(entry => entry.text).join('\n');
   assert.ok(Buffer.byteLength(merged, 'utf8') > MAX_BATCH_BYTES, 'the total really exceeded one batch');
   assert.ok(merged.includes('[Async Todo Snapshot · board r9]'));
 });
 
-/** Every `任务定位信息：` line of a merged batch must still parse as JSON. */
+/** Every `---` pure KV locator section of a merged batch must keep intact `key=value` lines including noticeId and state. */
 function noticeTextIntact(text: string): boolean {
   const lines = text.split('\n');
+  let found = 0;
   for (let index = 0; index < lines.length; index += 1) {
-    if (lines[index] !== '任务定位信息：') continue;
-    const payload = lines[index + 1];
-    if (payload === undefined) return false;
-    try { JSON.parse(payload); } catch { return false; }
+    if (lines[index] !== '---') continue;
+    const section: string[] = [];
+    for (let cursor = index + 1; cursor < lines.length; cursor += 1) {
+      const line = lines[cursor]!;
+      if (!line || line.startsWith('[') || line.startsWith('——')) break;
+      section.push(line);
+    }
+    if (section.length === 0) return false;
+    if (!section.every(line => /^[A-Za-z][A-Za-z0-9_]*=.+/.test(line))) return false;
+    if (!section.some(line => line.startsWith('noticeId=')) || !section.some(line => line.startsWith('state='))) return false;
+    found += 1;
   }
-  return true;
+  return found > 0;
 }
 
 // -------------------------------------------------------------------------------------------------

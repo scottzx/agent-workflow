@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { z } from 'zod';
 import { deliverSessionMessage, isBareUuid, messageCorrelationSchema, normalizeCorrelation, normalizeSessionIdForHost, SESSION_DELIVERY_MODES, SessionDeliveryError, sessionNoticeSchema, type MessageCorrelation, type SessionDeliveryMode, type SessionHost, type SessionNoticeMeta } from './session-hosts.js';
+import { extractTodoSnapshotBlocks, pickLatestTodoSnapshot } from './notices.js';
 import type { GatewaySqliteDatabase } from './sqlite-db.js';
 
 const id = z.string().trim().min(1).max(512);
@@ -45,21 +46,27 @@ export function messagePreview(text: string): string {
  * bytes each, so an estimate would let an over-limit body through.
  */
 export function formatMergedBatchText(batch: readonly MergeBatchEntry[]): string {
+  const snapshots: { revision: number; block: string }[] = [];
   const segments = batch.map((entry, index) => {
+    const extracted = extractTodoSnapshotBlocks(entry.text);
+    snapshots.push(...extracted.snapshots);
+    const cleanText = extracted.body;
     const source = entry.fromSessionId
       ? `来自: ${entry.fromSessionId}`
       : entry.notice ? `系统通知: ${entry.messageId}` : `系统消息: ${entry.messageId}`;
+    // Skip outer msg_id/reply hint when the message body already carries the exact same inline header.
+    const hasInlineMsgId = cleanText.split('\n', 4).some(line => line === `msg_id: ${entry.messageId}`);
     // Reply entries still need their own msg_id even when no reply expectation is set.
-    const metadata = entry.fromSessionId || entry.expectsReply !== undefined || entry.replyToMessageId
+    const metadata = !hasInlineMsgId && (entry.fromSessionId || entry.expectsReply !== undefined || entry.replyToMessageId)
       ? formatSessionMessageMetadata(entry)
       : '';
-    return [`[第 ${index + 1}/${batch.length} 条]`, source, ...(metadata ? [metadata] : []), '', entry.text].join('\n');
+    return [`[第 ${index + 1}/${batch.length} 条]`, source, ...(metadata ? [metadata] : []), '', cleanText].join('\n');
   });
+  const latestSnapshot = pickLatestTodoSnapshot(snapshots);
   return [
     `[队列合并 · 共 ${batch.length} 条消息]`,
-    '以下待发消息在同一会话队列中合并为一次投递，请按顺序逐条处理。',
-    '',
     ...segments,
+    ...(latestSnapshot ? [latestSnapshot] : []),
   ].join('\n\n');
 }
 /** Message ID namespaces owned by durable task notifications; callers must never queue into them. */

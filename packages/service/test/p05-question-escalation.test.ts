@@ -278,7 +278,7 @@ test('a real three-level cross-session chain bubbles up once per ancestor, aggre
 
   const bySession = new Map(f.sessions.received.map(item => [item.sessionId, item]));
   assert.match(bySession.get('dsh-pm')!.text, /来源子单：/);
-  assert.match(bySession.get('dsh-pm')!.text, new RegExp(`"sourceJobId":"${leaf.jobId}"`), 'the ancestor copy names the task that really waits');
+  assert.ok(bySession.get('dsh-pm')!.text.split('\n').includes(`sourceJobId=${leaf.jobId}`), 'the ancestor copy names the task that really waits');
   assert.match(bySession.get('dsh-root')!.text, new RegExp(`委派链：${root.jobId}@root-origin → ${mid.jobId}@pm-origin → ${leaf.jobId}`),
     'the whole session-derived delegation chain is stated, root first');
   assert.match(bySession.get('dsh-root')!.text, /子任务等待问题答复/);
@@ -365,7 +365,7 @@ test('a resolved question broadcasts one process_request_resolved to owner and a
   assert.equal(resolutions.length, 1, 'one subscription target receives exactly one resolution copy, deduplicated across levels');
   assert.match(resolutions[0]!.text, /process_request_resolved|过程请求已决/);
   assert.match(resolutions[0]!.text, /prc-q-res/, 'the resolution names the requestId');
-  assert.match(resolutions[0]!.text, new RegExp(`来源子单：${leaf.jobId}`), 'and the task that opened it');
+  assert.ok(resolutions[0]!.text.split('\n').includes(`sourceJobId=${leaf.jobId}`), 'and the task that opened it');
   assert.match(resolutions[0]!.text, /accepted/, 'and the outcome');
   assert.match(resolutions[0]!.text, /decidedBy=person/, 'and who decided');
 

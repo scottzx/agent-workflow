@@ -467,3 +467,31 @@ test('task list/review internal reads opt out of the 30s window while the explic
   assert.equal(gets[1]!.headers?.['x-1agents-query-fresh'], '1', 'list detail reads must not consume the window');
   assert.equal(gets[2]!.headers?.['x-1agents-query-fresh'], '1', 'review internal reads must not be short-circuited');
 });
+
+test('conversation_send compacts gateway send and reply responses by dropping receipt and redundant fields', async () => {
+  const { fetch } = fakeFetch({
+    session_message_send: () => ({
+      messageId: 'msg-1', fromSessionId: 'sess-pm', toHost: 'dsh-local', toSessionId: 'sess-b',
+      mode: 'queue', status: 'accepted', expectsReply: true, threadId: 'thread-1', queuedOn: 'owner',
+      receipt: { messageId: 'msg-1', status: 'accepted', attempts: 1, hostReceiptId: 'h-1' },
+    }),
+    session_message_reply: () => ({
+      messageId: 'msg-2', fromSessionId: 'sess-pm', fromHost: 'dsh-local', toHost: 'dsh-local', toSessionId: 'sess-b',
+      replyToMessageId: 'msg-1', mode: 'queue', status: 'accepted', expectsReply: false, threadId: 'thread-1', queuedOn: 'owner',
+      receipt: { messageId: 'msg-2', status: 'accepted', attempts: 1, hostReceiptId: 'h-2' },
+    }),
+  });
+  const mcp = createA2AApprovalMcpHandler({
+    gatewayUrl: 'http://127.0.0.1:36814', defaultOriginSessionId: 'sess-pm', defaultSessionHost: 'dsh-local', fetch,
+  });
+  const sent = await mcp.invokeTool('conversation_send', { toSessionId: 'sess-b', text: 'hi', expectsReply: true });
+  assert.equal(sent.isError, undefined);
+  assert.deepEqual(JSON.parse(sent.content[0]!.text), {
+    messageId: 'msg-1', threadId: 'thread-1', toSessionId: 'sess-b', status: 'accepted', expectsReply: true,
+  });
+  const replied = await mcp.invokeTool('conversation_send', { replyToMessageId: 'msg-1', text: 'ok' });
+  assert.equal(replied.isError, undefined);
+  assert.deepEqual(JSON.parse(replied.content[0]!.text), {
+    messageId: 'msg-2', threadId: 'thread-1', toSessionId: 'sess-b', replyToMessageId: 'msg-1', status: 'accepted',
+  });
+});

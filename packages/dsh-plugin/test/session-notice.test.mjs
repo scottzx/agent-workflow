@@ -666,3 +666,30 @@ test('D: anonymous deliver route enforces POST-only, direct loopback socket/Host
   assert.equal(tokenGatewayRes.statusCode, 200);
   assert.equal(tokenGatewayRes.body.result.ok, true);
 });
+
+test('replacePendingQueueTail deduplicates Async Todo Snapshot blocks and keeps only the latest boardRevision at the end', async t => {
+  const { agent, ctx } = noticeContext(t);
+  const base = await startServer(t, ctx);
+  const post = body => fetch(`${base}${SESSION_DELIVER_PATH}`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+  const snap = (rev, item) => `[Async Todo Snapshot · board r${rev}]\nactive 1 · parked_waiting 0 · blocked_human 0 · terminal 2\n- ${item} “任务” [awaiting_acceptance]\n（已结束 2 项已折叠；完整列表查 todo）`;
+  const text1 = `[A2A任务通知] 任务已完成\n任务一\n\n---\nnoticeId=n1\nstate=TASK_STATE_COMPLETED\n\n${snap(31, 't1')}`;
+  const text2 = `[A2A任务通知] 任务已完成\n任务二\n\n---\nnoticeId=n2\nstate=TASK_STATE_COMPLETED\n\n${snap(31, 't2')}`;
+  const text3 = `[A2A任务通知] 任务已完成\n任务三\n\n---\nnoticeId=n3\nstate=TASK_STATE_COMPLETED\n\n${snap(32, 't3')}`;
+
+  assert.equal((await post(deliveryEnvelope('snap-1', { mode: 'queue', form: 'notice', text: text1, summary: '一' }))).status, 200);
+  assert.equal((await post(deliveryEnvelope('snap-2', { mode: 'queue', form: 'notice', text: text2, summary: '二' }))).status, 200);
+  let merged = textOf(agent.inbox.nextTurn[0]);
+  assert.equal((merged.match(/\[Async Todo Snapshot · board r\d+\]/g) ?? []).length, 1);
+  assert.ok(merged.endsWith(snap(31, 't2')));
+  assert.ok(merged.includes('noticeId=n1') && merged.includes('noticeId=n2'));
+
+  assert.equal((await post(deliveryEnvelope('snap-3', { mode: 'queue', form: 'notice', text: text3, summary: '三' }))).status, 200);
+  merged = textOf(agent.inbox.nextTurn[0]);
+  assert.equal((merged.match(/\[Async Todo Snapshot · board r\d+\]/g) ?? []).length, 1);
+  assert.ok(!merged.includes('board r31'));
+  assert.ok(merged.endsWith(snap(32, 't3')));
+  assert.ok(merged.includes('noticeId=n1') && merged.includes('noticeId=n2') && merged.includes('noticeId=n3'));
+  assert.deepEqual(agent.inbox.nextTurn[0].source.rpcIds, ['snap-1', 'snap-2', 'snap-3']);
+});

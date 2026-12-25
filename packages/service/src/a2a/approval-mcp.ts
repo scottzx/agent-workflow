@@ -867,6 +867,20 @@ async function scanProfileAtomicTasks(cwd: string | undefined): Promise<{
   return { atomicTasks, invalidTasks };
 }
 
+function compactConversationSendResult(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+  const row = raw as Record<string, unknown>;
+  if (!('receipt' in row) || typeof row.messageId !== 'string') return raw;
+  return {
+    messageId: row.messageId,
+    ...(typeof row.threadId === 'string' ? { threadId: row.threadId } : {}),
+    ...(typeof row.toSessionId === 'string' ? { toSessionId: row.toSessionId } : {}),
+    ...(typeof row.replyToMessageId === 'string' ? { replyToMessageId: row.replyToMessageId } : {}),
+    status: row.status,
+    ...(row.expectsReply === true ? { expectsReply: true } : {}),
+  };
+}
+
 export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {}) {
   const gatewayOrigin = normalizeGatewayUrl(options.gatewayUrl);
   const invokeEndpoint = new URL('/invoke', gatewayOrigin).href;
@@ -1027,7 +1041,7 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
     if (name === 'conversation_send') {
       const input = sessionMessageSendArgsSchema.parse(rawArgs);
       if (input.replyToMessageId !== undefined) {
-        return invokeGateway('session_message_reply', {
+        return compactConversationSendResult(await invokeGateway('session_message_reply', {
           fromSessionId: sessionId,
           ...(defaultSessionHost ? { fromHost: defaultSessionHost } : {}),
           replyToMessageId: input.replyToMessageId,
@@ -1036,9 +1050,9 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
           ...(input.summary ? { summary: input.summary } : {}),
           ...(input.messageId ? { messageId: input.messageId } : {}),
           ...(input.expectsReply !== undefined ? { expectsReply: input.expectsReply } : {}),
-        });
+        }));
       }
-      return invokeGateway('session_message_send', {
+      return compactConversationSendResult(await invokeGateway('session_message_send', {
         fromSessionId: sessionId,
         ...(defaultSessionHost ? { fromHost: defaultSessionHost } : {}),
         toSessionId: input.toSessionId!,
@@ -1049,7 +1063,7 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
         ...(input.messageId ? { messageId: input.messageId } : {}),
         ...(input.expectsReply !== undefined ? { expectsReply: input.expectsReply } : {}),
         ...(input.traceId ? { traceId: input.traceId } : {}),
-      });
+      }));
     }
     if (name === 'conversation_inbox') {
       const input = sessionMessageInboxArgsSchema.parse(rawArgs ?? {});

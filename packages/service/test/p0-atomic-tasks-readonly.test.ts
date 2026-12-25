@@ -689,11 +689,11 @@ test('the terminal notice renders a compact gate verdict and at most three discl
   const text = formatNotice({ ...base, atomicTaskReceipt: receipt, suggestedNextSteps: [...PUBLISHED_STEPS,
     { taskId: 'one-more', when: '不应出现' }] });
   assert.match(text, /门禁：通过（检查 1\/2 通过）/);
-  assert.match(text, /建议下一步（渐进式披露）：/);
+  assert.match(text, /建议下一步：/);
   assert.equal(text.split('\n').filter(line => /^\d\. /.test(line)).length, 3, 'at most three steps are rendered');
   assert.equal(text.includes('one-more'), false);
   assert.ok(text.indexOf('门禁：') < text.indexOf('建议下一步'));
-  assert.equal(JSON.parse(text.split('\n').at(-1)!).taskId, 'task-1', 'the locator stays the last line');
+  assert.ok(text.split('\n').includes('taskId=task-1'), 'the pure KV locator includes taskId');
 
   const withoutDisclosure = formatNotice({ ...base, atomicTaskReceipt: { ...receipt, ok: false }, suggestedNextSteps: [] });
   assert.match(withoutDisclosure, /门禁：未通过（检查 1\/2 通过）/);

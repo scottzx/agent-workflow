@@ -315,13 +315,16 @@ test('PR #184 + S4: formatNotice dedupes digest, includes attemptStatus, and rou
   const formattedNoWrapper = formatNotice(noWrapperNotice);
   assert.equal((formattedNoWrapper.match(/失败摘要：/g) ?? []).length, 1);
   assert.equal((formattedNoWrapper.match(/失败原因：/g) ?? []).length, 0);
-  assert.match(formattedNoWrapper, /execution_get（jobId=job-1）/);
+  assert.ok(formattedNoWrapper.split('\n').includes('jobId=job-1'));
+  assert.ok(formattedNoWrapper.split('\n').includes('attemptId=att-1'));
+  assert.ok(formattedNoWrapper.split('\n').includes('attemptStatus=rejected'));
   assert.ok(!formattedNoWrapper.includes('remote_agent_get'));
-  assert.match(formattedNoWrapper, /"attemptStatus":"rejected"/);
+  assert.ok(!formattedNoWrapper.includes('execution_get'));
 
   const withWrapperNotice: RemoteAgentNotice = { ...noWrapperNotice, noticeId: 'n2', taskId: 'task-1', contextId: 'ctx-1' };
   const formattedWithWrapper = formatNotice(withWrapperNotice);
-  assert.match(formattedWithWrapper, /remote_agent_get/);
+  assert.ok(formattedWithWrapper.split('\n').includes('jobId=job-1'));
+  assert.ok(!formattedWithWrapper.includes('remote_agent_get'));
 });
 
 test('S2: diagnostic fallback sanitizes tokens, credentials, local paths, and control characters', async t => {
@@ -446,7 +449,7 @@ test('S3: real reconcile() + convergeZombieUnknownAttempts() emits settled attem
   const rendered = formatNotice(notices[0]!.notice);
   assert.match(rendered, /attemptStatus=failed/);
   assert.match(rendered, /blockedReason=session_lost/);
-  assert.match(rendered, new RegExp(`execution_get（jobId=${jobId}）`));
+  assert.ok(rendered.split('\n').includes(`jobId=${jobId}`));
   assert.ok(!rendered.includes('remote_agent_get'));
   assert.ok(!rendered.includes('secretTok12345678'));
   assert.ok(!rendered.includes('/Users/scott/cfg.json'));
@@ -482,7 +485,7 @@ test('S3 + S5: sendMessage throw during step_recover, step_decide, and rollbackW
     decidedBy: { kind: 'coach', id: 'coach-1' }, note: 'retry s1',
   });
   assert.equal(anyGw.state.notices.length, 1, 'step_recover immediately emits attempt-failed');
-  assert.match(formatNotice(anyGw.state.notices[0]!.notice), new RegExp(`execution_get（jobId=${jobId}）`));
+  assert.ok(formatNotice(anyGw.state.notices[0]!.notice).split('\n').includes(`jobId=${jobId}`));
 
   // 2) Move s1 to awaiting_approval, then step_decide(request_changes) -> sendMessage throws -> immediate notice
   ledger.transitionJobStep(ORIGIN, jobId, 's1', { type: 'recover_retry', note: 'reset to running' });

@@ -51,7 +51,7 @@ async function readJson(req) {
   return JSON.parse(body || '{}');
 }
 
-async function fixture(t, mode, pm = false) {
+async function fixture(t, mode, pm = false, replyFor) {
   const root = await mkdtemp(join(tmpdir(), 'dsh-conversation-decouple-'));
   const gatewayCalls = [];
   const gateway = createServer(async (req, res) => {
@@ -68,9 +68,12 @@ async function fixture(t, mode, pm = false) {
       : pm === false
         ? { pm: false, resident: true, homeCwd: repoRoot }
         : null;
-    const result = body.method === 'session_capability_get'
-      ? { ok: true, capabilities }
-      : { ok: true, ...body.params };
+    const custom = replyFor ? replyFor(body) : undefined;
+    const result = custom !== undefined
+      ? custom
+      : body.method === 'session_capability_get'
+        ? { ok: true, capabilities }
+        : { ok: true, ...body.params };
     res.end(JSON.stringify(result));
   });
   const gatewayOrigin = await listen(gateway);
@@ -295,6 +298,35 @@ test('a declared PM sees and executes Layer B coordinator tools', async t => {
   assert.equal(allowed.isError, undefined);
   assert.deepEqual(f.gatewayCalls.map(entry => entry.body.method), ['session_capability_get', 'session_capability_get', 'execution_get']);
   assert.equal(f.gatewayCalls.at(-1).body.params.originSessionId, 'agy2-session');
+});
+
+test('conversation_send and conversation_reply compact receipt-bearing gateway responses', async t => {
+  const f = await fixture(t, 'a2a.disabled', true, body => {
+    if (body.method === 'session_message_send') {
+      return {
+        messageId: 'm-send', fromSessionId: 'agy2-session', toHost: 'superagent-3082', toSessionId: 'target',
+        mode: 'queue', status: 'accepted', expectsReply: true, threadId: 'th-1', queuedOn: 'owner',
+        receipt: { messageId: 'm-send', status: 'accepted', attempts: 1 },
+      };
+    }
+    if (body.method === 'session_message_reply') {
+      return {
+        messageId: 'm-reply', fromSessionId: 'agy2-session', fromHost: 'superagent-3082', toHost: 'superagent-3082', toSessionId: 'target',
+        replyToMessageId: 'm-send', mode: 'queue', status: 'accepted', expectsReply: false, threadId: 'th-1', queuedOn: 'owner',
+        receipt: { messageId: 'm-reply', status: 'accepted', attempts: 1 },
+      };
+    }
+    return undefined;
+  });
+  const server = await conversationServer(f);
+  const sent = await call(server, 'conversation_send', { toSessionId: 'target', text: 'hi', expectsReply: true });
+  assert.deepEqual(JSON.parse(text(sent)), {
+    messageId: 'm-send', threadId: 'th-1', toSessionId: 'target', status: 'accepted', expectsReply: true,
+  });
+  const replied = await call(server, 'conversation_reply', { replyToMessageId: 'm-send', text: 'ok' });
+  assert.deepEqual(JSON.parse(text(replied)), {
+    messageId: 'm-reply', threadId: 'th-1', toSessionId: 'target', replyToMessageId: 'm-send', status: 'accepted',
+  });
 });
 
 test('an undeclared external ACP session automatically receives planning + delegation packs while keeping observability PM-only', async t => {

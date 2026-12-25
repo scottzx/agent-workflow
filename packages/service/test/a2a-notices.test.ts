@@ -9,19 +9,24 @@ const notice: RemoteAgentNotice = {
   state: 'TASK_STATE_COMPLETED', result: '已完成排版。\n\n[下载演示文稿](https://example.test/deck.pptx)', createdAt: new Date(0).toISOString(),
 };
 
-test('completion notifications lead with the final answer and attachment links, with acknowledgement locators at the end', () => {
+test('completion notifications lead with the final answer and attachment links, with pure KV locators at the end', () => {
   const text = formatNotice({ ...notice, artifactLinks: [{ name: '预览 [PDF]', url: 'https://example.test/preview.pdf' }] });
   assert.ok(text.startsWith('[A2A任务通知] 任务已完成\n'));
   assert.ok(text.includes(notice.result));
   assert.ok(text.includes('[预览 \\[PDF\\]](<https://example.test/preview.pdf>)'));
-  assert.ok(text.indexOf(notice.result) < text.indexOf('任务定位信息：'));
-  assert.ok(text.indexOf('https://example.test/preview.pdf') < text.indexOf('任务定位信息：'));
-  assert.match(text, /remote_agent_get.*remote_agent_inbox/);
-  assert.match(text, /保存处理结论后调用 remote_agent_ack/);
-  assert.deepEqual(JSON.parse(text.split('\n').at(-1)!), {
-    noticeId: notice.noticeId, originSessionId: notice.originSessionId, remote: notice.remote,
-    taskId: notice.taskId, contextId: notice.contextId, state: notice.state,
-  });
+  assert.ok(text.indexOf(notice.result) < text.indexOf('\n---\n'));
+  assert.ok(text.indexOf('https://example.test/preview.pdf') < text.indexOf('\n---\n'));
+  assert.ok(!text.includes('任务定位信息：'));
+  assert.ok(!text.includes('remote_agent_get'));
+  assert.ok(!text.includes('remote_agent_ack'));
+  const kv = text.split('\n---\n').at(-1)!;
+  assert.deepEqual(kv.split('\n'), [
+    `noticeId=${notice.noticeId}`,
+    `remote=${notice.remote}`,
+    `taskId=${notice.taskId}`,
+    `contextId=${notice.contextId}`,
+    `state=${notice.state}`,
+  ]);
 });
 
 test('explicit A2A URL parts preserve attachment identity and media type, without inventing links for binary or data parts', () => {
@@ -43,8 +48,8 @@ test('failure and missing final answers remain accurately labelled and queryable
   const empty = formatNotice({ ...notice, state: 'TASK_STATE_INPUT_REQUIRED', result: '' });
   assert.match(empty, /任务需要补充输入/);
   assert.match(empty, /尚未提供答复正文/);
-  assert.match(empty, /remote_agent_get/);
-  assert.match(empty, /remote_agent_ack/);
+  assert.match(empty, /taskId=synthetic-task/);
+  assert.match(empty, /state=TASK_STATE_INPUT_REQUIRED/);
   assert.ok(!empty.includes('任务已完成'));
 });
 
@@ -56,11 +61,11 @@ test('large multibyte answers and many attachments are bounded with explicit ful
   assert.ok(!text.includes('\uFFFD'));
   assert.ok(text.length < 64 * 1024);
   assert.match(text, /正文较长|…/);
-  assert.match(text, /更多产物链接/);
-  assert.equal(JSON.parse(text.split('\n').at(-1)!).taskId, notice.taskId);
+  assert.match(text, /更多产物/);
+  assert.ok(text.split('\n').includes(`taskId=${notice.taskId}`));
 });
 
-test('process request wakeup wraps tool permission, plan and question in a bounded system-reminder with locator JSON', () => {
+test('process request wakeup wraps tool permission, plan and question in a bounded system-reminder with pure KV locators', () => {
   const deadlineAt = '2026-11-25T02:40:00.000Z';
   const perm = formatProcessRequestNotice({
     originSessionId: 'origin-1', jobId: 'job-1', attemptId: 'att-1', requestId: 'prc-1',
@@ -70,11 +75,17 @@ test('process request wakeup wraps tool permission, plan and question in a bound
   assert.ok(perm.endsWith('\n</system-reminder>'));
   assert.match(perm, /工具：run_command/);
   assert.match(perm, /approval\(\{"action":"answer"/);
-  assert.match(perm, /execution_process_answer/);
-  const lines = perm.split('\n');
-  assert.deepEqual(JSON.parse(lines.at(-2)!), {
-    kind: 'permission', originSessionId: 'origin-1', jobId: 'job-1', attemptId: 'att-1', requestId: 'prc-1', deadlineAt,
-  });
+  assert.ok(!perm.includes('execution_process_answer'));
+  assert.ok(!perm.includes('过程请求定位信息：'));
+  assert.ok(!perm.includes('截止时间：'));
+  const permKv = perm.split('\n---\n').at(-1)!.replace(/\n<\/system-reminder>$/, '');
+  assert.deepEqual(permKv.split('\n'), [
+    'kind=permission',
+    'jobId=job-1',
+    'attemptId=att-1',
+    'requestId=prc-1',
+    `deadlineAt=${deadlineAt}`,
+  ]);
 
   const oversized = formatProcessRequestNotice({
     originSessionId: 'origin-1', jobId: 'job-1', attemptId: 'att-1', requestId: 'prc-2',

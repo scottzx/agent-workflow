@@ -195,12 +195,79 @@ function isBinaryArtifact(path: string, mediaType: unknown): boolean {
   return BINARY_ARTIFACT_EXT.test(path.trim());
 }
 
+const NON_PROSE_MEDIA_TYPES = new Set([
+  'text/html', 'text/css', 'text/javascript', 'application/javascript', 'application/xhtml+xml', 'image/svg+xml',
+]);
+
+const NON_PROSE_ARTIFACT_EXT = /\.(html?|css|js|mjs|cjs|ts|mts|cts|tsx|jsx|svg)$/i;
+
 function isTextMediaType(mediaType: unknown): boolean {
-  return typeof mediaType === 'string' && (mediaType.startsWith('text/') || mediaType.includes('json') || mediaType.includes('markdown'));
+  if (typeof mediaType !== 'string') return false;
+  const lower = mediaType.split(';', 1)[0]!.trim().toLowerCase();
+  if (NON_PROSE_MEDIA_TYPES.has(lower)) return false;
+  return lower.startsWith('text/') || lower.includes('json') || lower.includes('markdown');
 }
 
 function isTextArtifactPath(path: string): boolean {
-  return /\.(md|txt|json|ya?ml|csv|log)$/i.test(path) || /summary|final|report/i.test(path);
+  const trimmed = path.trim();
+  if (NON_PROSE_ARTIFACT_EXT.test(trimmed)) return false;
+  return /\.(md|txt|json|ya?ml|csv|log)$/i.test(trimmed) || /summary|final|report/i.test(trimmed);
+}
+
+const HTML_DOC_PREFIX_RE = /^(?:```(?:html?|xml|svg)[^\n]*\r?\n)?\s*(?:<!doctype\s+html|<html[\s>]|<head[\s>]|<style[\s>]|<svg[\s>]|<body[\s>]|<div[\s>])/i;
+const HTML_TITLE_RE = /<title[^>]*>([^<]{1,120})<\/title>/i;
+const FENCED_BLOCK_RE = /^```([a-zA-Z0-9_+-]*)[ \t]*\r?\n/;
+const PROSE_FENCE_LANGS = new Set(['md', 'markdown', 'text', 'txt']);
+const JSON_OBJECT_PREFIX_RE = /^[\[{]\s*"[^"]+"\s*:/;
+
+/**
+ * Prevent raw HTML/CSS/code/JSON payloads from leaking into completion `resultBrief` text.
+ * Non-completed rounds keep their original diagnostic text untouched so failures are never masked.
+ */
+export function sanitizeNoticeBrief(
+  text: string,
+  options: { maxChars?: number; artifactPaths?: string[]; executionStatus?: string; preserveShortProse?: boolean } = {},
+): string {
+  const maxChars = options.maxChars ?? RESULT_BRIEF_MAX_CHARS;
+  if (options.executionStatus !== undefined && options.executionStatus !== 'completed') {
+    return boundedSentenceSummary(text, maxChars);
+  }
+  const trimmed = text.trim();
+  if (!trimmed) return '';
+  if (HTML_DOC_PREFIX_RE.test(trimmed)) {
+    const titleMatch = HTML_TITLE_RE.exec(trimmed);
+    const title = titleMatch ? safeErrorText(titleMatch[1]!, 120) : '';
+    return title
+      ? `已生成 HTML 文档《${title}》（正文为源码，请按 jobId 查详情）。`
+      : '已生成 HTML 文档（正文为源码，请按 jobId 查详情）。';
+  }
+  const fenceMatch = FENCED_BLOCK_RE.exec(trimmed);
+  if (fenceMatch) {
+    const lang = (fenceMatch[1] ?? '').toLowerCase();
+    if (PROSE_FENCE_LANGS.has(lang)) {
+      const inner = trimmed.slice(fenceMatch[0].length).replace(/\r?\n```\s*$/, '');
+      return boundedSentenceSummary(inner, maxChars);
+    }
+    const paths = options.artifactPaths?.filter(Boolean) ?? [];
+    const artifactHint = paths.length ? `产物：${paths.slice(0, 3).join('、')}；` : '';
+    return `已输出代码内容（${artifactHint}请按 jobId 查详情）。`;
+  }
+  if (trimmed.length > 160 && (trimmed.startsWith('{') || trimmed.startsWith('['))) {
+    let isJsonBlob = JSON_OBJECT_PREFIX_RE.test(trimmed);
+    if (!isJsonBlob) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        isJsonBlob = Boolean(parsed && typeof parsed === 'object');
+      } catch {
+        isJsonBlob = false;
+      }
+    }
+    if (isJsonBlob) return '已返回结构化 JSON 数据（请按 jobId 查详情）。';
+  }
+  if (options.preserveShortProse && trimmed.length <= maxChars && Buffer.byteLength(trimmed) <= 48 * 1024) {
+    return trimmed;
+  }
+  return boundedSentenceSummary(text, maxChars);
 }
 
 /**
@@ -299,15 +366,15 @@ function summarizeViaSessionReader(executable: string, sessionId: string, versio
 function emptyBriefPlaceholder(executionStatus: string | undefined): string {
   switch (executionStatus) {
     case 'completed':
-      return '任务已完成，详细结果请通过 execution_get 查询。';
+      return '任务已完成，详情请按 jobId 查询回执。';
     case 'failed':
-      return '任务已失败，详细状态请通过 execution_get 查询。';
+      return '任务已失败，详情请按 jobId 查询回执。';
     case 'canceled':
-      return '任务已取消，详细状态请通过 execution_get 查询。';
+      return '任务已取消，详情请按 jobId 查询回执。';
     case 'rejected':
-      return '任务已被拒绝，详细状态请通过 execution_get 查询。';
+      return '任务已被拒绝，详情请按 jobId 查询回执。';
     default:
-      return '任务已结束，详细状态请通过 execution_get 查询。';
+      return '任务已结束，详情请按 jobId 查询回执。';
   }
 }
 
@@ -354,7 +421,7 @@ export function generateResultBrief(input: ResultBriefInput): ResultBriefOutput 
     warnings.push('brief_from_text_artifacts');
   }
   if (!text) text = input.resultSummary ?? '';
-  const resultBrief = boundedSentenceSummary(text);
+  const resultBrief = sanitizeNoticeBrief(text, { artifactPaths: paths, executionStatus: input.executionStatus });
   if (!resultBrief) {
     return {
       resultBrief: emptyBriefPlaceholder(input.executionStatus),

@@ -5645,7 +5645,7 @@ export class RemoteAgentGateway {
     const text = `[任务交付通知] ${pendingReview ? '文字稿待人工确认' : run.executionStatus === 'completed' ? '任务已完成' : run.executionStatus === 'canceled' ? '任务已取消' : '任务需要处理'}\n${run.input.projectName} PPT\n\n${briefBlock}` +
       artifactLinks.map(item => `[${item.mediaType?.includes('presentation') ? (run.executionStatus === 'completed' ? '最终 PPT' : '已有 PPT（未完成最终验收）') : '预览产物'}](${item.url})`).join('\n') +
       reviewEntry +
-      `\n\n请通过 a2a-gateway 的 execution_get 或 execution_inbox 读取交付回执；业务接受调用 execution_review，通知处理调用 execution_ack，两者分别记录。\n---\n任务定位信息：\n${JSON.stringify({ noticeId, sourceId: run.sourceId, jobId: run.jobId, attemptId: run.attemptId, originSessionId: run.originSessionId })}`;
+      `\n\n---\nnoticeId=${noticeId}\nsourceId=${run.sourceId}\njobId=${run.jobId}\nattemptId=${run.attemptId}\nstate=${run.executionStatus}`;
     this.state.executionNotices!.push({ noticeId, messageId: `execution-notice:${noticeId}`, originSessionId: run.originSessionId,
       jobId: run.jobId, attemptId: run.attemptId, executionStatus: run.executionStatus, resultSummary,
       ...(resultBrief ? { resultBrief } : {}), artifactLinks, createdAt: new Date().toISOString(), text });
@@ -5683,7 +5683,7 @@ export class RemoteAgentGateway {
     if (!['completed', 'failed', 'canceled'].includes(run.executionStatus)) return;
     const noticeId = createHash('sha256').update(JSON.stringify([run.sourceId, run.jobId, run.attemptId, reportRevision(run), run.executionStatus])).digest('hex');
     if (this.state.executionNotices!.some(notice => notice.noticeId === noticeId)) return;
-    const text = `[报告任务通知] ${run.executionStatus === 'completed' ? '人工已确认，任务完成' : '任务未完成'}\n${run.title}\n${run.resultSummary ?? ''}\n报告：${run.reportPath}\n请单次读取 execution_get 回执，记录结论后 execution_ack。\n---\n${JSON.stringify({ noticeId, sourceId: run.sourceId, jobId: run.jobId, attemptId: run.attemptId, originSessionId: run.originSessionId })}`;
+    const text = `[报告任务通知] ${run.executionStatus === 'completed' ? '人工已确认，任务完成' : '任务未完成'}\n${run.title}\n${run.resultSummary ?? ''}\n报告：${run.reportPath}\n\n---\nnoticeId=${noticeId}\nsourceId=${run.sourceId}\njobId=${run.jobId}\nattemptId=${run.attemptId}\nstate=${run.executionStatus}`;
     const resultBrief = run.executionStatus === 'completed'
       ? this.ledger.getAttempt(run.attemptId).result?.resultBrief
       : undefined;
@@ -6908,6 +6908,7 @@ export class RemoteAgentGateway {
     const notice: RemoteAgentNotice = {
       noticeId, originSessionId: job.originSessionId, remote: job.remote, taskId: job.taskId, contextId: job.contextId,
       cwd: job.cwd, agentPreset: job.agentPreset, title: job.title, state,
+      jobId: job.ledgerJobId, attemptId: job.attemptId,
       result: `任务已生成可选配置，等待确认：${nextStep.hint}`,
       awaitingOptions: { jobId: job.ledgerJobId, attemptId: job.attemptId,
         ...(this.ledger.getAttempt(job.attemptId).clientRequestId ? { clientRequestId: this.ledger.getAttempt(job.attemptId).clientRequestId } : {}), nextStep },
@@ -7052,6 +7053,7 @@ export class RemoteAgentGateway {
     const snap = attempt.targetSnapshot;
     const notice: RemoteAgentNotice = {
       noticeId, originSessionId,
+      jobId, attemptId,
       remote: wrapper?.remote ?? String(snap?.remote ?? ''),
       taskId: wrapper?.taskId ?? attempt.backendRunRef?.taskId ?? '',
       contextId: wrapper?.contextId ?? attempt.backendRunRef?.contextId ?? '',
@@ -7164,8 +7166,14 @@ export class RemoteAgentGateway {
     // Async Todo v1 (§4.2/§4.3): an OWNER terminal notice of a bound Job may carry the board snapshot,
     // gated by the bound todos' `wakePolicy`. The subscriber copies below never receive it (A27).
     const asyncTodoSnapshot = this.asyncTodoSnapshotForJob(originSessionId, jobId, status);
+    const sessionId = raw?.sessionId ?? attempt?.backendRunRef?.sessionId;
+    const resultBrief = status === 'completed' ? attempt?.result?.resultBrief : undefined;
     const notice: RemoteAgentNotice = {
       noticeId, originSessionId,
+      jobId,
+      attemptId: view.currentAttemptId,
+      ...(sessionId ? { sessionId } : {}),
+      ...(resultBrief ? { resultBrief } : {}),
       remote: raw?.remote ?? String(snap?.remote ?? ''),
       taskId: raw?.taskId ?? '',
       contextId: raw?.contextId ?? '',
@@ -10273,8 +10281,7 @@ export class RemoteAgentGateway {
         const summaryStatuses = [...new Set(settled.map(member => member.terminalStatus))].sort().join('/');
         const text = [
           `[Async Todo 波次结算 · ${waveKey}]`,
-          `波次成员共 ${settled.length} 项，终态：${summaryStatuses}（失败、取消与待核实同样结算，不会永久静默）。`,
-          '请先调用 todo_list / todo_get 获取真源，再逐项验收；本提醒不会自动派单，也不会替你验收。',
+          `波次成员 ${settled.length} 项已终态（${summaryStatuses}），请按需查 todo 验收。`,
           '',
           ...formatTodoSnapshotBlock(snapshot),
         ].join('\n');
@@ -10424,8 +10431,7 @@ export class RemoteAgentGateway {
   private asyncTodoNudgeText(boardRevision: number, snapshot: TodoSnapshot): string {
     return [
       `[Async Todo 轻推 · board r${boardRevision}]`,
-      '主会话此刻没有在跑的任务、没有待人工项，且有可推进的待办；本条只是提醒，不会自动派单。',
-      '请先调用 todo_list / todo_get 获取真源，再决定派单或验收。',
+      '当前无运行中/待人工任务，存在可推进待办（不会自动派单）。',
       '',
       ...formatTodoSnapshotBlock(snapshot),
     ].join('\n');
