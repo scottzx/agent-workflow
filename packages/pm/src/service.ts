@@ -594,16 +594,91 @@ export class PmService {
 
   private saveIdempotency(actorId: string, actionKey: string, idempotencyKey: string | undefined, requestDigest: string, response: unknown, createdAt: string): void {
     if (!idempotencyKey) return;
-    this.db.run(
-      `INSERT INTO pm_idempotency (actor_id, action, idempotency_key, request_digest, response_json, created_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
-      actorId,
-      actionKey,
-      idempotencyKey,
-      requestDigest,
-      JSON.stringify(response),
-      createdAt,
-    );
+    try {
+      this.db.run(
+        `INSERT INTO pm_idempotency (actor_id, action, idempotency_key, request_digest, response_json, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
+        actorId,
+        actionKey,
+        idempotencyKey,
+        requestDigest,
+        JSON.stringify(response),
+        createdAt,
+      );
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      const errcode = (error as { errcode?: unknown } | null)?.errcode;
+      if (
+        errcode === 1555
+        || errcode === 2067
+        || /UNIQUE constraint failed|PRIMARY KEY constraint failed/i.test(msg)
+      ) {
+        throw new PmError(
+          'PM_IDEMPOTENCY_CONFLICT',
+          `Idempotency key "${idempotencyKey}" for action "${actionKey}" conflicted on concurrent insert.`,
+          { actorId, action: actionKey, idempotencyKey },
+        );
+      }
+      throw error;
+    }
+  }
+
+  private resolvePrTodoAttribution(
+    actor: PmActor,
+    mode: 'open' | 'update',
+    requestedTodoId: string | undefined,
+    existingTodoId: string | null = null,
+    existingOriginSessionId: string | null = null,
+  ): { todoId: string | null; originSessionId: string | null } {
+    const isWorkerLike = actor.roleKind === 'worker' || actor.roleKind === 'cr';
+    if (isWorkerLike) {
+      const allowed = actor.boundTodoIds ?? [];
+      if (requestedTodoId !== undefined) {
+        if (!allowed.includes(requestedTodoId)) {
+          throw new PmError(
+            'PM_SCOPE_FORBIDDEN',
+            `Worker cannot bind PR to todoId "${requestedTodoId}"; allowed todoIds: [${allowed.join(', ')}].`,
+            { todoId: requestedTodoId, boundTodoIds: allowed },
+          );
+        }
+        return {
+          todoId: requestedTodoId,
+          originSessionId: actor.todoOwnerSessionId ?? actor.sessionId ?? existingOriginSessionId,
+        };
+      }
+      if (mode === 'update' && existingTodoId !== null) {
+        return {
+          todoId: existingTodoId,
+          originSessionId: existingOriginSessionId ?? actor.todoOwnerSessionId ?? actor.sessionId ?? null,
+        };
+      }
+      if (allowed.length === 1) {
+        return {
+          todoId: allowed[0]!,
+          originSessionId: actor.todoOwnerSessionId ?? actor.sessionId ?? existingOriginSessionId,
+        };
+      }
+      return {
+        todoId: null,
+        originSessionId: mode === 'update' ? existingOriginSessionId : null,
+      };
+    }
+
+    if (mode === 'open') {
+      const todoId = requestedTodoId ?? null;
+      return {
+        todoId,
+        originSessionId: todoId ? (actor.todoOwnerSessionId ?? actor.sessionId ?? null) : null,
+      };
+    }
+
+    if (requestedTodoId !== undefined) {
+      return {
+        todoId: requestedTodoId,
+        originSessionId: actor.todoOwnerSessionId ?? actor.sessionId ?? existingOriginSessionId,
+      };
+    }
+    return { todoId: existingTodoId, originSessionId: existingOriginSessionId };
   }
 
   // -------------------------------------------------------------------------
@@ -1006,29 +1081,36 @@ export class PmService {
 
     const actionKey = `issue:${input.action}`;
     const requestDigest = computeRequestDigest(input);
-    const cached = this.checkIdempotency<IssueRecord | CommentRecord>(actor.actorId, actionKey, input.idempotencyKey, requestDigest);
-    if (cached) return cached;
+    const emitted: PmEvent[] = [];
 
-    if (input.action === 'create') {
-      if (!viewerScope) throw new PmError('PM_SCOPE_UNREGISTERED', 'cwd is required for issue(create).');
-      this.assertCanIssue('create', actor, viewerScope, requestCwd);
-      if (!input.title) {
-        throw new PmError('PM_INVALID_STATE', 'title is required for issue(create).');
-      }
-      const body = input.body ?? '';
-      assertBodyWithinLimit(body);
+    const result = this.db.transaction<IssueRecord | CommentRecord>(() => {
+      const cached = this.checkIdempotency<IssueRecord | CommentRecord>(actor.actorId, actionKey, input.idempotencyKey, requestDigest);
+      if (cached) return cached;
 
-      const resolvedParent = input.parentIssueId
-        ? this.resolveIssueRecord(input.parentIssueId, viewerScope).issueId
-        : null;
-      const resolvedLinks = (input.links ?? []).map(l => ({
-        toId: this.resolveIssueRecord(l.toId, viewerScope).issueId,
-        relation: l.relation,
-      }));
+      if (input.action === 'create') {
+        if (!viewerScope) throw new PmError('PM_SCOPE_UNREGISTERED', 'cwd is required for issue(create).');
+        this.assertCanIssue('create', actor, viewerScope, requestCwd);
+        if (!input.title) {
+          throw new PmError('PM_INVALID_STATE', 'title is required for issue(create).');
+        }
+        const body = input.body ?? '';
+        assertBodyWithinLimit(body);
 
-      let created!: IssueRecord;
-      const emitted: PmEvent[] = [];
-      this.db.transaction(() => {
+        let resolvedParent: string | null = null;
+        if (input.parentIssueId) {
+          const parentRec = this.resolveIssueRecord(input.parentIssueId, viewerScope);
+          this.assertCanIssue('get', actor, parentRec.scopeRoot, requestCwd);
+          resolvedParent = parentRec.issueId;
+        }
+        const resolvedLinks = (input.links ?? []).map(l => {
+          const target = this.resolveIssueRecord(l.toId, viewerScope);
+          this.assertCanIssue('get', actor, target.scopeRoot, requestCwd);
+          return {
+            toId: target.issueId,
+            relation: l.relation,
+          };
+        });
+
         const number = this.allocateIssueNumber(viewerScope);
         const issueId = newIssueId();
         const fm: IssueFrontmatter = {
@@ -1089,7 +1171,7 @@ export class PmService {
         }
 
         const scope = this.requireScope(viewerScope);
-        created = {
+        const created: IssueRecord = {
           issueId,
           scopeRoot: viewerScope,
           number,
@@ -1127,28 +1209,22 @@ export class PmService {
           payload: { number, kind: fm.kind, title: fm.title, originSessionId: actor.sessionId ?? null },
           createdAt: nowIso,
         }));
-      });
+        return created;
+      }
 
-      this.emitEvents(emitted);
-      return created;
-    }
+      // Remaining actions require issueId
+      if (!input.issueId) throw new PmError('PM_NOT_FOUND', `issueId is required for issue(${input.action}).`);
+      const existing = this.resolveIssueRecord(input.issueId, viewerScope ?? this.resolveActorOwnScopes(actor)[0] ?? '');
+      this.assertCanIssue(input.action, actor, existing.scopeRoot, requestCwd);
+      const effectiveViewer = viewerScope ?? existing.scopeRoot;
+      const scope = this.requireScope(existing.scopeRoot);
 
-    // Remaining actions require issueId
-    if (!input.issueId) throw new PmError('PM_NOT_FOUND', `issueId is required for issue(${input.action}).`);
-    const existing = this.resolveIssueRecord(input.issueId, viewerScope ?? this.resolveActorOwnScopes(actor)[0] ?? '');
-    this.assertCanIssue(input.action, actor, existing.scopeRoot, requestCwd);
-    const effectiveViewer = viewerScope ?? existing.scopeRoot;
-    const scope = this.requireScope(existing.scopeRoot);
+      if (input.action === 'comment') {
+        if (!input.summary) throw new PmError('PM_INVALID_STATE', 'summary is required for issue(comment).');
+        const body = input.body ?? input.summary;
+        assertSummaryWithinLimit(input.summary);
+        assertBodyWithinLimit(body);
 
-    if (input.action === 'comment') {
-      if (!input.summary) throw new PmError('PM_INVALID_STATE', 'summary is required for issue(comment).');
-      const body = input.body ?? input.summary;
-      assertSummaryWithinLimit(input.summary);
-      assertBodyWithinLimit(body);
-
-      let comment!: CommentRecord;
-      const emitted: PmEvent[] = [];
-      this.db.transaction(() => {
         const res = this.appendCommentFile({
           targetType: 'issue',
           targetId: existing.issueId,
@@ -1163,7 +1239,7 @@ export class PmService {
           sourcePrId: null,
           createdAt: nowIso,
         });
-        comment = res.record;
+        const comment = res.record;
         this.saveIdempotency(actor.actorId, actionKey, input.idempotencyKey, requestDigest, comment, nowIso);
         emitted.push(this.recordEvent({
           eventType: 'pm.issue.commented',
@@ -1177,58 +1253,58 @@ export class PmService {
           payload: { issueId: existing.issueId, seq: comment.seq, originSessionId: actor.sessionId ?? null },
           createdAt: nowIso,
         }));
-      });
-      this.emitEvents(emitted);
-      return comment;
-    }
-
-    if (input.action === 'update') {
-      const { fm, body: oldBody } = this.readIssueFrontmatter(existing.filePath);
-      const nextBody = input.body !== undefined ? input.body : oldBody;
-      assertBodyWithinLimit(nextBody);
-
-      const edges = this.getAllIssueHierarchyEdges();
-      let nextParent = fm.parentIssueId;
-      if (input.parentIssueId !== undefined) {
-        if (input.parentIssueId === null) {
-          nextParent = null;
-        } else {
-          const targetParent = this.resolveIssueRecord(input.parentIssueId, existing.scopeRoot).issueId;
-          assertNoIssueCycle(edges, targetParent, existing.issueId);
-          nextParent = targetParent;
-        }
+        return comment;
       }
 
-      const nextLinks = input.links !== undefined
-        ? input.links.map(l => ({
-          toId: this.resolveIssueRecord(l.toId, existing.scopeRoot).issueId,
-          relation: l.relation,
-        }))
-        : fm.links;
+      if (input.action === 'update') {
+        const { fm, body: oldBody } = this.readIssueFrontmatter(existing.filePath);
+        const nextBody = input.body !== undefined ? input.body : oldBody;
+        assertBodyWithinLimit(nextBody);
 
-      // Check sub_issue cycle guards incrementally
-      const combinedEdges = edges.filter(e => e.fromId !== existing.issueId);
-      for (const link of nextLinks) {
-        if (link.relation === 'sub_issue') {
-          assertNoIssueCycle(combinedEdges, existing.issueId, link.toId);
-          combinedEdges.push({ fromId: existing.issueId, toId: link.toId });
+        const edges = this.getAllIssueHierarchyEdges();
+        let nextParent = fm.parentIssueId;
+        if (input.parentIssueId !== undefined) {
+          if (input.parentIssueId === null) {
+            nextParent = null;
+          } else {
+            const parentRec = this.resolveIssueRecord(input.parentIssueId, existing.scopeRoot);
+            this.assertCanIssue('get', actor, parentRec.scopeRoot, requestCwd);
+            assertNoIssueCycle(edges, parentRec.issueId, existing.issueId);
+            nextParent = parentRec.issueId;
+          }
         }
-      }
 
-      const nextFm: IssueFrontmatter = {
-        ...fm,
-        title: input.title ?? fm.title,
-        kind: input.kind ?? fm.kind,
-        labels: input.labels ?? fm.labels,
-        acceptanceCriteria: input.acceptanceCriteria ?? fm.acceptanceCriteria,
-        parentIssueId: nextParent,
-        links: nextLinks,
-        updatedAt: nowIso,
-      };
+        const nextLinks = input.links !== undefined
+          ? input.links.map(l => {
+            const target = this.resolveIssueRecord(l.toId, existing.scopeRoot);
+            this.assertCanIssue('get', actor, target.scopeRoot, requestCwd);
+            return {
+              toId: target.issueId,
+              relation: l.relation,
+            };
+          })
+          : fm.links;
 
-      let updated!: IssueRecord;
-      const emitted: PmEvent[] = [];
-      this.db.transaction(() => {
+        // Check sub_issue cycle guards incrementally
+        const combinedEdges = edges.filter(e => e.fromId !== existing.issueId);
+        for (const link of nextLinks) {
+          if (link.relation === 'sub_issue') {
+            assertNoIssueCycle(combinedEdges, existing.issueId, link.toId);
+            combinedEdges.push({ fromId: existing.issueId, toId: link.toId });
+          }
+        }
+
+        const nextFm: IssueFrontmatter = {
+          ...fm,
+          title: input.title ?? fm.title,
+          kind: input.kind ?? fm.kind,
+          labels: input.labels ?? fm.labels,
+          acceptanceCriteria: input.acceptanceCriteria ?? fm.acceptanceCriteria,
+          parentIssueId: nextParent,
+          links: nextLinks,
+          updatedAt: nowIso,
+        };
+
         const written = this.writeIssueFile(nextFm, nextBody, existing.filePath);
         this.db.run(
           `UPDATE pm_issues SET
@@ -1258,7 +1334,7 @@ export class PmService {
             );
           }
         }
-        updated = {
+        const updated: IssueRecord = {
           ...existing,
           title: nextFm.title,
           kind: nextFm.kind,
@@ -1290,25 +1366,21 @@ export class PmService {
           payload: { number: existing.number, originSessionId: actor.sessionId ?? null },
           createdAt: nowIso,
         }));
-      });
-      this.emitEvents(emitted);
-      return updated;
-    }
+        return updated;
+      }
 
-    // close / reopen
-    const targetState = assertCanTransitionIssue(existing.state, input.action);
-    const { fm, body } = this.readIssueFrontmatter(existing.filePath);
-    const nextFm: IssueFrontmatter = {
-      ...fm,
-      state: targetState,
-      updatedAt: nowIso,
-      closedAt: targetState === 'closed' ? nowIso : null,
-      closedByPrId: targetState === 'closed' ? fm.closedByPrId : null,
-    };
+      // close / reopen
+      const issueTransition = input.action as 'close' | 'reopen';
+      const targetState = assertCanTransitionIssue(existing.state, issueTransition);
+      const { fm, body } = this.readIssueFrontmatter(existing.filePath);
+      const nextFm: IssueFrontmatter = {
+        ...fm,
+        state: targetState,
+        updatedAt: nowIso,
+        closedAt: targetState === 'closed' ? nowIso : null,
+        closedByPrId: targetState === 'closed' ? fm.closedByPrId : null,
+      };
 
-    let transitioned!: IssueRecord;
-    const emitted: PmEvent[] = [];
-    this.db.transaction(() => {
       const written = this.writeIssueFile(nextFm, body, existing.filePath);
       this.db.run(
         `UPDATE pm_issues SET state = ?1, closed_at = ?2, closed_by_pr_id = ?3, file_mtime_ms = ?4, content_sha256 = ?5, updated_at = ?6 WHERE issue_id = ?7`,
@@ -1320,7 +1392,7 @@ export class PmService {
         nowIso,
         existing.issueId,
       );
-      transitioned = {
+      const transitioned: IssueRecord = {
         ...existing,
         state: targetState,
         closedAt: nextFm.closedAt,
@@ -1350,9 +1422,11 @@ export class PmService {
         payload: { state: targetState, originSessionId: actor.sessionId ?? null },
         createdAt: nowIso,
       }));
+      return transitioned;
     });
+
     this.emitEvents(emitted);
-    return transitioned;
+    return result;
   }
 
   // -------------------------------------------------------------------------
@@ -1451,42 +1525,50 @@ export class PmService {
 
     const actionKey = `pr:${input.action}`;
     const requestDigest = computeRequestDigest(input);
-    const cached = this.checkIdempotency<PrRecord | CommentRecord>(actor.actorId, actionKey, input.idempotencyKey, requestDigest);
-    if (cached) return cached;
+    const emitted: PmEvent[] = [];
 
-    if (input.action === 'open') {
-      if (!viewerScope) throw new PmError('PM_SCOPE_UNREGISTERED', 'cwd is required for pr(open).');
-      this.assertCanPr('open', actor, viewerScope, requestCwd);
-      if (!input.title || !input.kind || !input.summary) {
-        throw new PmError('PM_INVALID_STATE', 'title, kind, and summary are required for pr(open).');
-      }
-      assertSummaryWithinLimit(input.summary);
-      if (input.body) assertBodyWithinLimit(input.body);
+    const result = this.db.transaction<PrRecord | CommentRecord>(() => {
+      const cached = this.checkIdempotency<PrRecord | CommentRecord>(actor.actorId, actionKey, input.idempotencyKey, requestDigest);
+      if (cached) return cached;
 
-      const validatedPayload = validatePrPayload(input.kind, input.payload);
-      const revision = 1;
-      const deliveryDigest = 'artifacts' in validatedPayload
-        ? computeArtifactDeliveryDigest(revision, validatedPayload.artifacts.files)
-        : null;
+      if (input.action === 'open') {
+        if (!viewerScope) throw new PmError('PM_SCOPE_UNREGISTERED', 'cwd is required for pr(open).');
+        this.assertCanPr('open', actor, viewerScope, requestCwd);
+        if (!input.title || !input.kind || !input.summary) {
+          throw new PmError('PM_INVALID_STATE', 'title, kind, and summary are required for pr(open).');
+        }
+        assertSummaryWithinLimit(input.summary);
+        if (input.body) assertBodyWithinLimit(input.body);
 
-      const linkedMap = new Map<string, PrIssueRelation>();
-      for (const ref of input.relatesIssues ?? []) {
-        const iss = this.resolveIssueRecord(ref, viewerScope);
-        linkedMap.set(iss.issueId, 'relates');
-      }
-      for (const ref of input.closesIssues ?? []) {
-        const iss = this.resolveIssueRecord(ref, viewerScope);
-        linkedMap.set(iss.issueId, 'closes');
-      }
-      const linkedIssues = [...linkedMap.entries()].map(([issueId, relation]) => ({ issueId, relation }));
+        const todoAttribution = this.resolvePrTodoAttribution(actor, 'open', input.todoId);
+        const validatedPayload = validatePrPayload(input.kind, input.payload);
+        const revision = 1;
+        const deliveryDigest = 'artifacts' in validatedPayload
+          ? computeArtifactDeliveryDigest(revision, validatedPayload.artifacts.files)
+          : null;
 
-      let opened!: PrRecord;
-      const emitted: PmEvent[] = [];
-      this.db.transaction(() => {
+        const linkedMap = new Map<string, PrIssueRelation>();
+        for (const ref of input.relatesIssues ?? []) {
+          const iss = this.resolveIssueRecord(ref, viewerScope);
+          this.assertCanIssue('comment', actor, iss.scopeRoot, requestCwd);
+          linkedMap.set(iss.issueId, 'relates');
+        }
+        for (const ref of input.closesIssues ?? []) {
+          const iss = this.resolveIssueRecord(ref, viewerScope);
+          if (iss.scopeRoot !== viewerScope) {
+            throw new PmError(
+              'PM_SCOPE_FORBIDDEN',
+              `PR closesIssues must belong to the same scope "${viewerScope}" (issue "${iss.issueId}" is in "${iss.scopeRoot}").`,
+              { prScopeRoot: viewerScope, issueId: iss.issueId, issueScopeRoot: iss.scopeRoot },
+            );
+          }
+          linkedMap.set(iss.issueId, 'closes');
+        }
+        const linkedIssues = [...linkedMap.entries()].map(([issueId, relation]) => ({ issueId, relation }));
+
         const number = this.allocatePrNumber(viewerScope);
         const prId = newPrId();
         const state = input.draft ? 'draft' : 'open';
-        const originSessionId = input.todoId ? (actor.sessionId ?? null) : null;
         const fm: PrFrontmatter = {
           schemaVersion: PM_SCHEMA_VERSION,
           type: 'pr',
@@ -1498,8 +1580,8 @@ export class PmService {
           kind: input.kind!,
           state,
           labels: input.labels ?? [],
-          todoId: input.todoId ?? null,
-          originSessionId,
+          todoId: todoAttribution.todoId,
+          originSessionId: todoAttribution.originSessionId,
           jobId: actor.jobId ?? null,
           attemptId: actor.attemptId ?? null,
           linkedIssues,
@@ -1568,7 +1650,7 @@ export class PmService {
         }
 
         const scope = this.requireScope(viewerScope);
-        opened = {
+        const opened: PrRecord = {
           prId,
           scopeRoot: viewerScope,
           number,
@@ -1618,76 +1700,88 @@ export class PmService {
           actorId: actor.actorId,
           summary: fm.summary,
           filePath: written.filePath,
-          payload: { number, kind: fm.kind, revision, deliveryDigest, todoId: fm.todoId, originSessionId: actor.sessionId ?? null },
+          payload: { number, kind: fm.kind, revision, deliveryDigest, todoId: fm.todoId, originSessionId: fm.originSessionId },
           createdAt: nowIso,
         }));
-      });
-
-      this.emitEvents(emitted);
-      return opened;
-    }
-
-    // Remaining actions require prId
-    if (!input.prId) throw new PmError('PM_NOT_FOUND', `prId is required for pr(${input.action}).`);
-    const existing = this.resolvePrRecord(input.prId, viewerScope ?? this.resolveActorOwnScopes(actor)[0] ?? '');
-    this.assertCanPr(input.action, actor, existing.scopeRoot, requestCwd, input.verdict);
-    const effectiveViewer = viewerScope ?? existing.scopeRoot;
-    const scope = this.requireScope(existing.scopeRoot);
-    const prShortForViewer = formatRelativeShortRef({
-      viewerScope: effectiveViewer,
-      targetScope: existing.scopeRoot,
-      targetLabel: scope.label,
-      number: existing.number,
-      symbol: '!',
-    });
-
-    if (input.action === 'update') {
-      const nextState = nextPrStateOnUpdate(existing.state, input.draft);
-      const { fm } = this.readPrFrontmatter(existing.filePath);
-      const nextKind = input.kind ?? fm.kind;
-      const nextPayload = input.payload !== undefined ? validatePrPayload(nextKind, input.payload) : validatePrPayload(nextKind, fm.payload);
-      const nextRevision = fm.revision + 1;
-      const nextDeliveryDigest = 'artifacts' in nextPayload
-        ? computeArtifactDeliveryDigest(nextRevision, nextPayload.artifacts.files)
-        : null;
-      const nextSummary = input.summary ?? fm.summary;
-      assertSummaryWithinLimit(nextSummary);
-
-      let nextLinkedIssues = fm.linkedIssues;
-      if (input.closesIssues !== undefined || input.relatesIssues !== undefined) {
-        const linkedMap = new Map<string, PrIssueRelation>();
-        for (const old of fm.linkedIssues) linkedMap.set(old.issueId, old.relation);
-        for (const ref of input.relatesIssues ?? []) {
-          linkedMap.set(this.resolveIssueRecord(ref, existing.scopeRoot).issueId, 'relates');
-        }
-        for (const ref of input.closesIssues ?? []) {
-          linkedMap.set(this.resolveIssueRecord(ref, existing.scopeRoot).issueId, 'closes');
-        }
-        nextLinkedIssues = [...linkedMap.entries()].map(([issueId, relation]) => ({ issueId, relation }));
+        return opened;
       }
 
-      const nextFm: PrFrontmatter = {
-        ...fm,
-        revision: nextRevision,
-        title: input.title ?? fm.title,
-        kind: nextKind,
-        state: nextState,
-        labels: input.labels ?? fm.labels,
-        todoId: input.todoId !== undefined ? input.todoId : fm.todoId,
-        originSessionId: input.todoId !== undefined ? (actor.sessionId ?? fm.originSessionId) : fm.originSessionId,
-        linkedIssues: nextLinkedIssues,
-        payload: nextPayload as Record<string, unknown>,
-        deliveryDigest: nextDeliveryDigest,
-        summary: nextSummary,
-        keyChanges: input.keyChanges ?? fm.keyChanges,
-        verification: input.verification ?? fm.verification,
-        openQuestions: input.openQuestions ?? fm.openQuestions,
-        updatedAt: nowIso,
-      };
+      // Remaining actions require prId
+      if (!input.prId) throw new PmError('PM_NOT_FOUND', `prId is required for pr(${input.action}).`);
+      const existing = this.resolvePrRecord(input.prId, viewerScope ?? this.resolveActorOwnScopes(actor)[0] ?? '');
+      this.assertCanPr(input.action, actor, existing.scopeRoot, requestCwd, input.verdict);
+      const effectiveViewer = viewerScope ?? existing.scopeRoot;
+      const scope = this.requireScope(existing.scopeRoot);
+      const prShortForViewer = formatRelativeShortRef({
+        viewerScope: effectiveViewer,
+        targetScope: existing.scopeRoot,
+        targetLabel: scope.label,
+        number: existing.number,
+        symbol: '!',
+      });
 
-      let updated!: PrRecord;
-      const emitted: PmEvent[] = [];
-      this.db.transaction(() => {
+      if (input.action === 'update') {
+        const nextState = nextPrStateOnUpdate(existing.state, input.draft);
+        const { fm } = this.readPrFrontmatter(existing.filePath);
+        const nextKind = input.kind ?? fm.kind;
+        const nextPayload = input.payload !== undefined ? validatePrPayload(nextKind, input.payload) : validatePrPayload(nextKind, fm.payload);
+        const nextRevision = fm.revision + 1;
+        const nextDeliveryDigest = 'artifacts' in nextPayload
+          ? computeArtifactDeliveryDigest(nextRevision, nextPayload.artifacts.files)
+          : null;
+        const nextSummary = input.summary ?? fm.summary;
+        assertSummaryWithinLimit(nextSummary);
+
+        const todoAttribution = this.resolvePrTodoAttribution(
+          actor,
+          'update',
+          input.todoId,
+          fm.todoId,
+          fm.originSessionId,
+        );
+
+        let nextLinkedIssues = fm.linkedIssues;
+        if (input.closesIssues !== undefined || input.relatesIssues !== undefined) {
+          const linkedMap = new Map<string, PrIssueRelation>();
+          for (const old of fm.linkedIssues) linkedMap.set(old.issueId, old.relation);
+          for (const ref of input.relatesIssues ?? []) {
+            const iss = this.resolveIssueRecord(ref, existing.scopeRoot);
+            this.assertCanIssue('comment', actor, iss.scopeRoot, requestCwd);
+            linkedMap.set(iss.issueId, 'relates');
+          }
+          for (const ref of input.closesIssues ?? []) {
+            const iss = this.resolveIssueRecord(ref, existing.scopeRoot);
+            if (iss.scopeRoot !== existing.scopeRoot) {
+              throw new PmError(
+                'PM_SCOPE_FORBIDDEN',
+                `PR closesIssues must belong to the same scope "${existing.scopeRoot}" (issue "${iss.issueId}" is in "${iss.scopeRoot}").`,
+                { prScopeRoot: existing.scopeRoot, issueId: iss.issueId, issueScopeRoot: iss.scopeRoot },
+              );
+            }
+            linkedMap.set(iss.issueId, 'closes');
+          }
+          nextLinkedIssues = [...linkedMap.entries()].map(([issueId, relation]) => ({ issueId, relation }));
+        }
+
+        const nextFm: PrFrontmatter = {
+          ...fm,
+          revision: nextRevision,
+          title: input.title ?? fm.title,
+          kind: nextKind,
+          state: nextState,
+          labels: input.labels ?? fm.labels,
+          todoId: todoAttribution.todoId,
+          originSessionId: todoAttribution.originSessionId,
+          linkedIssues: nextLinkedIssues,
+          payload: nextPayload as Record<string, unknown>,
+          deliveryDigest: nextDeliveryDigest,
+          summary: nextSummary,
+          keyChanges: input.keyChanges ?? fm.keyChanges,
+          verification: input.verification ?? fm.verification,
+          openQuestions: input.openQuestions ?? fm.openQuestions,
+          updatedAt: nowIso,
+        };
+
         const written = this.writePrFile(nextFm, input.body, existing.filePath);
         this.db.run(
           `UPDATE pm_prs SET
@@ -1742,7 +1836,7 @@ export class PmService {
           createdAt: nowIso,
         });
 
-        updated = {
+        const updated: PrRecord = {
           ...existing,
           revision: nextRevision,
           title: nextFm.title,
@@ -1780,23 +1874,18 @@ export class PmService {
           actorId: actor.actorId,
           summary: nextSummary,
           filePath: written.filePath,
-          payload: { revision: nextRevision, state: nextState, deliveryDigest: nextDeliveryDigest, originSessionId: actor.sessionId ?? null },
+          payload: { revision: nextRevision, state: nextState, deliveryDigest: nextDeliveryDigest, todoId: nextFm.todoId, originSessionId: nextFm.originSessionId },
           createdAt: nowIso,
         }));
-      });
-      this.emitEvents(emitted);
-      return updated;
-    }
+        return updated;
+      }
 
-    if (input.action === 'comment') {
-      if (!input.summary) throw new PmError('PM_INVALID_STATE', 'summary is required for pr(comment).');
-      const body = input.body ?? input.summary;
-      assertSummaryWithinLimit(input.summary);
-      assertBodyWithinLimit(body);
+      if (input.action === 'comment') {
+        if (!input.summary) throw new PmError('PM_INVALID_STATE', 'summary is required for pr(comment).');
+        const body = input.body ?? input.summary;
+        assertSummaryWithinLimit(input.summary);
+        assertBodyWithinLimit(body);
 
-      let comment!: CommentRecord;
-      const emitted: PmEvent[] = [];
-      this.db.transaction(() => {
         const res = this.appendCommentFile({
           targetType: 'pr',
           targetId: existing.prId,
@@ -1811,7 +1900,7 @@ export class PmService {
           sourcePrId: null,
           createdAt: nowIso,
         });
-        comment = res.record;
+        const comment = res.record;
 
         if (input.linkIssue !== false) {
           this.linkIssuesFromPr({
@@ -1836,49 +1925,45 @@ export class PmService {
           payload: { prId: existing.prId, seq: comment.seq, originSessionId: actor.sessionId ?? null },
           createdAt: nowIso,
         }));
-      });
-      this.emitEvents(emitted);
-      return comment;
-    }
-
-    if (input.action === 'review') {
-      if (!input.verdict || !input.summary) {
-        throw new PmError('PM_INVALID_STATE', 'verdict and summary are required for pr(review).');
+        return comment;
       }
-      assertSummaryWithinLimit(input.summary);
-      const body = input.body ?? input.summary;
-      assertBodyWithinLimit(body);
 
-      if (input.verdict === 'approve') {
-        if (input.expectedRevision === undefined || input.expectedRevision !== existing.revision) {
-          throw new PmError(
-            'PM_REVISION_CONFLICT',
-            `Expected revision ${String(input.expectedRevision)} does not match current PR revision ${existing.revision}.`,
-            { prId: existing.prId, expectedRevision: input.expectedRevision ?? null, actualRevision: existing.revision },
-          );
+      if (input.action === 'review') {
+        if (!input.verdict || !input.summary) {
+          throw new PmError('PM_INVALID_STATE', 'verdict and summary are required for pr(review).');
         }
-        if (existing.kind === 'artifacts') {
-          if (!input.expectedDeliveryDigest || input.expectedDeliveryDigest !== existing.deliveryDigest) {
+        assertSummaryWithinLimit(input.summary);
+        const body = input.body ?? input.summary;
+        assertBodyWithinLimit(body);
+
+        if (input.verdict === 'approve') {
+          if (input.expectedRevision === undefined || input.expectedRevision !== existing.revision) {
             throw new PmError(
               'PM_REVISION_CONFLICT',
-              `Expected deliveryDigest ${String(input.expectedDeliveryDigest)} does not match current artifact PR digest ${String(existing.deliveryDigest)}.`,
-              { prId: existing.prId, expectedDeliveryDigest: input.expectedDeliveryDigest ?? null, actualDeliveryDigest: existing.deliveryDigest },
+              `Expected revision ${String(input.expectedRevision)} does not match current PR revision ${existing.revision}.`,
+              { prId: existing.prId, expectedRevision: input.expectedRevision ?? null, actualRevision: existing.revision },
             );
           }
+          if (existing.kind === 'artifacts') {
+            if (!input.expectedDeliveryDigest || input.expectedDeliveryDigest !== existing.deliveryDigest) {
+              throw new PmError(
+                'PM_REVISION_CONFLICT',
+                `Expected deliveryDigest ${String(input.expectedDeliveryDigest)} does not match current artifact PR digest ${String(existing.deliveryDigest)}.`,
+                { prId: existing.prId, expectedDeliveryDigest: input.expectedDeliveryDigest ?? null, actualDeliveryDigest: existing.deliveryDigest },
+              );
+            }
+          }
+        } else if (input.expectedRevision !== undefined && input.expectedRevision !== existing.revision) {
+          throw new PmError(
+            'PM_REVISION_CONFLICT',
+            `Expected revision ${input.expectedRevision} does not match current PR revision ${existing.revision}.`,
+            { prId: existing.prId, expectedRevision: input.expectedRevision, actualRevision: existing.revision },
+          );
         }
-      } else if (input.expectedRevision !== undefined && input.expectedRevision !== existing.revision) {
-        throw new PmError(
-          'PM_REVISION_CONFLICT',
-          `Expected revision ${input.expectedRevision} does not match current PR revision ${existing.revision}.`,
-          { prId: existing.prId, expectedRevision: input.expectedRevision, actualRevision: existing.revision },
-        );
-      }
 
-      const nextState = nextPrStateOnReview(existing.state, input.verdict);
-      let updated!: PrRecord;
-      const emitted: PmEvent[] = [];
-
-      this.db.transaction(() => {
+        const nextState = nextPrStateOnReview(existing.state, input.verdict);
+        let fileMtimeMs = existing.fileMtimeMs;
+        let contentSha256 = existing.contentSha256;
         if (nextState !== existing.state) {
           const { fm } = this.readPrFrontmatter(existing.filePath);
           const nextFm: PrFrontmatter = { ...fm, state: nextState, updatedAt: nowIso };
@@ -1891,6 +1976,8 @@ export class PmService {
             nowIso,
             existing.prId,
           );
+          fileMtimeMs = written.mtimeMs;
+          contentSha256 = written.sha;
         }
 
         const cRes = this.appendCommentFile({
@@ -1908,10 +1995,12 @@ export class PmService {
           createdAt: nowIso,
         });
 
-        updated = {
+        const updated: PrRecord = {
           ...existing,
           state: nextState,
           latestVerdict: input.verdict!,
+          fileMtimeMs,
+          contentSha256,
           commentCount: existing.commentCount + 1,
           updatedAt: nowIso,
           scopeLabel: scope.label,
@@ -1939,44 +2028,56 @@ export class PmService {
           payload: { verdict: input.verdict, state: nextState, revision: existing.revision, originSessionId: actor.sessionId ?? null },
           createdAt: nowIso,
         }));
-      });
-      this.emitEvents(emitted);
-      return updated;
-    }
-
-    // merge / close
-    const targetState = assertCanMergeOrClosePr(existing.state, input.action);
-    if (input.action === 'merge') {
-      if (input.expectedRevision === undefined || input.expectedRevision !== existing.revision) {
-        throw new PmError(
-          'PM_REVISION_CONFLICT',
-          `Expected revision ${String(input.expectedRevision)} does not match current PR revision ${existing.revision}.`,
-          { prId: existing.prId, expectedRevision: input.expectedRevision ?? null, actualRevision: existing.revision },
-        );
+        return updated;
       }
-      if (input.expectedDeliveryDigest !== undefined && input.expectedDeliveryDigest !== existing.deliveryDigest) {
-        throw new PmError(
-          'PM_REVISION_CONFLICT',
-          `Expected deliveryDigest ${input.expectedDeliveryDigest} does not match current PR digest ${String(existing.deliveryDigest)}.`,
-          { prId: existing.prId, expectedDeliveryDigest: input.expectedDeliveryDigest, actualDeliveryDigest: existing.deliveryDigest },
-        );
+
+      // merge / close
+      const prTransition = input.action as 'merge' | 'close';
+      const targetState = assertCanMergeOrClosePr(existing.state, prTransition);
+      if (input.action === 'merge') {
+        if (input.expectedRevision === undefined || input.expectedRevision !== existing.revision) {
+          throw new PmError(
+            'PM_REVISION_CONFLICT',
+            `Expected revision ${String(input.expectedRevision)} does not match current PR revision ${existing.revision}.`,
+            { prId: existing.prId, expectedRevision: input.expectedRevision ?? null, actualRevision: existing.revision },
+          );
+        }
+        if (input.expectedDeliveryDigest !== undefined && input.expectedDeliveryDigest !== existing.deliveryDigest) {
+          throw new PmError(
+            'PM_REVISION_CONFLICT',
+            `Expected deliveryDigest ${input.expectedDeliveryDigest} does not match current PR digest ${String(existing.deliveryDigest)}.`,
+            { prId: existing.prId, expectedDeliveryDigest: input.expectedDeliveryDigest, actualDeliveryDigest: existing.deliveryDigest },
+          );
+        }
       }
-    }
 
-    const summary = input.summary ?? existing.summary;
-    assertSummaryWithinLimit(summary);
-    const { fm } = this.readPrFrontmatter(existing.filePath);
-    const nextFm: PrFrontmatter = {
-      ...fm,
-      state: targetState,
-      updatedAt: nowIso,
-      mergedAt: targetState === 'merged' ? nowIso : fm.mergedAt,
-      mergedBy: targetState === 'merged' ? actor.actorId : fm.mergedBy,
-    };
+      const linkedIssues = this.getLinkedIssuesForPr(existing.prId);
+      const autoClose = targetState === 'merged' && input.autoCloseIssues === true;
+      const issuesToClose: IssueRecord[] = [];
+      if (autoClose) {
+        // M1: Authorize every target issue BEFORE mutating the PR or any issue state.
+        for (const li of linkedIssues) {
+          if (li.relation !== 'closes') continue;
+          const issRow = this.db.get(`SELECT * FROM pm_issues WHERE issue_id = ?1`, li.issueId);
+          if (!issRow) continue;
+          const iss = rowToIssueRecord(issRow);
+          if (iss.state !== 'open') continue;
+          this.assertCanIssue('close', actor, iss.scopeRoot, requestCwd);
+          issuesToClose.push(iss);
+        }
+      }
 
-    let transitioned!: PrRecord;
-    const emitted: PmEvent[] = [];
-    this.db.transaction(() => {
+      const summary = input.summary ?? existing.summary;
+      assertSummaryWithinLimit(summary);
+      const { fm } = this.readPrFrontmatter(existing.filePath);
+      const nextFm: PrFrontmatter = {
+        ...fm,
+        state: targetState,
+        updatedAt: nowIso,
+        mergedAt: targetState === 'merged' ? nowIso : fm.mergedAt,
+        mergedBy: targetState === 'merged' ? actor.actorId : fm.mergedBy,
+      };
+
       const written = this.writePrFile(nextFm, undefined, existing.filePath);
       this.db.run(
         `UPDATE pm_prs SET
@@ -1991,7 +2092,7 @@ export class PmService {
         existing.prId,
       );
 
-      transitioned = {
+      const transitioned: PrRecord = {
         ...existing,
         state: targetState,
         mergedAt: nextFm.mergedAt,
@@ -2003,47 +2104,37 @@ export class PmService {
         shortRef: prShortForViewer,
       };
 
-      const linkedIssues = this.getLinkedIssuesForPr(existing.prId);
-      const autoClose = targetState === 'merged' && input.autoCloseIssues === true;
-
-      if (autoClose) {
-        for (const li of linkedIssues) {
-          if (li.relation !== 'closes') continue;
-          const issRow = this.db.get(`SELECT * FROM pm_issues WHERE issue_id = ?1`, li.issueId);
-          if (!issRow) continue;
-          const iss = rowToIssueRecord(issRow);
-          if (iss.state !== 'open') continue;
-          const { fm: issFm, body: issBody } = this.readIssueFrontmatter(iss.filePath);
-          const closedFm: IssueFrontmatter = {
-            ...issFm,
-            state: 'closed',
-            closedAt: nowIso,
-            closedByPrId: existing.prId,
-            updatedAt: nowIso,
-          };
-          const issWritten = this.writeIssueFile(closedFm, issBody, iss.filePath);
-          this.db.run(
-            `UPDATE pm_issues SET state = 'closed', closed_at = ?1, closed_by_pr_id = ?2, file_mtime_ms = ?3, content_sha256 = ?4, updated_at = ?5 WHERE issue_id = ?6`,
-            nowIso,
-            existing.prId,
-            issWritten.mtimeMs,
-            issWritten.sha,
-            nowIso,
-            iss.issueId,
-          );
-          emitted.push(this.recordEvent({
-            eventType: 'pm.issue.closed',
-            scopeRoot: iss.scopeRoot,
-            targetType: 'issue',
-            targetId: iss.issueId,
-            actorKind: 'system',
-            actorId: SYSTEM_ACTOR.actorId,
-            summary: `Closed by merged PR ${existing.prId}`,
-            filePath: issWritten.filePath,
-            payload: { closedByPrId: existing.prId },
-            createdAt: nowIso,
-          }));
-        }
+      for (const iss of issuesToClose) {
+        const { fm: issFm, body: issBody } = this.readIssueFrontmatter(iss.filePath);
+        const closedFm: IssueFrontmatter = {
+          ...issFm,
+          state: 'closed',
+          closedAt: nowIso,
+          closedByPrId: existing.prId,
+          updatedAt: nowIso,
+        };
+        const issWritten = this.writeIssueFile(closedFm, issBody, iss.filePath);
+        this.db.run(
+          `UPDATE pm_issues SET state = 'closed', closed_at = ?1, closed_by_pr_id = ?2, file_mtime_ms = ?3, content_sha256 = ?4, updated_at = ?5 WHERE issue_id = ?6`,
+          nowIso,
+          existing.prId,
+          issWritten.mtimeMs,
+          issWritten.sha,
+          nowIso,
+          iss.issueId,
+        );
+        emitted.push(this.recordEvent({
+          eventType: 'pm.issue.closed',
+          scopeRoot: iss.scopeRoot,
+          targetType: 'issue',
+          targetId: iss.issueId,
+          actorKind: 'system',
+          actorId: SYSTEM_ACTOR.actorId,
+          summary: `Closed by merged PR ${existing.prId}`,
+          filePath: issWritten.filePath,
+          payload: { closedByPrId: existing.prId },
+          createdAt: nowIso,
+        }));
       }
 
       this.linkIssuesFromPr({
@@ -2070,9 +2161,11 @@ export class PmService {
         payload: { state: targetState, revision: existing.revision, autoCloseIssues: autoClose, originSessionId: actor.sessionId ?? null },
         createdAt: nowIso,
       }));
+      return transitioned;
     });
+
     this.emitEvents(emitted);
-    return transitioned;
+    return result;
   }
 
   // -------------------------------------------------------------------------

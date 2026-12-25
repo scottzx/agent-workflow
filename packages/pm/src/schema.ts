@@ -236,6 +236,10 @@ export interface PmActor {
   authorizedScopeRoots?: string[];
   jobId?: string;
   attemptId?: string;
+  /** Upstream dispatching PM session ID when acting as an A2A worker. */
+  todoOwnerSessionId?: string;
+  /** Async Todo IDs bound to this worker's job/attempt. */
+  boundTodoIds?: string[];
 }
 
 export function assertNoForbiddenIdentityKeys(input: unknown): void {

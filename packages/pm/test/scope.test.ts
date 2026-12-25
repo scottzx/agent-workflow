@@ -146,6 +146,12 @@ describe('scope resolution & whitelist', () => {
           originalCwd: repo,
           status: 'removed',
         },
+        {
+          worktreePath: path.join(tmpRoot, 'awaiting-merge-wt'),
+          originalCwd: frontend,
+          executionCwd: path.join(tmpRoot, 'awaiting-merge-wt', 'frontend'),
+          status: 'awaiting_manual_merge',
+        },
       ],
     });
     try {
@@ -154,6 +160,11 @@ describe('scope resolution & whitelist', () => {
 
       // Mapping executionCwd -> originalCwd restores subdir paths cleanly.
       assert.equal(service.resolveScope(path.join(worktree, 'frontend', 'src')), frontend);
+
+      // N1: awaiting_manual_merge worktree mappings remain active for scope resolution.
+      const awaitingSrc = path.join(tmpRoot, 'awaiting-merge-wt', 'frontend', 'src');
+      mkdirSync(awaitingSrc, { recursive: true });
+      assert.equal(service.resolveScope(awaitingSrc), frontend);
 
       // A second worktree created at repo root maps directly back to repo.
       const rootWorktree = path.join(tmpRoot, 'managed-worktrees', 'abc123', 'tok-root');

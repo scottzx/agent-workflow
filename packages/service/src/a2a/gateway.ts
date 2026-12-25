@@ -133,7 +133,7 @@ import { listWorkbenchTasksFromSource, listScopedWorkbenchTasksFromSource, filte
 import { deriveTodoRelationProjection, derivedRowKey, type TodoDerivedRelationRow, type TodoDerivedRelationScope } from './todo-relation-view.js';
 import { WORKBENCH_EVENTS_PATH, WORKBENCH_EVENT_PREVIEW_MAX_CHARS, WorkbenchEventHub } from './workbench-events.js';
 import { RoomError, RoomService, roomCreateSchema, roomHistorySchema, roomMembersSchema, roomPostSchema, type RoomWake } from './rooms.js';
-import { isPmError, PM_SCOPE_METHODS, pmErrorHttpStatus, PmGateway, resolveWorktreeOriginalCwdFromMappings, todoPrProjectionKey } from './pm-gateway.js';
+import { isPmError, PM_SCOPE_METHODS, pmErrorHttpStatus, PmGateway, resolveWorktreeOriginalCwdFromMappings, todoPrProjectionKey, type WorkerPmInfo } from './pm-gateway.js';
 import { classifyProbeError, redactForLog } from './safe-diagnostics.js';
 import { branchIsMerged, createManagedWorktree, disallowedDirtyFiles, fastForwardManagedWorktree, inspectManagedWorktree, removeManagedWorktree, worktreeIsolationRecordSchema, type WorktreeIsolationRecord } from '../execution/worktree-isolation.js';
 import { DEFAULT_ARCHIVE_AFTER_MS, DEFAULT_DEVICE_ID, DEFAULT_SENTINEL_HITS, DEFAULT_SENTINEL_WINDOW_MS, canonicalWorkspacePath, decideWorkspace, emptyWorkspaceActivity, projectWorkspaceActivity, observeWorkspaceDispatch, WORKSPACE_DECISION_CHOICES, type WorkspaceActivitySettings, type WorkspaceActivityState, type WorkspaceDecision } from '../execution/workspace-activity.js';
@@ -3842,18 +3842,127 @@ export class RemoteAgentGateway {
     };
   }
 
-  /** Detect whether an invocation origin session belongs to a dispatched A2A Worker (or read-only CR worker). */
-  private workerPmInfoOf(originSessionId: string): { sandboxMode?: 'read-only'; jobId?: string; attemptId?: string } | undefined {
-    const job = this.state.jobs.find(item => item.sessionId === originSessionId);
-    if (!job) return undefined;
-    const taskMeta = (job.task as { metadata?: Record<string, unknown> } | undefined)?.metadata;
+  /**
+   * Detect whether an invocation session belongs to a dispatched A2A Worker (or read-only CR worker).
+   * Persisted `this.ledger` (hot + cold/archived) is authoritative so archived/hidden worker sessions
+   * never downgrade to `interactive` and CR `sandboxMode` never depends on remote `task.metadata`.
+   */
+  private workerPmInfoOf(originSessionId: string): WorkerPmInfo | undefined {
+    const candidates = new Set<string>([originSessionId]);
+    const canonical = this.resolveOriginSessionId(originSessionId);
+    candidates.add(canonical);
+    const aliases = this.state.sessionAliases;
+    if (aliases) {
+      for (const aliasKey of Object.keys(aliases)) {
+        const resolved = this.resolveOriginSessionId(aliasKey);
+        if (resolved === canonical || resolved === originSessionId) {
+          candidates.add(aliasKey);
+        }
+      }
+    }
+
+    const worktreeMappings = Object.values(this.state.worktreeIsolations ?? {});
+    const resolveDispatchedCwd = (rawCwd: string | undefined, isolationToken?: string): string | undefined => {
+      if (isolationToken && this.state.worktreeIsolations?.[isolationToken]?.originalCwd) {
+        return this.state.worktreeIsolations[isolationToken]!.originalCwd;
+      }
+      if (!rawCwd || !rawCwd.trim()) return undefined;
+      return resolveWorktreeOriginalCwdFromMappings(rawCwd, worktreeMappings) ?? rawCwd;
+    };
+
+    const stateJob = this.state.jobs.find(item => item.sessionId && candidates.has(item.sessionId));
+    const matches = this.ledger.findAttemptsByBackendSession([...candidates]);
+
+    let selected: { job: LedgerJob; attempt: LedgerAttempt } | undefined;
+    if (matches.length > 0) {
+      matches.sort((a, b) => {
+        const aActive = !ledgerTerminalStatuses.has(a.attempt.executionStatus);
+        const bActive = !ledgerTerminalStatuses.has(b.attempt.executionStatus);
+        if (aActive !== bActive) return aActive ? -1 : 1;
+        const aUpdated = a.attempt.updatedAt ?? '';
+        const bUpdated = b.attempt.updatedAt ?? '';
+        if (aUpdated !== bUpdated) return bUpdated.localeCompare(aUpdated);
+        const aCreated = a.attempt.createdAt ?? '';
+        const bCreated = b.attempt.createdAt ?? '';
+        if (aCreated !== bCreated) return bCreated.localeCompare(aCreated);
+        return b.attempt.attemptId.localeCompare(a.attempt.attemptId);
+      });
+      selected = matches[0];
+    } else if (stateJob?.ledgerJobId) {
+      const ledgerJob = this.ledger.findJobReadonly(stateJob.ledgerJobId);
+      const ledgerAttempt = stateJob.attemptId
+        ? this.ledger.findAttemptReadonly(stateJob.attemptId)
+        : (ledgerJob ? this.ledger.findAttemptReadonly(ledgerJob.currentAttemptId) : undefined);
+      if (ledgerJob && ledgerAttempt) {
+        selected = { job: ledgerJob, attempt: ledgerAttempt };
+      }
+    }
+
+    if (selected) {
+      const { job, attempt } = selected;
+      const attemptInput = attempt.input && typeof attempt.input === 'object' && !Array.isArray(attempt.input)
+        ? attempt.input as Record<string, unknown>
+        : undefined;
+      const snapshot = attempt.targetSnapshot && typeof attempt.targetSnapshot === 'object'
+        ? attempt.targetSnapshot as Record<string, unknown>
+        : undefined;
+      const snapshotBinding = snapshot?.binding && typeof snapshot.binding === 'object'
+        ? snapshot.binding as Record<string, unknown>
+        : undefined;
+      const isolationToken = typeof attemptInput?.isolationToken === 'string'
+        ? attemptInput.isolationToken
+        : undefined;
+      const rawCwd = typeof snapshot?.cwd === 'string' && snapshot.cwd.trim()
+        ? snapshot.cwd
+        : typeof snapshotBinding?.cwd === 'string' && snapshotBinding.cwd.trim()
+          ? snapshotBinding.cwd
+          : typeof attemptInput?.cwd === 'string' && attemptInput.cwd.trim()
+            ? attemptInput.cwd
+            : typeof job.stepRuntime?.cwd === 'string' && job.stepRuntime.cwd.trim()
+              ? job.stepRuntime.cwd
+              : (stateJob && stateJob.ledgerJobId === job.jobId ? stateJob.cwd : undefined);
+      const dispatchedCwd = resolveDispatchedCwd(rawCwd, isolationToken);
+      const sandboxMode = attemptInput?.sandboxMode === 'read-only' ? 'read-only' : undefined;
+
+      const currentStep = attempt.stepId
+        ? job.steps?.find(step => step.stepId === attempt.stepId)
+        : undefined;
+      const todoIdSet = new Set<string>();
+      if (attempt.asyncTodoId) todoIdSet.add(attempt.asyncTodoId);
+      if (job.asyncTodoId) todoIdSet.add(job.asyncTodoId);
+      if (currentStep?.asyncTodoId) todoIdSet.add(currentStep.asyncTodoId);
+      for (const step of job.steps ?? []) {
+        if (step.asyncTodoId) todoIdSet.add(step.asyncTodoId);
+      }
+      const boundTodoIds = [...todoIdSet];
+      const currentTodoId = attempt.asyncTodoId
+        ?? job.asyncTodoId
+        ?? currentStep?.asyncTodoId
+        ?? (boundTodoIds.length === 1 ? boundTodoIds[0] : undefined);
+
+      return {
+        jobId: job.jobId,
+        attemptId: attempt.attemptId,
+        originSessionId: job.originSessionId,
+        boundTodoIds,
+        ...(currentTodoId ? { currentTodoId } : {}),
+        ...(dispatchedCwd ? { dispatchedCwd } : {}),
+        ...(sandboxMode ? { sandboxMode } : {}),
+      };
+    }
+
+    if (!stateJob) return undefined;
+    const taskMeta = (stateJob.task as { metadata?: Record<string, unknown> } | undefined)?.metadata;
     const oneAgentsMeta = taskMeta && typeof taskMeta === 'object' && taskMeta['1agents'] && typeof taskMeta['1agents'] === 'object'
       ? taskMeta['1agents'] as Record<string, unknown>
       : undefined;
     const sandboxMode = oneAgentsMeta?.sandboxMode === 'read-only' ? 'read-only' : undefined;
+    const dispatchedCwd = resolveDispatchedCwd(stateJob.cwd);
     return {
-      ...(job.ledgerJobId ? { jobId: job.ledgerJobId } : {}),
-      ...(job.attemptId ? { attemptId: job.attemptId } : {}),
+      ...(stateJob.ledgerJobId ? { jobId: stateJob.ledgerJobId } : {}),
+      ...(stateJob.attemptId ? { attemptId: stateJob.attemptId } : {}),
+      ...(stateJob.originSessionId ? { originSessionId: stateJob.originSessionId } : {}),
+      ...(dispatchedCwd ? { dispatchedCwd } : {}),
       ...(sandboxMode ? { sandboxMode } : {}),
     };
   }
@@ -4146,8 +4255,10 @@ export class RemoteAgentGateway {
         throw new AsyncTodoError('invalid', `atomicTaskId ${input.atomicTaskId} conflicts with the todo's own atomicTaskId ${declared}`);
       }
       contracts = [{ ...input.todo, ...(input.atomicTaskId !== undefined && declared === undefined ? { atomicTaskId: input.atomicTaskId } : {}) }];
+      contracts = await this.normalizeAsyncTodoIssueIds(originSessionId, contracts, input.cwd) as TodoItemInput[];
     } else {
       contracts = normalizeQueueTodoInputs(input.todos ?? [], { minItems: 2 });
+      contracts = await this.normalizeAsyncTodoIssueIds(originSessionId, contracts, input.cwd) as TodoItemInput[];
     }
     for (const contract of contracts) {
       const checked = validateTodoGoal(contract.goal);
@@ -4507,6 +4618,8 @@ export class RemoteAgentGateway {
         throw new Error('input.todos and input.atomicTaskId are mutually exclusive; set atomicTaskId on each todo instead');
       }
       queueTodos = normalizeQueueTodoInputs(Array.isArray(todosRaw) ? todosRaw : [todosRaw]);
+      const explicitTodosCwd = typeof input.input.cwd === 'string' ? input.input.cwd : undefined;
+      queueTodos = await this.normalizeAsyncTodoIssueIds(input.originSessionId, queueTodos, explicitTodosCwd) as TodoItemInput[];
       const { todos: _todos, ...rest } = input.input;
       input = { ...input, input: rest };
     }

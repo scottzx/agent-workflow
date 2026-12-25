@@ -1244,6 +1244,61 @@ export class JobLedger {
     const attempt = this.hotAttempt(attemptId) ?? this.externalAttempt(attemptId);
     return attempt ? clone(attempt) : undefined;
   }
+  /** A single hot (or archived) job clone, without cloning the whole ledger. */
+  findJobReadonly(jobId: string): LedgerJob | undefined {
+    const job = this.hotJob(jobId) ?? this.externalJob(jobId);
+    return job ? clone(job) : undefined;
+  }
+  /**
+   * Look up all persisted jobs/attempts (hot and cold/archived) matching any of the given backend
+   * session IDs (via `attempt.backendRunRef.sessionId` or `job.sessions[role].sessionId`).
+   */
+  findAttemptsByBackendSession(sessionIds: readonly string[]): Array<{ job: LedgerJob; attempt: LedgerAttempt }> {
+    const wanted = new Set(sessionIds.map(s => s.trim()).filter(Boolean));
+    if (wanted.size === 0) return [];
+    const seenAttemptIds = new Set<string>();
+    const out: Array<{ job: LedgerJob; attempt: LedgerAttempt }> = [];
+
+    const matchAttempt = (job: LedgerJob, attempt: LedgerAttempt): boolean => {
+      if (attempt.backendRunRef?.sessionId !== undefined) {
+        return wanted.has(attempt.backendRunRef.sessionId);
+      }
+      const roleSession = job.sessions?.[attempt.sessionRole ?? 'executor']?.sessionId
+        ?? job.sessions?.executor?.sessionId;
+      return roleSession !== undefined && wanted.has(roleSession);
+    };
+
+    // 1) Hot memory.
+    for (const attempt of Object.values(this.state.attempts)) {
+      const job = this.hotJob(attempt.jobId);
+      if (!job) continue;
+      if (!matchAttempt(job, attempt)) continue;
+      seenAttemptIds.add(attempt.attemptId);
+      out.push({ job: clone(job), attempt: clone(attempt) });
+    }
+
+    // 2) Cold/archived partition (SQLite backend or JSON archive).
+    if (this.backend?.findAttemptsByBackendSession) {
+      for (const pair of this.backend.findAttemptsByBackendSession([...wanted])) {
+        if (seenAttemptIds.has(pair.attempt.attemptId)) continue;
+        seenAttemptIds.add(pair.attempt.attemptId);
+        out.push({ job: clone(pair.job), attempt: clone(pair.attempt) });
+      }
+    } else {
+      const archived = this.archivedRecords();
+      if (archived) {
+        for (const attempt of Object.values(archived.attempts ?? {})) {
+          if (seenAttemptIds.has(attempt.attemptId)) continue;
+          const job = this.hotJob(attempt.jobId) ?? (owns(archived.jobs, attempt.jobId) ? archived.jobs[attempt.jobId] : undefined);
+          if (!job || !matchAttempt(job, attempt)) continue;
+          seenAttemptIds.add(attempt.attemptId);
+          out.push({ job: clone(job), attempt: clone(attempt) });
+        }
+      }
+    }
+
+    return out;
+  }
   /** Identity-only job summary for hot read paths (retention/telemetry), never a whole-ledger clone. */
   getJobSummary(jobId: string): LedgerJobSummary | undefined {
     const job = this.hotJob(jobId) ?? this.externalJob(jobId);

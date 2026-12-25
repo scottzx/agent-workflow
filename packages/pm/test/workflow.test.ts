@@ -49,7 +49,17 @@ describe('generalized PR workflow, deliveryDigest, Issue<->PR linkage, and PmEve
     try {
       service.scopeRegister({ scopeRoot: repo, label: 'repo', roleId: 'pm-root' });
       const pm: PmActor = { roleKind: 'pm', actorKind: 'agent', actorId: 'session-pm', roleId: 'pm-root', cwd: repo, sessionId: 'sess-pm-1' };
-      const worker: PmActor = { roleKind: 'worker', actorKind: 'agent', actorId: 'worker-07', cwd: repo, sessionId: 'sess-pm-1', jobId: 'job_1', attemptId: 'att_1' };
+      const worker: PmActor = {
+        roleKind: 'worker',
+        actorKind: 'agent',
+        actorId: 'worker-07',
+        cwd: repo,
+        sessionId: 'sess-worker-7',
+        todoOwnerSessionId: 'sess-pm-1',
+        boundTodoIds: ['todo-5'],
+        jobId: 'job_1',
+        attemptId: 'att_1',
+      };
 
       const closesIssue = service.executeIssue({ action: 'create', cwd: repo, title: 'Deliver deck', kind: 'requirement' }, pm) as IssueRecord;
       const relatesIssue = service.executeIssue({ action: 'create', cwd: repo, title: 'Parent epic', kind: 'discussion' }, pm) as IssueRecord;

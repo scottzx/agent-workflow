@@ -110,3 +110,21 @@ test('acp-service pm executes scope, issue, pr, reindex end-to-end and fails clo
   assert.equal(archived.status, 0, archived.stderr);
   assert.equal((JSON.parse(archived.stdout) as { status: string }).status, 'archived');
 });
+
+test('S1: acp-service pm maps ZodError to PM_INVALID_STATE instead of PM_INDEX_UNAVAILABLE', t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'pm-cli-s1-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dbPath = join(root, 'pm-index.sqlite');
+  const projRoot = join(root, 'proj');
+  mkdirSync(projRoot, { recursive: true });
+
+  const reg = runAcpService(['pm', 'scope', 'register', projRoot, '--db', dbPath, '--json']);
+  assert.equal(reg.status, 0, reg.stderr);
+
+  const badLimit = runAcpService(['pm', 'issue', 'list', '--db', dbPath, '--cwd', projRoot, '--limit', '999', '--json']);
+  assert.notEqual(badLimit.status, 0);
+  const line = badLimit.stderr.split('\n').find(l => l.trim().startsWith('{')) ?? '';
+  const err = JSON.parse(line) as { code: string; message: string; details?: { issues?: unknown[] } };
+  assert.equal(err.code, 'PM_INVALID_STATE');
+  assert.ok(Array.isArray(err.details?.issues) && err.details.issues.length > 0);
+});

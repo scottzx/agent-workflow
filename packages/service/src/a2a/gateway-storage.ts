@@ -104,6 +104,11 @@ export interface LedgerBackend {
   hasJobReferencingAsyncTodo?(originSessionId: string, todoId: string): boolean;
   findAttemptByBackend(originSessionId: string, ref: { remote?: string; taskId?: string; flowRunId?: string }): { job: LedgerJob; attempt: LedgerAttempt } | undefined;
   /**
+   * Look up all jobs/attempts across BOTH hot and cold partitions associated with any of the given
+   * backend session IDs (via `backendRunRef.sessionId` or `job.sessions.*.sessionId`).
+   */
+  findAttemptsByBackendSession?(sessionIds: readonly string[]): Array<{ job: LedgerJob; attempt: LedgerAttempt }>;
+  /**
    * Atomically move one cold job's jobs/attempts/events back to the hot partition (assigning fresh
    * non-conflicting event `ord`s and removing the cold copies) inside the caller's transaction, and
    * return the rehydrated records so the ledger can load them into hot memory.
