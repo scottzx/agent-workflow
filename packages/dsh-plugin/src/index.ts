@@ -34,6 +34,7 @@ import {
   CONVERSATION_SEND_PATH,
   CONVERSATION_SEND_TOOL,
   COORDINATOR_MCP_PATH,
+  PM_MCP_PATH,
   REVIEW_MCP_HTTP_PATH,
   REVIEW_SUBMIT_PATH,
   ReviewHandBack,
@@ -56,6 +57,8 @@ import {
 import { ROLE_RULES_PATH, type RoleRulesPhaseName } from './role-rules-spec.js';
 import { COORDINATOR_TOOLS, coordinatorDshParameters } from './coordinator-spec.js';
 import { runCoordinatorToolText } from './coordinator-tools.js';
+import { PM_TOOL_SPECS, pmDshParameters } from './pm-spec.js';
+import { runPmToolText } from './pm-tools.js';
 import { readSessionRoleRules } from './role-rules-session.js';
 import { createTicketGateway, runTaskSubmitTool, runTicketTool, taskSubmitTool, ticketTools } from './ticket-tools.js';
 import { TASK_SUBMIT_PATH } from './explicit-submit-spec.js';
@@ -81,6 +84,7 @@ import {
   resolvePmToolsForSession,
   resolveSessionCapabilityRole,
   resolveToolsForCapabilityRole,
+  type SessionCapabilityRoleKind,
 } from './tool-catalog.js';
 export type { DshA2AOptions } from './a2a.js';
 export { PR_COACH_PRESET_ID, PR_COACH_ROLE_ID, PR_COACH_SKILLS, prCoachPresetDefinition, registerPrCoachPreset } from './preset.js';
@@ -489,19 +493,40 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
       let runCoordinator: ((sessionId: string, tool: string, args: Record<string, unknown>) => Promise<string>) | undefined;
       let coordinatorPm: ((sessionId: string) => Promise<boolean>) | undefined;
       let allowedCoordinatorTools: ((sessionId: string) => Promise<ReadonlySet<string>>) | undefined;
+      let runPm: ((sessionId: string, tool: string, args: Record<string, unknown>) => Promise<string>) | undefined;
+      let allowedPmTools: ((sessionId: string) => Promise<ReadonlySet<string>>) | undefined;
       let runRoom: ((sessionId: string, tool: string, args: Record<string, unknown>) => Promise<string>) | undefined;
       if (gateway) {
-        const querySessionPm = async (sessionId: string): Promise<boolean | null> => {
-          const view = await gateway.invoke('session_capability_get', { originSessionId: sessionId }) as { capabilities?: { pm?: unknown } | null };
-          if (view.capabilities && typeof view.capabilities.pm === 'boolean') return view.capabilities.pm;
-          return null;
+        const querySessionCapabilities = async (sessionId: string): Promise<{ pm: boolean | null; roleKind?: SessionCapabilityRoleKind }> => {
+          const view = await gateway.invoke('session_capability_get', { originSessionId: sessionId }) as {
+            capabilities?: { pm?: unknown; roleKind?: unknown } | null;
+          };
+          const caps = view.capabilities;
+          const pm = caps && typeof caps.pm === 'boolean' ? caps.pm : null;
+          const roleKind = caps && (caps.roleKind === 'alice' || caps.roleKind === 'bob' || caps.roleKind === 'pm' || caps.roleKind === 'specialist')
+            ? caps.roleKind
+            : undefined;
+          return roleKind ? { pm, roleKind } : { pm };
         };
-        coordinatorPm = async (sessionId: string): Promise<boolean> => (await querySessionPm(sessionId)) === true;
+        coordinatorPm = async (sessionId: string): Promise<boolean> => {
+          const { pm, roleKind } = await querySessionCapabilities(sessionId);
+          return roleKind !== 'bob' && roleKind !== 'specialist' && pm === true;
+        };
         allowedCoordinatorTools = async (sessionId: string): Promise<ReadonlySet<string>> => {
           const isA2AWorker = a2aEnabled && Boolean(currentA2AExecution(sessionId));
           if (isA2AWorker) return new Set();
-          const pm = await querySessionPm(sessionId);
-          return resolveCoordinatorToolsForSession(toolCatalogRegistry.get(), { isA2AWorker: false, pm });
+          const { pm, roleKind } = await querySessionCapabilities(sessionId);
+          return resolveCoordinatorToolsForSession(toolCatalogRegistry.get(), { isA2AWorker: false, pm, roleKind });
+        };
+        // PM collaboration tools (`issue`, `pr`) resolve independently of Layer B coordinator tools,
+        // so active A2A Workers still receive `issue`/`pr` without opening `delegation`.
+        allowedPmTools = async (sessionId: string): Promise<ReadonlySet<string>> => {
+          const isA2AWorker = a2aEnabled && Boolean(currentA2AExecution(sessionId));
+          if (isA2AWorker) {
+            return resolvePmToolsForSession(toolCatalogRegistry.get(), { isA2AWorker: true });
+          }
+          const { pm, roleKind } = await querySessionCapabilities(sessionId);
+          return resolvePmToolsForSession(toolCatalogRegistry.get(), { isA2AWorker: false, pm, roleKind });
         };
         const compactConversationSendResult = (raw: unknown): unknown => {
           if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
@@ -608,6 +633,30 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
           handler: reviewServer.coordinatorHandler((sessionId, tool, args) => runCoordinator!(sessionId, tool, args),
             // The loopback endpoint enforces the same fail-closed guard as the native/HTTP surfaces.
             { blocked: sessionId => a2aEnabled && Boolean(currentA2AExecution(sessionId)), isPm: coordinatorPm!, allowedTools: allowedCoordinatorTools! }) }));
+        // The 2 PM collaboration tools (`issue`, `pr`): one executor shared by native, HTTP and stdio surfaces.
+        runPm = async (sessionId: string, tool: string, args: Record<string, unknown>): Promise<string> => {
+          const allowed = await allowedPmTools!(sessionId);
+          if (!allowed.has(tool)) {
+            throw new Error(`PM tool "${tool}" is not granted to this session's CapabilityPack role`);
+          }
+          const cwd = await resolveSessionCwd(sessionId);
+          return runPmToolText(gateway, { sessionId, ...(cwd ? { cwd } : {}) }, tool, args);
+        };
+        for (const spec of PM_TOOL_SPECS) {
+          registerTool(defineTool({
+            name: spec.name,
+            description: spec.description,
+            parameters: pmDshParameters(spec),
+            output: coordinatorMessageOutput,
+            execute: (args: Record<string, unknown>, exec: { agent?: { id: string } }) => {
+              if (!exec.agent) throw new Error(`${spec.name} requires an owning agent session`);
+              return runPm!(exec.agent.id, spec.name, args).then(message => ({ message }));
+            },
+          }));
+        }
+        track(webServer.register({ kind: 'exact', path: PM_MCP_PATH, auth: 'anonymous',
+          handler: reviewServer.pmHandler((sessionId, tool, args) => runPm!(sessionId, tool, args),
+            { allowedTools: allowedPmTools! }) }));
         if (a2aEnabled) {
           for (const tool of ticketTools(gateway, defineTool)) registerTool(tool);
           registerTool(taskSubmitTool(gateway, defineTool));
@@ -692,6 +741,8 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
           runCoordinator,
           coordinatorPm,
           allowedCoordinatorTools,
+          runPm,
+          allowedPmTools,
           allowSubmit: a2aEnabled,
           hasA2AExecution: id => a2aEnabled && Boolean(currentA2AExecution(id)),
           listTimelineTools: id => timelineBridge.listTools(id),
@@ -706,9 +757,10 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
           // execution task; the stdio fallback learns this because the endpoint is only injected then.
           const coordinator = runCoordinator && !(a2aEnabled && Boolean(currentA2AExecution(sessionId)))
             ? { url: new URL(COORDINATOR_MCP_PATH, origin).href } : undefined;
+          const pm = runPm ? { url: new URL(PM_MCP_PATH, origin).href } : undefined;
           const room = runRoom ? { url: new URL(ROOM_MCP_PATH, origin).href } : undefined;
           const timeline = { url: new URL(TIMELINE_MCP_PATH, origin).href };
-          return [mountedReview.mcpServer(sessionId, origin, { agent, mcpCapabilities, defaultHost, ...(coordinator ? { coordinator } : {}), ...(room ? { room } : {}), timeline })];
+          return [mountedReview.mcpServer(sessionId, origin, { agent, mcpCapabilities, defaultHost, ...(coordinator ? { coordinator } : {}), ...(pm ? { pm } : {}), ...(room ? { room } : {}), timeline })];
         },
       }));
     }

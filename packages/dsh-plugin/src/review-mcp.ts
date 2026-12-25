@@ -25,6 +25,7 @@ import { ROLE_RULES_TOOL, roleRulesArguments } from './role-rules-spec.js';
 import { TICKET_TOOL_SPECS, ticketMcpTools, validateTicketArguments } from './ticket-spec.js';
 import { TASK_SUBMIT_TOOL, taskSubmitMcpTool, validateTaskSubmitArguments } from './explicit-submit-spec.js';
 import { COORDINATOR_TOOL_NAMES, coordinatorMcpTools } from './coordinator-spec.js';
+import { PM_TOOL_NAMES, pmMcpTools, validatePmArguments } from './pm-spec.js';
 import { ROOM_TOOL_NAMES } from './room-tools.js';
 import { isDshTimelineToolName, type McpBridgedToolDef } from './timeline-bridge.js';
 
@@ -34,6 +35,7 @@ const conversationReplyUrl = process.env.ONEAGENTS_CONVERSATION_REPLY_URL;
 const conversationInboxUrl = process.env.ONEAGENTS_CONVERSATION_INBOX_URL;
 const sessionBindUrl = process.env.ONEAGENTS_SESSION_BIND_URL;
 const coordinatorUrl = process.env.ONEAGENTS_COORDINATOR_URL;
+const pmUrl = process.env.ONEAGENTS_PM_URL;
 const roomUrl = process.env.ONEAGENTS_ROOM_URL;
 const timelineUrl = process.env.ONEAGENTS_TIMELINE_URL;
 const session = process.env.ONEAGENTS_REVIEW_SESSION, token = process.env.ONEAGENTS_REVIEW_TOKEN;
@@ -61,6 +63,9 @@ const tools = [
   // session is not itself running an A2A execution task. tools/list additionally asks the host whether
   // this session has a frozen PM stamp; tools/call still validates against the full catalogue.
   ...(coordinatorUrl ? coordinatorMcpTools() : []),
+  // PM collaboration tools (`issue`, `pr`) are injected independently of coordinator delegation,
+  // so active A2A Worker sessions still see them without opening Layer B tools.
+  ...(pmUrl ? pmMcpTools() : []),
 ];
 
 async function visibleTools() {
@@ -80,6 +85,23 @@ async function visibleTools() {
       }
     } catch {
       base = tools.filter(tool => !COORDINATOR_TOOL_NAMES.includes(tool.name as never));
+    }
+  }
+  if (pmUrl) {
+    try {
+      const reply = await postJson(pmUrl, { tool: '__pm_visibility__', arguments: {} });
+      if (reply.isError) base = base.filter(tool => !PM_TOOL_NAMES.includes(tool.name as never));
+      else {
+        const view = JSON.parse(reply.content[0]?.text ?? '{}') as { tools?: unknown };
+        if (Array.isArray(view.tools)) {
+          const allowed = new Set(view.tools.filter((item): item is string => typeof item === 'string'));
+          base = base.filter(tool => !PM_TOOL_NAMES.includes(tool.name as never) || allowed.has(tool.name));
+        } else {
+          base = base.filter(tool => !PM_TOOL_NAMES.includes(tool.name as never));
+        }
+      }
+    } catch {
+      base = base.filter(tool => !PM_TOOL_NAMES.includes(tool.name as never));
     }
   }
   if (!timelineUrl) return base;
@@ -116,6 +138,12 @@ async function call(name: string, args: unknown): Promise<{ content: { type: 'te
       return { content: [{ type: 'text', text: 'arguments must be an object' }], isError: true };
     }
     return postJson(coordinatorUrl, { tool: name, arguments: args ?? {} });
+  }
+  if (PM_TOOL_NAMES.includes(name as never)) {
+    const validated = validatePmArguments(name, args);
+    if ('error' in validated) return { content: [{ type: 'text', text: validated.error }], isError: true };
+    if (!pmUrl) return { content: [{ type: 'text', text: 'This MCP server was started without its DSH session binding' }], isError: true };
+    return postJson(pmUrl, { tool: name, arguments: validated.value });
   }
   if (ROOM_TOOL_NAMES.includes(name as never)) {
     if (!roomUrl) return { content: [{ type: 'text', text: 'This MCP server was started without its DSH session binding' }], isError: true };

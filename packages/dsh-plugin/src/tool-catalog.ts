@@ -7,6 +7,7 @@
  * alongside DSH `tools/change` for zero-restart policy refreshes.
  */
 import { COORDINATOR_TOOL_NAMES, type CoordinatorToolName } from './coordinator-spec.js';
+import { PM_TOOL_NAMES, type PmToolName } from './pm-spec.js';
 import {
   CONVERSATION_INBOX_TOOL,
   CONVERSATION_REPLY_TOOL,
@@ -27,8 +28,7 @@ export type CapabilityPackId =
   | (string & {});
 
 /** PM pack tool names (`issue`, `pr`). Resolved separately from coordinator delegation tools. */
-export const PM_TOOL_NAMES = ['issue', 'pr'] as const;
-export type PmToolName = typeof PM_TOOL_NAMES[number];
+export { PM_TOOL_NAMES, type PmToolName };
 
 /** Optional explicit role classification stamped via `session_capability_declare`. */
 export type SessionCapabilityRoleKind = 'alice' | 'bob' | 'pm' | 'specialist';
