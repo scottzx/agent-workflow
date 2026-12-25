@@ -95,6 +95,10 @@
     "./preset-visibility": {
       "types": "./dist/src/preset-visibility.d.ts",
       "import": "./dist/src/preset-visibility.js"
+    },
+    "./pm": {
+      "types": "./vendor/pm/dist/index.d.ts",
+      "import": "./vendor/pm/dist/index.js"
     }
   },
   "bin": {
@@ -108,7 +112,7 @@
     "vendor"
   ],
   "scripts": {
-    "build": "node ../../scripts/embed-runtime.mjs && tsc -p tsconfig.build.json && node workbench-ui/build.mjs",
+    "build": "node ../../scripts/embed-runtime.mjs && node ../../scripts/embed-pm.mjs && tsc -p tsconfig.build.json && node workbench-ui/build.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p workbench-ui/tsconfig.json",
     "test": "npm run build && npm run test:only",
     "prepack": "node ../../scripts/verify-package-build.mjs",

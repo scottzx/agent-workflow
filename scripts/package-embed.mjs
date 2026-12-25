@@ -6,6 +6,7 @@ export const sdkAlias = '@1agents/acp-runtime-sdk';
 export const flowOriginal = 'new Set(["acpx/flows", "@scottzx/1acp/flows"])';
 export const flowReplacement = 'new Set(["acpx/flows", "@scottzx/1acp/flows", "@1agents/acp-service/flows"])';
 export const runtimeCopyEntries = ['dist', 'skills', 'LICENSE', 'README.md'];
+export const pmCopyEntries = ['dist', 'README.md'];
 export const dshSidecarFiles = ['cordis.patch.yml', 'README.md', 'LICENSE'];
 export const dshA2ASidecarFiles = ['README.md'];
 export const dshPathFenceSidecarFiles = ['README.md'];
@@ -96,6 +97,24 @@ export function expectedRuntimeFiles(runtimeRoot) {
   if (flowHooks !== 2) throw new Error('Upstream flow resolver changed; update the embedded service flow alias');
   const manifest = JSON.parse(readFileSync(join(runtimeRoot, 'package.json'), 'utf8'));
   files.set('package.json', Buffer.from(JSON.stringify(runtimePublishManifest(manifest), null, 2) + '\n'));
+  return files;
+}
+
+/** Built pure-domain PM package staged into `packages/service/vendor/pm`. */
+export function expectedPmFiles(pmRoot) {
+  const files = new Map();
+  for (const entry of pmCopyEntries) {
+    const source = join(pmRoot, entry);
+    let listed;
+    try {
+      listed = listFiles(source);
+    } catch (error) {
+      if (error?.code !== 'ENOTDIR') throw error;
+      files.set(entry, readFileSync(source));
+      continue;
+    }
+    for (const rel of listed) files.set(`${entry}/${rel}`, readFileSync(join(source, rel)));
+  }
   return files;
 }
 
