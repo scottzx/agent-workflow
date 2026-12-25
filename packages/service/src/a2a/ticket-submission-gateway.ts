@@ -14,6 +14,7 @@ import type { ExecutionStatus } from '../execution/ledger.js';
 const id = z.string().trim().min(1).max(512);
 
 export const ticketSubmissionOptionalFieldsSchema = z.object({
+  summary: z.string().trim().max(4000).optional(),
   clientRequestId: id.optional(),
   guidanceMessageId: id.optional(),
   forceResubmit: z.boolean().optional(),
@@ -107,6 +108,7 @@ export function ledgerKey(originSessionId: string, jobId: string): string {
 export function splitGatewayTicketParams(raw: unknown): { executionParams: Record<string, unknown>; gateway: TicketSubmissionOptionalFields } {
   const record = raw && typeof raw === 'object' ? { ...(raw as Record<string, unknown>) } : {};
   const parsed = ticketSubmissionOptionalFieldsSchema.safeParse({
+    ...(record.summary !== undefined ? { summary: record.summary } : {}),
     ...(record.clientRequestId !== undefined ? { clientRequestId: record.clientRequestId } : {}),
     ...(record.guidanceMessageId !== undefined ? { guidanceMessageId: record.guidanceMessageId } : {}),
     ...(record.forceResubmit !== undefined ? { forceResubmit: record.forceResubmit } : {}),

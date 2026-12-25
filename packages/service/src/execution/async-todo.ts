@@ -27,6 +27,7 @@ import type {
 } from './ledger.js';
 import { projectExecutionFields, type ExecutionProjectionHints } from './execution-projection.js';
 import type { StepGatesConfig, StepStatus, StepSubmitMode } from './step-orchestration.js';
+import { completionPolicyPatchSchema, type CompletionPolicyPatch } from './completion-policy.js';
 
 /** A single origin board may hold this many non-tombstone todos (active/parked/blocked/terminal). */
 export const MAX_NON_TOMBSTONE_TODOS = 200;
@@ -184,7 +185,8 @@ export const todoItemInputSchema = z.object({
   caseId: id.optional(),
   dependsOn: z.array(id).max(100).default([]),
   advancePolicy: todoAdvancePolicySchema.default('coordinator'),
-  submitMode: z.enum(['turn_end', 'ticket_submit']).default('turn_end'),
+  submitMode: z.enum(['turn_end', 'explicit_submit', 'ticket_submit']).default('turn_end'),
+  completionPolicy: completionPolicyPatchSchema.optional(),
   gates: todoGatesSchema.default({}),
   acceptance: todoAcceptanceSpecSchema.optional(),
   atomicTaskId: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,127}$/).optional(),
@@ -280,6 +282,7 @@ export interface TodoItem {
   replacesTodoId?: string;
   advancePolicy: TodoAdvancePolicy;
   submitMode: StepSubmitMode;
+  completionPolicy?: CompletionPolicyPatch;
   /** Already normalized (an explicit boolean `humanGate`), not a Todo-only gate dialect. */
   gates: StepGatesConfig;
   acceptance: TodoAcceptanceSpec;
@@ -552,6 +555,7 @@ export interface TodoContractFields {
   dependsOn: readonly string[];
   advancePolicy: TodoAdvancePolicy;
   submitMode: StepSubmitMode;
+  completionPolicy?: CompletionPolicyPatch;
   gates: StepGatesConfig;
   acceptance: TodoAcceptanceSpec;
   atomicTaskId?: string;
@@ -574,6 +578,7 @@ export function computeTodoContractDigest(fields: TodoContractFields): string {
     dependsOn: [...fields.dependsOn],
     advancePolicy: fields.advancePolicy,
     submitMode: fields.submitMode,
+    ...(fields.completionPolicy ? { completionPolicy: fields.completionPolicy } : {}),
     gates: {
       script: gates.script ? { checks: gates.script.checks ?? null, maxBounces: gates.script.maxBounces ?? null } : null,
       checklist: gates.checklist ? { checklistRefs: gates.checklist.checklistRefs ?? null, maxRevisions: gates.checklist.maxRevisions ?? null } : null,
@@ -890,6 +895,7 @@ export function todoDispatchInputOf(todo: TodoItem): TodoItemInput {
     dependsOn: [...todo.dependsOn],
     advancePolicy: todo.advancePolicy,
     submitMode: todo.submitMode,
+    ...(todo.completionPolicy !== undefined ? { completionPolicy: { ...todo.completionPolicy } } : {}),
     gates,
     acceptance: {
       criteria: [...todo.acceptance.criteria],

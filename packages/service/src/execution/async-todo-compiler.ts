@@ -228,6 +228,7 @@ export function compileAsyncTodosToStepWorkflow(
       title: input.title,
       ...(previousStepId !== undefined ? { dependsOn: [previousStepId] } : {}),
       submitMode: input.submitMode,
+      ...(input.completionPolicy ? { completionPolicy: structuredClone(input.completionPolicy) } : {}),
       goal: stepGoal,
       asyncTodoId: input.todoId!,
       gates: {
@@ -309,6 +310,7 @@ export function stepDefinitionsOf(workflow: StepWorkflow): StepDefinition[] {
     title: step.title,
     ...(step.dependsOn ? { dependsOn: [...step.dependsOn] } : {}),
     submitMode: step.submitMode,
+    ...(step.completionPolicy ? { completionPolicy: structuredClone(step.completionPolicy) } : {}),
     goal: step.goal,
     asyncTodoId: step.asyncTodoId,
     gates: {
@@ -342,6 +344,7 @@ export function buildLockedTailRecords(
     rubricBounceCount: 0,
     gateReceipts: {},
     ...(definition.goal !== undefined ? { goal: definition.goal } : {}),
+    ...(definition.completionPolicy !== undefined ? { completionPolicy: structuredClone(definition.completionPolicy) } : {}),
     ...(definition.asyncTodoId !== undefined ? { asyncTodoId: definition.asyncTodoId } : {}),
     updatedAt: nowIso,
   }));

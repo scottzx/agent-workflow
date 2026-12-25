@@ -7,7 +7,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { promisify } from 'node:util';
 import { z } from 'zod';
 import { deliveryModeSchema, isDefaultJobDirectory, isManagedJobDirectory } from './job-directory.js';
-import type { A2AAcpOptions, A2AOptionCatalog, A2APreflightReport, A2ATarget } from './types.js';
+import type { A2AAcpOptions, A2AOptionCatalog, A2APreflightReport, A2ARunResult, A2ATarget } from './types.js';
 const executeGit = promisify(execFile);
 
 const identifier = z.string().trim().min(1).max(512);
@@ -107,12 +107,12 @@ export interface A2AResultMetadata {
   artifacts: A2AVerifiedArtifact[];
   /** Set for a completed workspace_git task when the cwd is a readable git checkout. */
   gitDelivery?: A2AGitDelivery;
-  /**
-   * Authoritative usage the execution host measured for this turn (PR-T2). Identifiers, counts, money
-   * and one timestamp only — never prompt text, tool arguments, credentials or `.env` values. Absent
-   * when the host reported nothing, which is a missing fact rather than a measured zero.
-   */
+  /** Authoritative usage the execution host measured for this turn (PR-T2). */
   usage?: A2AHostUsage;
+  /** True when the turn ended while host/ACP tool tasks were still running in the background. */
+  backgroundTasksPending?: boolean;
+  /** Structured host failure reason (e.g. `empty-turn`, `max-tokens`, `provider-error-banner`). */
+  failureReason?: A2ARunResult['failureReason'];
   validation: { status: 'not-requested' | 'passed' | 'failed'; code?: string };
   recordPath?: string;
 }
@@ -417,11 +417,25 @@ export function clearHostUsage(requestId: string): void {
   try { hostUsageSlots().delete(requestId); } catch { /* nothing to release */ }
 }
 
+const ALLOWED_FAILURE_REASONS = new Set<NonNullable<A2ARunResult['failureReason']>>([
+  'missing-final-answer',
+  'empty-turn',
+  'provider-error-banner',
+  'max-tokens',
+  'forked',
+  'unsupported-ending',
+  'discarded',
+  'disposed',
+  'aborted',
+  'interrupted',
+]);
+
 /** Produce identities even for an admission failure; artifact checks only run after completed execution. */
 export async function createA2AResultMetadata(input: {
   taskId: string; contextId: string; requestId: string; startedAt: string;
   outcome: A2AResultMetadata['outcome']; target?: A2ATarget; contract?: A2AResultContract;
-  validationCode?: string; preflight?: A2APreflightReport; usage?: A2AHostUsage;
+  validationCode?: string; preflight?: A2APreflightReport; usage?: A2AHostUsage; backgroundTasksPending?: boolean;
+  failureReason?: A2ARunResult['failureReason'];
 }): Promise<A2AResultMetadata> {
   const { target, contract } = input;
   // An explicit sample wins; otherwise use the one the execution host recorded for this request.
@@ -443,6 +457,8 @@ export async function createA2AResultMetadata(input: {
     ...(contract ? { lineage: { ...contract, source: 'caller-declared' } } : {}),
     ...(target?.preflight || input.preflight ? { preflight: target?.preflight ?? input.preflight } : {}), artifacts: [],
     ...(usage ? { usage } : {}),
+    ...(input.backgroundTasksPending ? { backgroundTasksPending: true } : {}),
+    ...(input.failureReason && ALLOWED_FAILURE_REASONS.has(input.failureReason) ? { failureReason: input.failureReason } : {}),
     validation: input.validationCode ? { status: 'failed', code: input.validationCode } : { status: 'not-requested' },
   };
   if (contract?.deliveryMode === 'workspace_git' && input.outcome === 'completed' && target?.cwd) {

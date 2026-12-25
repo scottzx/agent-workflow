@@ -21,6 +21,7 @@ import { CONVERSATION_MCP_SERVER_NAME } from './mcp-registry.js';
 import { COORDINATOR_TOOL_NAMES, coordinatorMcpTools } from './coordinator-spec.js';
 import { ROLE_RULES_PATH, ROLE_RULES_TOOL, roleRulesArguments, type RoleRulesPhaseName } from './role-rules-spec.js';
 import { TICKET_PATH, TICKET_TOOL_SPECS, ticketMcpTools, validateTicketArguments, type TicketTool } from './ticket-spec.js';
+import { TASK_SUBMIT_PATH, TASK_SUBMIT_TOOL, taskSubmitMcpTool, validateTaskSubmitArguments } from './explicit-submit-spec.js';
 import { ROOM_MCP_TOOL_DEFS, ROOM_TOOL_NAMES } from './room-tools.js';
 import { DSH_TIMELINE_TOOL_NAMES, isDshTimelineToolName, type DshTimelineBridge, type McpBridgedToolDef } from './timeline-bridge.js';
 
@@ -474,6 +475,7 @@ export const CORE_MCP_TOOLS = [
 /** Only visible while the session is running an A2A execution task. */
 export const A2A_MCP_TOOLS = [
   ...ticketMcpTools(),
+  taskSubmitMcpTool(),
   ...HANDOFF_TOOLS.map(spec => ({ name: spec.name, description: spec.description,
     inputSchema: { type: 'object', properties: spec.parameters, required: Object.keys(spec.parameters), additionalProperties: false } })),
 ] as const;
@@ -490,6 +492,7 @@ export interface ReviewMcpHttpHandlers {
   /** DSH origin returned by `session_identity`. */
   origin?: string;
   runTicket?: (sessionId: string, tool: TicketTool, args: Record<string, unknown>) => Promise<string>;
+  runTaskSubmit?: (sessionId: string, args: Record<string, unknown>) => Promise<string>;
   runHandoff?: (sessionId: string, tool: HandoffTool, args: Record<string, unknown>) => Promise<string>;
   runRoleRules?: (sessionId: string, args: { roleId: string; phase?: RoleRulesPhaseName }) => Promise<string>;
   /** Cross-session message; the sender is always the authenticated `sessionId`. */
@@ -616,6 +619,7 @@ export class ReviewHandBack {
         ...(node.electron ? [{ name: 'ELECTRON_RUN_AS_NODE', value: '1' }] : []),
         ...(a2aEnabled ? [{ name: 'ONEAGENTS_REVIEW_URL', value: new URL(REVIEW_SUBMIT_PATH, origin).href }] : []),
         ...(a2aEnabled ? [{ name: 'ONEAGENTS_TICKET_URL', value: new URL(TICKET_PATH, origin).href }] : []),
+        ...(a2aEnabled ? [{ name: 'ONEAGENTS_TASK_SUBMIT_URL', value: new URL(TASK_SUBMIT_PATH, origin).href }] : []),
         ...(a2aEnabled ? [{ name: 'ONEAGENTS_HANDOFF_URL', value: new URL(HANDOFF_PATH, origin).href }] : []),
         { name: 'ONEAGENTS_ROLE_RULES_URL', value: new URL(ROLE_RULES_PATH, origin).href },
         { name: 'ONEAGENTS_CONVERSATION_SEND_URL', value: new URL(CONVERSATION_SEND_PATH, origin).href },
@@ -672,6 +676,19 @@ export class ReviewHandBack {
       const parsed = validateTicketArguments(tool, call.body.arguments ?? {});
       if (!parsed.ok) return reply(400, { error: 'error' in parsed ? parsed.error : 'invalid arguments' });
       try { reply(200, { text: await run(call.sessionId, tool, parsed.value) }); }
+      catch (error) { reply(409, { error: error instanceof Error ? error.message : String(error) }); }
+    };
+  }
+
+  /** Loopback callback for the lightweight `task_submit` tool (`explicit_submit` / `waiting` / `blocked`). */
+  taskSubmitHandler(run: (sessionId: string, args: Record<string, unknown>) => Promise<string>) {
+    return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+      const reply = replier(res), call = await this.authorized(req, reply);
+      if (!call) return;
+      if (call.body.tool !== TASK_SUBMIT_TOOL) return reply(400, { error: 'Unknown task submit tool or invalid arguments' });
+      const parsed = validateTaskSubmitArguments(call.body.arguments ?? {});
+      if (!parsed.ok) return reply(400, { error: 'error' in parsed ? parsed.error : 'invalid arguments' });
+      try { reply(200, { text: await run(call.sessionId, parsed.value) }); }
       catch (error) { reply(409, { error: error instanceof Error ? error.message : String(error) }); }
     };
   }
@@ -1020,6 +1037,13 @@ export class ReviewHandBack {
       const parsed = validateTicketArguments(name, args);
       if (!parsed.ok) return failure('error' in parsed ? parsed.error : 'invalid arguments');
       try { return text(await handlers.runTicket(sessionId, name as TicketTool, parsed.value)); }
+      catch (error) { return failure(message(error)); }
+    }
+    if (name === TASK_SUBMIT_TOOL) {
+      if (!handlers.runTaskSubmit) return failure('This MCP server was started without its DSH session binding');
+      const parsed = validateTaskSubmitArguments(args);
+      if (!parsed.ok) return failure('error' in parsed ? parsed.error : 'invalid arguments');
+      try { return text(await handlers.runTaskSubmit(sessionId, parsed.value)); }
       catch (error) { return failure(message(error)); }
     }
     if (HANDOFF_TOOLS.some(spec => spec.name === name)) {

@@ -120,6 +120,20 @@ export const todoWakePolicyProperty: CoordinatorProperty = {
   },
 };
 
+const todoCompletionPolicyProperty: CoordinatorProperty = {
+  type: 'object', description: '分层收尾策略补丁（默认继承角色/派单/步骤默认值）。', additionalProperties: false,
+  properties: {
+    onBackgroundPending: { type: 'string', description: '后台任务未完成时的策略。', enum: ['keep_running', 'wait_then_nudge', 'fail'] },
+    backgroundIdleTimeoutMs: { type: 'integer', description: '后台等待超时轻推阈值毫秒。', minimum: 30000, maximum: 86400000 },
+    onMissingSubmit: { type: 'string', description: '未显式交卷时的策略。', enum: ['nudge_then_block', 'nudge_then_accept', 'nudge_then_fail', 'accept', 'fail'] },
+    missingSubmitMaxNudges: { type: 'integer', description: '缺交卷最大轻推次数。', minimum: 0, maximum: 5 },
+    onProviderError: { type: 'string', description: '模型错误横幅时的策略。', enum: ['fallback_model', 'retry', 'fail', 'block'] },
+    providerErrorMaxRetries: { type: 'integer', description: '模型错误最大重试次数。', minimum: 0, maximum: 3 },
+    onEmptyTurn: { type: 'string', description: '空轮次/截断时的策略。', enum: ['nudge_then_fail', 'retry', 'fail'] },
+    emptyTurnMaxNudges: { type: 'integer', description: '空轮次最大轻推次数。', minimum: 0, maximum: 3 },
+  },
+};
+
 export const todoItemProperty: CoordinatorProperty = {
   type: 'object', description: '一项动态 Todo；非删除项必须提供明确 goal（≥8 字符，禁止占位词）。', additionalProperties: false,
   properties: {
@@ -127,7 +141,8 @@ export const todoItemProperty: CoordinatorProperty = {
     caseId: todoStr('可选 Case 分组。', 512), dependsOn: todoIdsArray('会话层依赖。'),
     waveId: todoStr('可选波次 ID。', 512), replacesTodoId: todoStr('被替代 Todo；落盘保留历史。', 512),
     advancePolicy: { type: 'string', description: '仅横向派单与整单终验；不控制纵向释放。', enum: ['coordinator', 'auto_advance', 'person'] },
-    submitMode: { type: 'string', description: '原生交卷模式。', enum: ['turn_end', 'ticket_submit'] },
+    submitMode: { type: 'string', description: '原生交卷模式。', enum: ['turn_end', 'explicit_submit', 'ticket_submit'] },
+    completionPolicy: todoCompletionPolicyProperty,
     gates: todoGatesProperty, acceptance: todoAcceptanceProperty, wakePolicy: todoWakePolicyProperty,
     atomicTaskId: todoStr('Stage-1 原子任务包 ID。', 128),
     order: { type: 'integer', description: '排序值。', minimum: 0, maximum: 1000000 },

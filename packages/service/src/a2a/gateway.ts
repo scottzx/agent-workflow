@@ -27,6 +27,16 @@ import { messageCorrelationSchema, normalizeCorrelation, SESSION_DELIVERY_MODES,
 import { artifactLinks, attemptFailureNoticeResult, buildAttemptFailureContext, formatNotice, formatNoticeSummary, formatProcessRequestNotice, formatProcessRequestSummary, formatSubscriberNotice, formatSubscriberNoticeSummary, formatTodoSnapshotBlock, type RemoteAgentNotice, type SubscriberNotice } from './notices.js';
 import { generateResultBrief } from '../execution/result-brief.js';
 import { detectStandaloneProviderErrorText } from '../execution/turn-anomaly.js';
+import {
+  classifyTurnCompletionAttribution,
+  completionPolicyPatchSchema,
+  decideCompletionAction,
+  resolveCompletionPolicy,
+  type CompletionPolicyPatch,
+} from '../execution/completion-policy.js';
+import { explicitSubmitPayloadSchema } from '../execution/explicit-submit.js';
+import { roleSkillProfileSchema } from '../roles/skills.js';
+import type { StepSubmitMode } from '../execution/step-orchestration.js';
 import { materializeSubscription, notificationListSchema, notificationSubscribeSchema, notificationSubscriptionSchema, notificationUnsubscribeSchema, notifySubscriptionInputSchema, subscriberMessageId, subscriberTargetKey, type NotificationSubscription, type NotifySubscriptionInput } from './notifications.js';
 import { a2aModelCatalogSchema } from './model-catalog.js';
 import {
@@ -43,7 +53,7 @@ import {
 import { a2aPreflightInputSchema, a2aPreflightRequirementsSchema, a2aPreflightReportSchema, validateReadOnlyPaths } from './preflight.js';
 import { a2aResultContractSchema, type A2AResultContract, type A2AResultMetadata } from './result-metadata.js';
 import { ARTIFACT_CONTENT_LIMIT } from './artifact-content.js';
-import { deliveryInstructions, deliveryModeSchema, resolveDefaultJobDirectory, snapshotInstructions, spaceInstructions, type DeliveryMode } from './job-directory.js';
+import { deliveryInstructions, deliveryModeSchema, resolveDefaultJobDirectory, snapshotInstructions, spaceInstructions, submitModeInstructions, type DeliveryMode } from './job-directory.js';
 import { WORKBENCH_UI_PATH, WorkbenchUi } from './workbench-ui.js';
 import { notifyDesktop } from './desktop-notify.js';
 import { noticeErrorSummary, readableErrorDigest, safeErrorCode, safeErrorSummary, safeErrorText, type SafeErrorSummary } from '../safe-error-summary.js';
@@ -874,6 +884,27 @@ async function takeReadOnlyPathsInput(input: Record<string, unknown>): Promise<{
   const readOnlyPaths = await validateReadOnlyPaths(input.readOnlyPaths);
   const { readOnlyPaths: _paths, ...rest } = input;
   return { rest, readOnlyPaths };
+}
+
+/**
+ * Strip optional `submitMode` and `completionPolicy` control fields from `input.input` before
+ * `ledger.prepare` so invalid values fail closed with zero orphan attempts and unknown keys never
+ * travel to execution hosts.
+ */
+function takeCompletionControlInput(input: Record<string, unknown>): {
+  rest: Record<string, unknown>;
+  submitMode?: StepSubmitMode;
+  completionPolicy?: CompletionPolicyPatch;
+} {
+  if (input.submitMode === undefined && input.completionPolicy === undefined) return { rest: input };
+  const { submitMode: rawMode, completionPolicy: rawPolicy, ...rest } = input;
+  const submitMode = rawMode === undefined
+    ? undefined
+    : z.enum(['turn_end', 'explicit_submit', 'ticket_submit']).parse(rawMode);
+  const completionPolicy = rawPolicy === undefined
+    ? undefined
+    : completionPolicyPatchSchema.parse(rawPolicy);
+  return { rest, ...(submitMode ? { submitMode } : {}), ...(completionPolicy ? { completionPolicy } : {}) };
 }
 
 /**
@@ -4326,6 +4357,8 @@ export class RemoteAgentGateway {
     // entry leaves zero orphan attempts. The list is re-applied as host preflight metadata below.
     const readOnlyPathsInput = await takeReadOnlyPathsInput(input.input);
     input = { ...input, input: readOnlyPathsInput.rest };
+    const completionControl = takeCompletionControlInput(input.input);
+    input = { ...input, input: completionControl.rest };
     const inheritedAtomicTask = options.inheritedAtomicTask;
     if (inheritedAtomicTask !== undefined && !options.jobId) {
       throw new Error('inheritedAtomicTask is an internal continuation channel and requires an existing jobId');
@@ -5052,8 +5085,20 @@ export class RemoteAgentGateway {
       }
       // Case creation belongs to the same ledger transaction as Job/Attempt preparation. A late parent-ref
       // or workflow validation failure therefore rolls back the Case too, leaving zero orphan records.
+      const roleIdForDefaults = (typeof input.input.roleId === 'string' && input.input.roleId.trim())
+        ? input.input.roleId.trim()
+        : (resolved.target.binding.loadRole ? resolved.target.binding.roleId : undefined);
+      const roleCompletionDefaults = !options.jobId ? this.readRoleCompletionDefaults(roleIdForDefaults, resolved.cwd) : undefined;
+      const effectiveSubmitMode = !options.jobId
+        ? (completionControl.submitMode ?? roleCompletionDefaults?.defaultSubmitMode)
+        : continuingJob?.submitMode;
+      const mergedCompletionPolicy = !options.jobId && (roleCompletionDefaults?.completionPolicy || completionControl.completionPolicy)
+        ? { ...(roleCompletionDefaults?.completionPolicy ?? {}), ...(completionControl.completionPolicy ?? {}) }
+        : undefined;
       prepared = this.ledger.prepare({ ...input, input: { ...input.input, ...projectionDigestFields, ...dispatchLedgerFields,
         ...(createdIsolation ? { isolationToken: createdIsolation.token } : {}) },
+      ...(!options.jobId && effectiveSubmitMode ? { submitMode: effectiveSubmitMode } : {}),
+      ...(!options.jobId && mergedCompletionPolicy ? { completionPolicy: mergedCompletionPolicy } : {}),
       ...(input.caseGoal !== undefined ? { autoCase: { goal: input.caseGoal, ...(input.caseId ? { caseId: input.caseId } : {}) } } : {}),
       ...(stepPlan ? { stepDefinitions: stepPlan.definitions, stepWorkflow: stepPlan.workflow, stepRuntime: stepPlan.runtime, sessions: stepPlan.sessions,
       stepId: stepPlan.workflow.steps[0]!.id, sessionRole: 'executor' as const, stepAttemptIndex: 1, ...(workflowRef ? { workflowRef } : {}) } : {}),
@@ -5322,6 +5367,7 @@ export class RemoteAgentGateway {
             + deliveryInstructions(hop.mode, hop.artifacts?.directory, hop.artifacts?.manifest ?? hop.resultContract?.artifactManifestPath)
             + spaceInstructions({ originSessionId: input.originSessionId, jobId: job.jobId, attemptId: attempt.attemptId, caseId: job.caseId,
               artifactSpace: hop.requirements?.artifactSpace, rolePublication: hop.requirements?.rolePublication, deliveryMode: hop.mode, hasTicket })
+            + submitModeInstructions(job.submitMode)
             + snapshotInstructions(input.input?.handoffSnapshot)
             + atomicPromptSection
             + readOnlyConstraint }] },
@@ -6793,6 +6839,8 @@ export class RemoteAgentGateway {
     return { executionStatus, providerState: state,
       resultSummary, artifactLinks: links,
       resultArtifacts: metadata?.artifacts ?? [], ...(metadata?.recordPath ? { structuredResultRef: metadata.recordPath } : {}),
+      ...(metadata?.backgroundTasksPending ? { backgroundTasksPending: true } : {}),
+      ...(metadata?.failureReason ? { failureReason: metadata.failureReason } : {}),
       ...(metrics && Object.keys(metrics).length > 0 ? { metrics } : {}),
       ...(backendSessionId ? { backendSessionId } : {}),
       ...(allowManualRecovery ? { allowManualRecovery: true } : {}),
@@ -6830,9 +6878,18 @@ export class RemoteAgentGateway {
     /** A newly persisted, owner-bound notice that must be queued on the main path, not left to `reconcile()`. */
     let immediateDelivery: { notice: RemoteAgentNotice; deliveryId: string } | undefined;
     let observed: LedgerObservation | undefined;
+    let effectiveState = state;
+    let suppressNotice = false;
+    let deferredContinue: { prompt: string; clientRequestId: string } | undefined;
     if (job.attemptId) {
       observed = { ...this.resultObservation(task), stale: false, ...(job.routing ? { routing: job.routing } : {}),
         ...(job.sessionId ? { backendSessionId: job.sessionId } : {}) };
+      if (!stepIncomplete && job.ledgerJobId && (state === 'TASK_STATE_COMPLETED' || state === 'TASK_STATE_FAILED')) {
+        const applied = this.applySingleRoundCompletionPolicy(job, task, observed, state);
+        if (applied.effectiveState) effectiveState = applied.effectiveState;
+        if (applied.suppressNotice) suppressNotice = true;
+        if (applied.deferredContinue) deferredContinue = applied.deferredContinue;
+      }
       if (this.ledger.getAttempt(job.attemptId).submissionStatus !== 'accepted') this.ledger.accept(job.attemptId,
         { provider: 'a2a', remote: job.remote, endpoint: job.remoteEndpoint, taskId: task.id, contextId: task.contextId, sessionId: job.sessionId ?? task.metadata?.['1agents']?.sessionId }, observed);
       else this.ledger.observe(job.attemptId, observed);
@@ -6841,10 +6898,10 @@ export class RemoteAgentGateway {
         this.safeReconcileCaseNodeForJob(job.originSessionId, job.ledgerJobId);
       }
     }
-    const effectiveState = observed?.executionStatus === 'failed' && state === 'TASK_STATE_COMPLETED'
-      ? 'TASK_STATE_FAILED'
-      : state;
-    if (!stepIncomplete) {
+    if (effectiveState === state && observed?.executionStatus === 'failed' && state === 'TASK_STATE_COMPLETED') {
+      effectiveState = 'TASK_STATE_FAILED';
+    }
+    if (!stepIncomplete && !suppressNotice) {
       const emitted = this.emitSingleRoundTerminalNotice(job, task, effectiveState, observed?.error);
       if (emitted.created) dirty = true;
       immediateDelivery = emitted.delivery;
@@ -6854,7 +6911,7 @@ export class RemoteAgentGateway {
         immediateDelivery = awaitingNotice;
       }
     }
-    if (job.attemptId && job.ledgerJobId) {
+    if (!suppressNotice && job.attemptId && job.ledgerJobId) {
       const attemptFailedDelivery = this.emitAttemptFailedNoticeIfNeeded(job, task, { enqueue: false });
       if (attemptFailedDelivery) {
         immediateDelivery = attemptFailedDelivery;
@@ -6883,7 +6940,18 @@ export class RemoteAgentGateway {
       } catch { /* the durable notice is already in state.notices; reconcile() backfills it */ }
       void this.sessions.reconcile().catch(() => {});
     }
-    if (oneShotShouldClose(job.lifecycle, state, this.taskAcknowledged(job, state))) this.releaseOneShot(job);
+    if (deferredContinue && job.ledgerJobId && !this.closed) {
+      void this.invoke('execution_continue', {
+        originSessionId: job.originSessionId,
+        jobId: job.ledgerJobId,
+        input: { prompt: deferredContinue.prompt },
+        clientRequestId: deferredContinue.clientRequestId,
+        initiatedBy: { kind: 'application', id: 'completion-policy' },
+      }).catch(error => {
+        console.error(`[a2a-gateway] completion-policy continue failed for job ${job.ledgerJobId}: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    }
+    if (oneShotShouldClose(job.lifecycle, effectiveState, this.taskAcknowledged(job, effectiveState))) this.releaseOneShot(job);
     try { this.notifyTaskSubscribers(job, task, effectiveState, observed?.error); } catch { /* subscriber fan-out must not block the owner */ }
   }
   /**
@@ -6900,6 +6968,174 @@ export class RemoteAgentGateway {
     return this.config.projectDiscovery?.readerExecutable;
   }
 
+  /** Optional Tier-1 defaults read from `<cwd>/.1agents/roles/<roleId>/profile.json`. Never throws. */
+  private readRoleCompletionDefaults(roleId: string | undefined, cwd: string | undefined): {
+    defaultSubmitMode?: StepSubmitMode;
+    completionPolicy?: CompletionPolicyPatch;
+  } | undefined {
+    if (!roleId || !cwd || !/^[a-z0-9][a-z0-9._-]{0,127}$/i.test(roleId) || roleId.includes('..')) return undefined;
+    try {
+      const cwdReal = realpathSync(path.resolve(cwd));
+      const profilePath = path.join(cwd, '.1agents', 'roles', roleId, 'profile.json');
+      const linkInfo = lstatSync(profilePath);
+      if (!linkInfo.isFile() || linkInfo.isSymbolicLink()) return undefined;
+      const profileReal = realpathSync(profilePath);
+      const rel = path.relative(cwdReal, profileReal);
+      if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return undefined;
+      const parsed = roleSkillProfileSchema.safeParse(JSON.parse(readFileSync(profileReal, 'utf8')));
+      if (!parsed.success) return undefined;
+      const { defaultSubmitMode, completionPolicy } = parsed.data;
+      if (!defaultSubmitMode && !completionPolicy) return undefined;
+      return {
+        ...(defaultSubmitMode ? { defaultSubmitMode } : {}),
+        ...(completionPolicy ? { completionPolicy } : {}),
+      };
+    } catch { return undefined; }
+  }
+
+  /** Enforce layered `completionPolicy` and `explicit_submit` on single-round terminal updates. */
+  private applySingleRoundCompletionPolicy(
+    job: Job,
+    task: Task,
+    observed: LedgerObservation,
+    state: string,
+  ): { effectiveState?: string; suppressNotice?: boolean; deferredContinue?: { prompt: string; clientRequestId: string } } {
+    if (!job.attemptId || !job.ledgerJobId) return {};
+    let ledgerJob: ReturnType<JobLedger['get']>;
+    let attempt: LedgerAttempt;
+    try {
+      ledgerJob = this.ledger.get(job.originSessionId, job.ledgerJobId);
+      attempt = this.ledger.getAttempt(job.attemptId);
+    } catch { return {}; }
+    // M2 re-entry guard: once this exact attempt has queued a nudge/retry continue, a re-entrant
+    // `update()` (including `execution_continue`'s own `this.refresh(previous)`) must never re-evaluate
+    // it into `block` or emit a premature notice before the new round runs.
+    if (attempt.completionPolicyDispatched) {
+      observed.executionStatus = 'input_required';
+      return { effectiveState: 'TASK_STATE_WORKING', suppressNotice: true };
+    }
+    const roleDefaults = this.readRoleCompletionDefaults(ledgerJob.roleId, job.cwd);
+    const hasExplicitPolicy = Boolean(roleDefaults?.completionPolicy || ledgerJob.completionPolicy);
+    const resolvedSubmitMode: StepSubmitMode = ledgerJob.submitMode ?? roleDefaults?.defaultSubmitMode ?? 'turn_end';
+    const meta = task.metadata?.['1agents'] as { result?: A2AResultMetadata } | undefined;
+    const backgroundTasksPending = meta?.result?.backgroundTasksPending === true;
+    const hasActiveChildJobs = this.ledger.hasActiveChildJobs(job.originSessionId, job.ledgerJobId);
+    const explicit = attempt.explicitSubmission;
+    const failureReason = observed.failureReason ?? meta?.result?.failureReason;
+    const emptyTurn = failureReason === 'empty-turn' || failureReason === 'missing-final-answer';
+    const truncated = failureReason === 'max-tokens';
+    const isFailure = observed.executionStatus === 'failed' || state === 'TASK_STATE_FAILED';
+    if (
+      explicit === undefined
+      && !backgroundTasksPending
+      && !hasActiveChildJobs
+      && resolvedSubmitMode !== 'explicit_submit'
+      && !((isFailure || emptyTurn || truncated) && hasExplicitPolicy)
+    ) {
+      return {};
+    }
+    const policy = resolveCompletionPolicy(roleDefaults?.completionPolicy, ledgerJob.completionPolicy);
+    const attribution = classifyTurnCompletionAttribution({
+      submitMode: resolvedSubmitMode,
+      explicitStatus: explicit?.status,
+      hasProviderError: isFailure && !emptyTurn && !truncated,
+      backgroundTasksPending,
+      hasActiveChildJobs,
+      emptyTurn,
+      truncated,
+    });
+    const elapsedSinceBackgroundWaitMs = attempt.backgroundWaitSince
+      ? Math.max(0, this.now() - Date.parse(attempt.backgroundWaitSince))
+      : 0;
+    const nudgesUsed = ledgerJob.attempts.reduce((max, item) => Math.max(max, item.completionPolicyNudges ?? 0), 0);
+    const retriesUsed = ledgerJob.attempts.reduce((max, item) => Math.max(max, item.completionPolicyRetries ?? 0), 0);
+    const decision = decideCompletionAction({
+      attribution,
+      policy,
+      nudgesUsed,
+      retriesUsed,
+      // Model fallback runs at the dispatch boundary (`routing.ts`); post-turn fallback_model degrades safely to fail.
+      hasFallbackRoute: false,
+      elapsedSinceBackgroundWaitMs,
+      explicitSummary: explicit?.summary,
+      errorDetail: observed.error?.message,
+      submitMode: resolvedSubmitMode,
+    });
+    if (decision.kind === 'keep_working') {
+      this.ledger.recordCompletionPolicyState(job.attemptId, {
+        completionAttribution: attribution,
+        ...(attempt.backgroundWaitSince ? {} : { backgroundWaitSince: new Date(this.now()).toISOString() }),
+      });
+      observed.executionStatus = 'working';
+      return { effectiveState: 'TASK_STATE_WORKING', suppressNotice: true };
+    }
+    if (decision.kind === 'nudge') {
+      this.ledger.recordCompletionPolicyState(job.attemptId, {
+        completionAttribution: attribution,
+        completionPolicyNudges: decision.nextNudgeCount,
+        completionPolicyDispatched: 'nudge',
+      });
+      // `input_required` lets `execution_continue` advance past `job.inFlightAttemptIds` cleanly.
+      observed.executionStatus = 'input_required';
+      return {
+        effectiveState: 'TASK_STATE_WORKING',
+        suppressNotice: true,
+        deferredContinue: {
+          prompt: decision.prompt,
+          clientRequestId: `completion-nudge:${job.attemptId}:${decision.nextNudgeCount}`,
+        },
+      };
+    }
+    if (decision.kind === 'retry') {
+      this.ledger.recordCompletionPolicyState(job.attemptId, {
+        completionAttribution: attribution,
+        completionPolicyRetries: decision.nextRetryCount,
+        completionPolicyDispatched: 'retry',
+      });
+      observed.executionStatus = 'input_required';
+      return {
+        effectiveState: 'TASK_STATE_WORKING',
+        suppressNotice: true,
+        deferredContinue: {
+          prompt: '上一轮异常结束，请继续完成任务并输出明确结果（如启用显式交卷请调用 task_submit）。',
+          clientRequestId: `completion-retry:${job.attemptId}:${decision.nextRetryCount}`,
+        },
+      };
+    }
+    if (decision.kind === 'block') {
+      this.ledger.recordCompletionPolicyState(job.attemptId, { completionAttribution: attribution });
+      observed.executionStatus = 'input_required';
+      observed.resultSummary = decision.detail;
+      return { effectiveState: 'TASK_STATE_INPUT_REQUIRED' };
+    }
+    if (decision.kind === 'fail' || decision.kind === 'fallback_model') {
+      this.ledger.recordCompletionPolicyState(job.attemptId, { completionAttribution: attribution });
+      observed.executionStatus = 'failed';
+      const detail = decision.kind === 'fail' ? decision.detail : (observed.error?.message ?? 'Provider execution failed.');
+      if (!observed.error) {
+        observed.error = safeErrorSummary({
+          category: 'unknown',
+          code: 'ACP_TURN_FAILED',
+          retryable: false,
+          outcomeUnknown: false,
+          origin: 'a2a',
+          message: detail,
+        });
+      }
+      observed.resultSummary = detail;
+      return { effectiveState: 'TASK_STATE_FAILED' };
+    }
+    this.ledger.recordCompletionPolicyState(job.attemptId, { completionAttribution: attribution });
+    // M4: an explicit completed submission outranks standalone-banner heuristics on `TASK_STATE_COMPLETED`.
+    if (attribution === 'explicit_completed' || decision.source === 'explicit_submit') {
+      observed.executionStatus = 'completed';
+      delete observed.error;
+      if (explicit?.summary) observed.resultSummary = explicit.summary;
+      return { effectiveState: 'TASK_STATE_COMPLETED' };
+    }
+    return {};
+  }
+
   /** Write-once `resultBrief` on a terminal ledger attempt (best-effort; never blocks task completion). */
   private freezeResultBriefForAttempt(job: Job, observation: ReturnType<RemoteAgentGateway['resultObservation']>): string | undefined {
     if (!job.attemptId || !job.ledgerJobId) return undefined;
@@ -6909,9 +7145,20 @@ export class RemoteAgentGateway {
     if (attempt.result?.resultBrief) return attempt.result.resultBrief;
     if (attempt.submissionStatus !== 'accepted') return undefined;
     if (!ledgerTerminalStatuses.has(attempt.executionStatus)) return undefined;
+    let explicitSummary = attempt.explicitSubmission?.status === 'completed'
+      ? attempt.explicitSubmission.summary
+      : undefined;
+    if (!explicitSummary) {
+      try {
+        const ticket = this.ledger.ticket(job.originSessionId, job.ledgerJobId);
+        const ticketSummary = ticket.submissions?.at(-1)?.summary;
+        if (ticketSummary?.trim()) explicitSummary = ticketSummary.trim();
+      } catch { /* no ticket on this job */ }
+    }
     const { resultBrief, meta } = generateResultBrief({
       cwd: job.cwd,
       executionStatus: attempt.executionStatus,
+      ...(explicitSummary ? { explicitSummary } : {}),
       resultSummary: observation.resultSummary,
       sessionId: job.sessionId ?? (typeof observation.backendSessionId === 'string' ? observation.backendSessionId : undefined),
       resultArtifacts: observation.resultArtifacts,
@@ -7709,6 +7956,51 @@ export class RemoteAgentGateway {
         }
         // Silent-emission safety net: warn once when a passed step flow has no notice after the threshold.
         this.reconcileStepNoticeMissing();
+      }, phaseTimeoutMs);
+      await this.runReconcilePhase('checkBackgroundWaitNudges', async () => {
+        const snapshot = this.ledger.readonlyState();
+        for (const ledgerJob of Object.values(snapshot.jobs)) {
+          if (this.closed || ledgerTerminalStatuses.has(ledgerJob.executionStatus)) continue;
+          const attempt = snapshot.attempts[ledgerJob.currentAttemptId];
+          if (!attempt?.backgroundWaitSince || (attempt.completionPolicyNudges ?? 0) >= 1) continue;
+          const step = ledgerJob.steps?.find(item => item.status === 'running');
+          const roleDefaults = this.readRoleCompletionDefaults(ledgerJob.roleId, ledgerJob.stepRuntime?.cwd);
+          const policy = resolveCompletionPolicy(
+            roleDefaults?.completionPolicy,
+            ledgerJob.stepWorkflow?.completionPolicy,
+            ledgerJob.completionPolicy,
+            step?.completionPolicy,
+          );
+          if (policy.onBackgroundPending !== 'wait_then_nudge') continue;
+          const elapsed = this.now() - Date.parse(attempt.backgroundWaitSince);
+          if (elapsed < policy.backgroundIdleTimeoutMs) continue;
+          const decision = decideCompletionAction({
+            attribution: 'background_pending',
+            policy,
+            nudgesUsed: attempt.completionPolicyNudges ?? 0,
+            elapsedSinceBackgroundWaitMs: elapsed,
+          });
+          if (decision.kind !== 'nudge') continue;
+          this.ledger.recordCompletionPolicyState(attempt.attemptId, {
+            completionPolicyNudges: decision.nextNudgeCount,
+            completionAttribution: 'background_pending',
+          });
+          if (step && ledgerJob.steps?.length) {
+            this.ledger.recordStepRework(ledgerJob.originSessionId, ledgerJob.jobId, step.stepId, {
+              note: decision.prompt,
+              role: 'executor',
+              limit: 3,
+            });
+          } else {
+            await this.invoke('execution_continue', {
+              originSessionId: ledgerJob.originSessionId,
+              jobId: ledgerJob.jobId,
+              input: { prompt: decision.prompt },
+              clientRequestId: `bg-wait-nudge:${attempt.attemptId}:${decision.nextNudgeCount}`,
+              initiatedBy: { kind: 'application', id: 'completion-policy' },
+            }).catch(() => { /* best-effort background idle nudge */ });
+          }
+        }
       }, phaseTimeoutMs);
       await this.runReconcilePhase('reconcileCaseNodes', () => this.reconcileCaseNodesForTerminalJobs(), phaseTimeoutMs);
       await this.runReconcilePhase('reconcileCancellations', async () => {
@@ -9215,6 +9507,26 @@ export class RemoteAgentGateway {
         });
       }
       return result;
+    }
+    if (method === 'execution_result_submit') {
+      const input = explicitSubmitPayloadSchema.parse(params);
+      const current = input.via === 'cli' ? this.ledger.currentAttempt(input.jobId) : undefined;
+      const attemptId = current?.attemptId ?? input.attemptId!;
+      const sessionId = current ? current.sessionId : input.sessionId;
+      const origin = this.ledger.executorOrigin(input.jobId, attemptId, sessionId ?? '');
+      const recorded = this.ledger.recordExplicitSubmit(
+        origin,
+        input.jobId,
+        { attemptId, ...(sessionId !== undefined ? { sessionId } : {}), ...(input.via ? { via: input.via } : {}) },
+        {
+          summary: input.summary,
+          status: input.status,
+          ...(input.artifacts ? { artifacts: input.artifacts } : {}),
+          ...(input.clientRequestId ? { clientRequestId: input.clientRequestId } : {}),
+        },
+      );
+      this.flush();
+      return recorded;
     }
     if (method === 'ticket_proposal_decide') {
       const input = ticketProposalDecideSchema.parse(params);
@@ -10772,6 +11084,8 @@ export class RemoteAgentGateway {
       runAtomicTaskGate: async input => runAtomicTaskScriptGate({
         frozenSpec: input.frozenSpec, cwd: input.cwd ?? '', executionStatus: 'completed',
       }),
+      hasActiveChildJobs: (origin, jobId) => this.ledger.hasActiveChildJobs(origin, jobId),
+      resolveRoleCompletionDefaults: (roleId, cwd) => this.readRoleCompletionDefaults(roleId, cwd),
       flush: () => { this.flush(); },
     };
   }
@@ -11046,8 +11360,13 @@ export class RemoteAgentGateway {
         ...(routingRecord ? { routing: routingRecord } : {}) });
       const initialState = taskStateOf(task);
       if (failedStates.has(initialState)) {
+        const resultMeta = (task.metadata?.['1agents'] as { result?: A2AResultMetadata } | undefined)?.result;
+        const failureReason = resultMeta?.failureReason;
+        const emptyTurn = failureReason === 'empty-turn' || failureReason === 'missing-final-answer';
+        const truncated = failureReason === 'max-tokens';
         return { status: 'failed', error: resultText(task) || `remote ${input.role} turn ${initialState}`,
-          ...(meta.sessionId ? { sessionId: meta.sessionId } : {}), backendRunRef };
+          ...(meta.sessionId ? { sessionId: meta.sessionId } : {}), backendRunRef,
+          ...(emptyTurn ? { emptyTurn: true } : {}), ...(truncated ? { truncated: true } : {}) };
       }
       if (terminal.has(initialState)) {
         const observed = this.resultObservation(task);
@@ -11061,8 +11380,15 @@ export class RemoteAgentGateway {
         }
         // Keep 100% compatibility with an immediate-completion mock: consume the finished task in place.
         const artifacts = this.stepTurnArtifacts(task);
-        return { status: 'completed', ...(meta.sessionId ? { sessionId: meta.sessionId } : {}), backendRunRef,
-          outputText: resultText(task), ...(artifacts.length ? { artifacts } : {}) };
+        const resultMeta = (task.metadata?.['1agents'] as { result?: A2AResultMetadata } | undefined)?.result;
+        return {
+          status: 'completed',
+          ...(meta.sessionId ? { sessionId: meta.sessionId } : {}),
+          backendRunRef,
+          outputText: resultText(task),
+          ...(artifacts.length ? { artifacts } : {}),
+          ...(resultMeta?.backgroundTasksPending ? { backgroundTasksPending: true } : {}),
+        };
       }
       // SUBMITTED / WORKING / INPUT_REQUIRED: return immediately. `reconcile()` observes with backoff, survives
       // a gateway restart and mid-turn process approvals, then resumes the funnel once the turn is terminal.

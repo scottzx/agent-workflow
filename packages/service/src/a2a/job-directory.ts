@@ -73,6 +73,15 @@ export function spaceInstructions(input: {
   return `\n\n---\n[空间]\n${lines.join('\n')}`;
 }
 
+/** Prompt suffix explaining `explicit_submit` when enabled for a single-round or direct dispatch. */
+export function submitModeInstructions(mode: 'turn_end' | 'explicit_submit' | 'ticket_submit' | undefined): string {
+  if (mode !== 'explicit_submit') return '';
+  return '\n\n---\n[显式交卷约定] 本任务启用 `explicit_submit` 模式：结束本轮前必须调用 `task_submit`。\n'
+    + '- 任务已完成：传 `summary`（简短交付摘要，将作为通知最高优先级摘要）与 `status="completed"`；\n'
+    + '- 仍在等待后台命令/子任务：传 `summary` 与 `status="waiting"`（不会误判为完成或失败）；\n'
+    + '- 受阻需人工/主会话介入：传 `summary` 与 `status="blocked"`。';
+}
+
 /**
  * The frozen bytes of an accepted handoff. The next task reads these files, not the source task's directory:
  * the source may run another round later, and that must not change what this handoff delivered.

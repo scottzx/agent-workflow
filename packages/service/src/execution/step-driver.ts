@@ -37,6 +37,13 @@ import { stepWorkflowSchema, type StepWorkflow } from '../rsi/engine.js';
 import { formatScriptGateBounceFeedback } from '../rsi/cr-two-turn.js';
 import { atomicTaskIdOfScriptCheck } from './async-todo.js';
 import type { AtomicTaskFreeze, AtomicTaskReceipt } from './atomic-task.js';
+import {
+  classifyTurnCompletionAttribution,
+  decideCompletionAction,
+  resolveCompletionPolicy,
+  type CompletionPolicyPatch,
+} from './completion-policy.js';
+import type { StepSubmitMode } from './step-orchestration.js';
 
 // -------------------------------------------------------------------------------------------------
 // Adapter contract
@@ -68,6 +75,9 @@ export interface StepRoleTurnResult {
   candidateRevision?: string;
   candidateDigest?: string;
   artifacts?: FrozenStepArtifact[];
+  backgroundTasksPending?: boolean;
+  emptyTurn?: boolean;
+  truncated?: boolean;
 }
 
 export interface ScriptCheckRunnerResult {
@@ -123,6 +133,10 @@ export interface StepDriverAdapter {
    * dispatches atomic tasks; the step funnel then fails closed instead of trusting anything else.
    */
   runAtomicTaskGate?(input: StepAtomicTaskGateInput): Promise<AtomicTaskReceipt>;
+  /** True when any non-terminal child job names `jobId` as its parent. */
+  hasActiveChildJobs?(originSessionId: string, jobId: string): boolean;
+  /** Optional Tier-1 defaults read from the role package's `profile.json`. */
+  resolveRoleCompletionDefaults?(roleId: string, cwd?: string): { defaultSubmitMode?: StepSubmitMode; completionPolicy?: CompletionPolicyPatch } | undefined;
   /** Flush durable decisions (approve / recover / rollback) to disk before control returns. */
   flush?(): void | Promise<void>;
 }
@@ -298,7 +312,11 @@ export function buildStepDispatchPrompt(input: StepDispatchPromptInput): string 
         + '对意见用 ticket_mark（done/disputed + 说明）清理 pendingItems / unsettledMust；全部完成后 ticket_submit。'
         + '可选：clientRequestId（幂等键，绑定当前 ticket.round）、guidanceMessageId（用户指导弱关联，不做强校验）、forceResubmit（同 digest 仍新建 revision）；'
         + 'questions 等自由陈述仅在 RPC 层可选携带，不校验 id 集合。'
-      : 'turn_end：完成本步后结束本轮，由网关启动门禁。',
+      : (input.step.submitMode ?? 'turn_end') === 'explicit_submit'
+        ? 'explicit_submit：结束本轮前必须调用 `task_submit`（无需任务单）。'
+          + '已完成传 summary（简短交付摘要，将作为通知最高优先级摘要）与 status="completed"；'
+          + '等待后台任务/子任务传 status="waiting"；受阻需介入传 status="blocked"。'
+        : 'turn_end：完成本步后结束本轮，由网关启动门禁。',
     '',
     '【可用的前序冻结产物】',
     renderArtifacts(input.injectedArtifacts ?? []),
@@ -840,17 +858,23 @@ function turnResultFromAttempt(job: LedgerJobView, attempt: LedgerAttempt): Step
       ...(attempt.result?.resultSummary !== undefined ? { outputText: attempt.result.resultSummary } : {}),
       ...(attempt.result?.resultRevision ? { candidateRevision: attempt.result.resultRevision } : {}),
       ...(attempt.result?.resultDigest ? { candidateDigest: attempt.result.resultDigest } : {}),
+      ...(attempt.result?.backgroundTasksPending ? { backgroundTasksPending: true } : {}),
       ...(receipts.length ? { artifacts: receipts } : {}),
     };
   }
   // failed | canceled | rejected: fail closed. A session-ish error is a lost session; anything else is a hard
   // failure. Either way the step blocks — an async failure is never retried in an endless dispatch loop.
+  const failureReason = attempt.result?.failureReason;
+  const emptyTurn = failureReason === 'empty-turn' || failureReason === 'missing-final-answer';
+  const truncated = failureReason === 'max-tokens';
   const message = attempt.error?.message || attempt.result?.resultSummary || attempt.diagnostic
     || `remote ${attempt.sessionRole ?? 'companion'} turn ${attempt.executionStatus}`;
   if (/session|context|not found|lost|closed|expired/i.test(message)) {
-    return { status: 'session_lost', error: message, ...(sessionId ? { sessionId } : {}), ...(backendRunRef ? { backendRunRef } : {}) };
+    return { status: 'session_lost', error: message, ...(sessionId ? { sessionId } : {}), ...(backendRunRef ? { backendRunRef } : {}),
+      ...(emptyTurn ? { emptyTurn: true } : {}), ...(truncated ? { truncated: true } : {}) };
   }
-  return { status: 'failed', error: message, ...(sessionId ? { sessionId } : {}), ...(backendRunRef ? { backendRunRef } : {}) };
+  return { status: 'failed', error: message, ...(sessionId ? { sessionId } : {}), ...(backendRunRef ? { backendRunRef } : {}),
+    ...(emptyTurn ? { emptyTurn: true } : {}), ...(truncated ? { truncated: true } : {}) };
 }
 
 export function artifactsDigest(artifacts: readonly FrozenStepArtifact[] | undefined, fallback: string): string {
@@ -1093,28 +1117,156 @@ async function driveExecutorTurn(
     await adapter.flush?.();
     return;
   }
-  if (turn.status === 'failed') {
-    // An unrecoverable executor failure is fail-closed: block the step, never silently re-open.
-    ledger.transitionJobStep(origin, jobId, stepId, { type: 'session_lost', role: 'executor', detail: turn.error ?? 'executor turn failed' });
-    await adapter.flush?.();
-    return;
+  const roleDefaults = ctx.job.roleId ? adapter.resolveRoleCompletionDefaults?.(ctx.job.roleId, runtime.cwd) : undefined;
+  const hasExplicitPolicy = Boolean(
+    roleDefaults?.completionPolicy
+    || ctx.job.stepWorkflow?.completionPolicy
+    || ctx.job.completionPolicy
+    || step.completionPolicy,
+  );
+  const policy = resolveCompletionPolicy(
+    roleDefaults?.completionPolicy,
+    ctx.job.stepWorkflow?.completionPolicy,
+    ctx.job.completionPolicy,
+    step.completionPolicy,
+  );
+  const effectiveSubmitMode: StepSubmitMode = step.submitMode !== 'turn_end'
+    ? step.submitMode
+    : (ctx.job.submitMode ?? roleDefaults?.defaultSubmitMode ?? 'turn_end');
+  const explicit = existing?.explicitSubmission;
+  const hasActiveChildJobs = adapter.hasActiveChildJobs?.(origin, jobId) ?? ledger.hasActiveChildJobs(origin, jobId);
+  const backgroundTasksPending = turn.backgroundTasksPending === true;
+  const usePolicyEngine = Boolean(
+    explicit !== undefined
+    || backgroundTasksPending
+    || hasActiveChildJobs
+    || effectiveSubmitMode === 'explicit_submit'
+    || (effectiveSubmitMode === 'ticket_submit' && hasExplicitPolicy)
+    || (turn.status === 'failed' && hasExplicitPolicy)
+    || ((turn.emptyTurn || turn.truncated) && hasExplicitPolicy),
+  );
+  if (usePolicyEngine) {
+    const ticketReady = effectiveSubmitMode === 'ticket_submit'
+      ? ticketReadiness(ledger, origin, jobId, stepId).ready
+      : undefined;
+    const attribution = classifyTurnCompletionAttribution({
+      submitMode: effectiveSubmitMode,
+      explicitStatus: explicit?.status,
+      ticketReady,
+      hasProviderError: turn.status === 'failed' && !turn.emptyTurn && !turn.truncated,
+      backgroundTasksPending,
+      hasActiveChildJobs,
+      emptyTurn: turn.emptyTurn === true,
+      truncated: turn.truncated === true,
+    });
+    const elapsedSinceBackgroundWaitMs = existing?.backgroundWaitSince
+      ? Math.max(0, Date.parse(options.now ?? new Date().toISOString()) - Date.parse(existing.backgroundWaitSince))
+      : 0;
+    const stepAttempts = ctx.job.attempts.filter(a => a.stepId === stepId
+      && (rollbackGuard.rollbackSeq === 0 || (rollbackGuard.attemptSeqOf.get(a.attemptId) ?? Infinity) >= rollbackGuard.rollbackSeq));
+    const stepNudgesUsed = stepAttempts.reduce((max, a) => Math.max(max, a.completionPolicyNudges ?? 0), 0);
+    const stepRetriesUsed = stepAttempts.reduce((max, a) => Math.max(max, a.completionPolicyRetries ?? 0), 0);
+    const decision = decideCompletionAction({
+      attribution,
+      policy,
+      nudgesUsed: stepNudgesUsed,
+      retriesUsed: stepRetriesUsed,
+      // Model fallback runs at the dispatch boundary (`routing.ts`); post-turn fallback_model degrades safely to fail.
+      hasFallbackRoute: false,
+      elapsedSinceBackgroundWaitMs,
+      explicitSummary: explicit?.summary,
+      errorDetail: turn.error,
+      submitMode: effectiveSubmitMode,
+    });
+    if (decision.kind === 'keep_working') {
+      if (existing) {
+        ledger.recordCompletionPolicyState(existing.attemptId, {
+          completionAttribution: attribution,
+          ...(existing.backgroundWaitSince ? {} : { backgroundWaitSince: options.now ?? new Date().toISOString() }),
+        });
+      }
+      await adapter.flush?.();
+      return 'waiting';
+    }
+    if (decision.kind === 'nudge') {
+      if (existing) {
+        ledger.recordCompletionPolicyState(existing.attemptId, {
+          completionAttribution: attribution,
+          completionPolicyNudges: decision.nextNudgeCount,
+        });
+      }
+      const limit = Math.max(policy.missingSubmitMaxNudges, policy.emptyTurnMaxNudges, options.maxLocalRetries ?? 1) + 2;
+      ledger.recordStepRework(origin, jobId, stepId, { note: decision.prompt, role: 'executor', limit });
+      feedback.set(stepId, decision.prompt);
+      await adapter.flush?.();
+      return;
+    }
+    if (decision.kind === 'retry') {
+      if (existing) {
+        ledger.recordCompletionPolicyState(existing.attemptId, {
+          completionAttribution: attribution,
+          completionPolicyRetries: decision.nextRetryCount,
+        });
+      }
+      const note = '上一轮异常结束，请继续完成本步要求并提交结果。';
+      const limit = Math.max(policy.providerErrorMaxRetries, policy.emptyTurnMaxNudges, options.maxLocalRetries ?? 1) + 3;
+      ledger.recordStepRework(origin, jobId, stepId, { note, role: 'executor', limit });
+      feedback.set(stepId, note);
+      await adapter.flush?.();
+      return;
+    }
+    if (decision.kind === 'block') {
+      if (existing) ledger.recordCompletionPolicyState(existing.attemptId, { completionAttribution: attribution });
+      if (decision.reason === 'provider_error') {
+        ledger.transitionJobStep(origin, jobId, stepId, { type: 'session_lost', role: 'executor', detail: decision.detail });
+      } else {
+        ledger.transitionJobStep(origin, jobId, stepId, {
+          type: 'block',
+          reason: decision.reason === 'explicit_blocked' ? 'explicit_blocked' : 'missing_submit',
+          role: 'executor',
+          detail: decision.detail,
+        });
+      }
+      await adapter.flush?.();
+      return;
+    }
+    if (decision.kind === 'fail' || decision.kind === 'fallback_model') {
+      if (existing) ledger.recordCompletionPolicyState(existing.attemptId, { completionAttribution: attribution });
+      ledger.transitionJobStep(origin, jobId, stepId, {
+        type: 'session_lost',
+        role: 'executor',
+        detail: decision.kind === 'fail' ? decision.detail : (turn.error ?? 'executor turn failed'),
+      });
+      await adapter.flush?.();
+      return;
+    }
+    if (existing) {
+      ledger.recordCompletionPolicyState(existing.attemptId, { completionAttribution: attribution });
+    }
+  } else {
+    if (turn.status === 'failed') {
+      // An unrecoverable executor failure is fail-closed: block the step, never silently re-open.
+      ledger.transitionJobStep(origin, jobId, stepId, { type: 'session_lost', role: 'executor', detail: turn.error ?? 'executor turn failed' });
+      await adapter.flush?.();
+      return;
+    }
+    // ticket_submit: the executor must have submitted this step's ticket before the gate funnel opens.
+    if (effectiveSubmitMode === 'ticket_submit') {
+      const readiness = ticketReadiness(ledger, origin, jobId, stepId);
+      if (!readiness.ready) {
+        const note = `请先完成并提交本步任务单（${readiness.missing.join('；') || '尚未 ticket_submit'}），再用同一会话结束本轮。`;
+        ledger.recordStepRework(origin, jobId, stepId, { note, role: 'executor', ...(options.maxLocalRetries !== undefined ? { limit: options.maxLocalRetries } : {}) });
+        feedback.set(stepId, note);
+        await adapter.flush?.();
+        return;
+      }
+    }
   }
   ledger.updateCompanionSession(origin, jobId, 'executor', { status: 'active',
     ...(turn.sessionId ? { sessionId: turn.sessionId } : {}),
     ...(turn.backendRunRef ? { backendRunRef: turn.backendRunRef } : {}),
     ...(turn.usage ? { usage: turn.usage } : {}) });
-  // ticket_submit: the executor must have submitted this step's ticket before the gate funnel opens.
-  if (step.submitMode === 'ticket_submit') {
-    const readiness = ticketReadiness(ledger, origin, jobId, stepId);
-    if (!readiness.ready) {
-      const note = `请先完成并提交本步任务单（${readiness.missing.join('；') || '尚未 ticket_submit'}），再用同一会话结束本轮。`;
-      ledger.recordStepRework(origin, jobId, stepId, { note, role: 'executor', ...(options.maxLocalRetries !== undefined ? { limit: options.maxLocalRetries } : {}) });
-      feedback.set(stepId, note);
-      await adapter.flush?.();
-      return;
-    }
-  }
-  // turn_end (or a submitted ticket): capture the candidate and open the gate funnel.
+  // turn_end (or a submitted ticket / explicit submit): capture the candidate and open the gate funnel.
   ctx = resolveStepContext(ledger, origin, jobId, stepId);
   const revision = turn.candidateRevision ?? existing?.result?.resultRevision ?? ctx.step.resultRevision ?? `step-${stepId}-r${ctx.step.attemptCount}`;
   const priorArtifacts = ctx.step.frozenArtifacts;
@@ -1133,9 +1285,10 @@ async function driveExecutorTurn(
         || item.size !== priorArtifacts[index]?.size)
     ),
   );
+  const digestFallback = explicit?.summary ?? turn.outputText ?? turn.summary ?? revision;
   const digest = turn.candidateDigest ?? existing?.result?.resultDigest
-    ?? (artifactsChanged ? artifactsDigest(artifacts, turn.outputText ?? turn.summary ?? revision) : ctx.step.resultDigest)
-    ?? artifactsDigest(artifacts, turn.outputText ?? turn.summary ?? revision);
+    ?? (artifactsChanged ? artifactsDigest(artifacts, digestFallback) : ctx.step.resultDigest)
+    ?? artifactsDigest(artifacts, digestFallback);
   ledger.transitionJobStep(origin, jobId, stepId, { type: 'submit', resultRevision: revision, resultDigest: digest, ...(artifacts ? { frozenArtifacts: artifacts } : {}) });
   await adapter.flush?.();
 }
@@ -1145,6 +1298,7 @@ function reworkFeedback(step: StepRecord): string {
   if (step.gateReceipts.script?.note) parts.push(`脚本关口：${step.gateReceipts.script.note}`);
   if (step.gateReceipts.checklist?.note) parts.push(`Checklist 复审：${step.gateReceipts.checklist.note}`);
   if (step.gateReceipts.human?.note) parts.push(`人工意见：${step.gateReceipts.human.note}`);
+  if (step.reworkNote) parts.push(step.reworkNote);
   return parts.join('\n');
 }
 

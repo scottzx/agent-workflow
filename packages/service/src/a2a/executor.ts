@@ -516,7 +516,9 @@ export class A2ASessionExecutor implements AgentExecutor {
         // PR-T4: the DIRECT channel. A backend that measured its own turn returns the sample on the
         // result, so this build does not depend on the process-global hand-off slot at all — which is
         // what makes it survive a hot-reloaded host holding two module instances.
-        ...(result.usage ? { usage: result.usage } : {}) });
+        ...(result.usage ? { usage: result.usage } : {}),
+        ...(result.backgroundTasksPending ? { backgroundTasksPending: true } : {}),
+        ...(typeof result.failureReason === 'string' && Object.hasOwn(FAILURE_MESSAGES, result.failureReason) ? { failureReason: result.failureReason } : {}) });
       // The builder CONSUMES the host usage slot for this request. Keep the value it resolved so the
       // catch branch below can hand it back instead of losing a measurement the host already reported.
       hostUsage = resultMetadata.usage ?? hostUsage;
