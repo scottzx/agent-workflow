@@ -337,6 +337,17 @@ test('merged queue segments keep each public message id and reply expectation', 
   assert.match(merged, /请回复。/);
   assert.match(merged, /无需回复。/);
   assert.doesNotMatch(merged, /msg_reply_to_message_id|msg_thread_id|msg_from_session_id|msg_from_host|msg_expects_reply|时间:/);
+  // Real gateway messages already embed `msg_id:` and reply hints; merging must not print them twice.
+  const deduped = formatMergedBatchText([
+    { messageId: 'inline-1', fromSessionId: 'a', expectsReply: true, createdAt: '2026-12-06T00:00:00.000Z',
+      text: '[跨会话留言]\nmsg_id: inline-1\n请回复。\n---\nfirst' },
+    { messageId: 'inline-2', fromSessionId: 'b', replyToMessageId: 'inline-1', expectsReply: false, createdAt: '2026-12-06T00:00:01.000Z',
+      text: '[跨会话回复]\nmsg_id: inline-2\n无需回复。\n---\nsecond' },
+  ]);
+  assert.equal((deduped.match(/msg_id: inline-1/g) ?? []).length, 1);
+  assert.equal((deduped.match(/msg_id: inline-2/g) ?? []).length, 1);
+  assert.equal((deduped.match(/请回复。/g) ?? []).length, 1);
+  assert.equal((deduped.match(/无需回复。/g) ?? []).length, 1);
 });
 
 test('a message id extracted from a merged batch can be replied to through the gateway', async t => {

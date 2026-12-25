@@ -178,8 +178,9 @@ test('execution_get and the completion notice expose the ledger-frozen resultBri
   assert.equal(notice.attemptId, execution.attemptId);
   const rendered = formatNotice(notice);
   assert.ok(rendered.includes(execution.resultBrief));
-  assert.match(rendered, /execution_get/);
+  assert.equal(rendered.split(execution.resultBrief).length - 1, 1);
   assert.match(rendered, new RegExp(`jobId=${view.jobId}`));
+  assert.match(rendered, new RegExp(`noticeId=${notice.noticeId}`));
 });
 
 test('allowManualRecovery clears a frozen failure brief so a fresh completion brief can be frozen', () => {

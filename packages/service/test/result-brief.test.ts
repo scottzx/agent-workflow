@@ -8,6 +8,7 @@ import {
   collectTextArtifactPaths,
   generateResultBrief,
   resetSessionReaderVersionCache,
+  sanitizeNoticeBrief,
   semverAtLeast,
   summarizeCapable,
 } from '../src/execution/result-brief.js';
@@ -38,11 +39,15 @@ test('boundedSentenceSummary respects 500 chars and sentence boundary', () => {
   assert.ok(clipped.endsWith('…'));
 });
 
-test('collectTextArtifactPaths orders and dedupes text artifacts', () => {
+test('collectTextArtifactPaths orders and dedupes text artifacts and skips raw web/code sources', () => {
   const paths = collectTextArtifactPaths({
     resultArtifacts: [
       { path: 'out/summary.md', mediaType: 'text/markdown' },
       { path: 'out/summary.md' },
+      { path: 'out/deck.html', mediaType: 'text/html' },
+      { path: 'out/report.css', mediaType: 'text/css' },
+      { path: 'out/app.js', mediaType: 'text/javascript' },
+      { path: 'out/icon.svg', mediaType: 'image/svg+xml' },
       { path: 'out/binary.bin', mediaType: 'application/octet-stream' },
       { path: 'notes.txt' },
     ],
@@ -51,22 +56,53 @@ test('collectTextArtifactPaths orders and dedupes text artifacts', () => {
   assert.deepEqual(paths, ['out/summary.md', 'notes.txt', 'reports/final.json']);
 });
 
-test('formatNotice prefers resultBrief and exposes fixed ids plus execution_get pointer', () => {
+test('sanitizeNoticeBrief summarizes HTML, fenced code, and large JSON without leaking source into completed notices', () => {
+  const html = '<!doctype html>\n<html lang="zh-CN"><head><title>代差</title><style>:root{--paper:#F3EFE6}</style></head><body>hi</body></html>';
+  assert.equal(
+    sanitizeNoticeBrief(html, { executionStatus: 'completed' }),
+    '已生成 HTML 文档《代差》（正文为源码，请按 jobId 查详情）。',
+  );
+  assert.ok(!sanitizeNoticeBrief(html, { executionStatus: 'completed' }).includes('--paper'));
+  assert.equal(
+    sanitizeNoticeBrief('<div>no title</div>', { executionStatus: 'completed' }),
+    '已生成 HTML 文档（正文为源码，请按 jobId 查详情）。',
+  );
+  assert.equal(
+    sanitizeNoticeBrief('```ts\nexport const x = 1;\n```', { executionStatus: 'completed', artifactPaths: ['src/a.ts'] }),
+    '已输出代码内容（产物：src/a.ts；请按 jobId 查详情）。',
+  );
+  assert.equal(
+    sanitizeNoticeBrief('```markdown\n已完成全部核验。\n```', { executionStatus: 'completed' }),
+    '已完成全部核验。',
+  );
+  const bigJson = JSON.stringify({ status: 'ok', payload: 'x'.repeat(200) });
+  assert.equal(
+    sanitizeNoticeBrief(bigJson, { executionStatus: 'completed' }),
+    '已返回结构化 JSON 数据（请按 jobId 查详情）。',
+  );
+  // Failures must never mask diagnostic payloads.
+  assert.ok(sanitizeNoticeBrief(bigJson, { executionStatus: 'failed' }).includes('"status":"ok"'));
+});
+
+test('formatNotice prefers resultBrief once with pure KV locators and no duplicate execution_get pointer', () => {
   const notice: RemoteAgentNotice = {
     ...baseNotice,
     result: 'x'.repeat(10_000), resultBrief: '已完成排版与验证。',
     jobId: 'job-1', attemptId: 'att-1', sessionId: 'session-1',
   };
   const text = formatNotice(notice);
-  assert.ok(text.includes('已完成排版与验证。'));
+  assert.equal(text.split('已完成排版与验证。').length - 1, 1, 'resultBrief appears exactly once');
   assert.ok(!text.includes('x'.repeat(200)));
-  assert.match(text, /jobId=job-1/);
-  assert.match(text, /attemptId=att-1/);
-  assert.match(text, /sessionId=session-1/);
-  assert.match(text, /execution_get \{"originSessionId":"origin","jobId":"job-1"\}/);
-  const locator = JSON.parse(text.split('\n').at(-1)!);
-  assert.equal(locator.resultBrief, '已完成排版与验证。');
-  assert.equal(locator.jobId, 'job-1');
+  assert.ok(!text.includes('execution_get'));
+  assert.ok(!text.includes('任务定位信息：'));
+  const kv = text.split('\n---\n').at(-1)!.split('\n');
+  assert.deepEqual(kv, [
+    'noticeId=n1',
+    'jobId=job-1',
+    'attemptId=att-1',
+    'sessionId=session-1',
+    'state=TASK_STATE_COMPLETED',
+  ]);
 });
 
 test('without a brief the notice falls back to a <=500 char sentence-bounded summary and keeps the 48KiB boundary', () => {

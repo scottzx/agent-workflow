@@ -494,7 +494,20 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
           const pm = await querySessionPm(sessionId);
           return resolveCoordinatorToolsForSession(toolCatalogRegistry.get(), { isA2AWorker: false, pm });
         };
-        runConversationSend = async (sessionId, args) => JSON.stringify(await gateway.invoke('session_message_send', {
+        const compactConversationSendResult = (raw: unknown): unknown => {
+          if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+          const row = raw as Record<string, unknown>;
+          if (!('receipt' in row) || typeof row.messageId !== 'string') return raw;
+          return {
+            messageId: row.messageId,
+            ...(typeof row.threadId === 'string' ? { threadId: row.threadId } : {}),
+            ...(typeof row.toSessionId === 'string' ? { toSessionId: row.toSessionId } : {}),
+            ...(typeof row.replyToMessageId === 'string' ? { replyToMessageId: row.replyToMessageId } : {}),
+            status: row.status,
+            ...(row.expectsReply === true ? { expectsReply: true } : {}),
+          };
+        };
+        runConversationSend = async (sessionId, args) => JSON.stringify(compactConversationSendResult(await gateway.invoke('session_message_send', {
           fromSessionId: sessionId,
           fromHost: defaultHost,
           toSessionId: args.toSessionId,
@@ -505,8 +518,8 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
           ...(args.messageId ? { messageId: args.messageId } : {}),
           ...(args.expectsReply !== undefined ? { expectsReply: args.expectsReply } : {}),
           ...(args.traceId ? { traceId: args.traceId } : {}),
-        }));
-        runConversationReply = async (sessionId, args) => JSON.stringify(await gateway.invoke('session_message_reply', {
+        })));
+        runConversationReply = async (sessionId, args) => JSON.stringify(compactConversationSendResult(await gateway.invoke('session_message_reply', {
           fromSessionId: sessionId,
           fromHost: defaultHost,
           replyToMessageId: args.replyToMessageId,
@@ -515,7 +528,7 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
           ...(args.mode ? { mode: args.mode } : {}),
           ...(args.summary ? { summary: args.summary } : {}),
           ...(args.expectsReply !== undefined ? { expectsReply: args.expectsReply } : {}),
-        }));
+        })));
         runConversationInbox = async (sessionId, args) => JSON.stringify(await gateway.invoke('session_message_inbox', {
           sessionId,
           host: defaultHost,

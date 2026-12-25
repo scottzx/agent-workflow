@@ -20,9 +20,11 @@ test('subscriber notices name the role and stay read-only', () => {
   };
   const text = formatSubscriberNotice(notice);
   assert.match(text, /总协调人 coordinator/);
-  assert.match(text, /只读订阅通知，不替代主归属会话的审批或主 ack/);
-  assert.match(text, /case-1/);
-  assert.match(text, /job-1/);
+  assert.match(text, /只读订阅通知，不替代主归属会话的审批或主 ack。/);
+  assert.ok(!text.includes('请通过主归属会话查询任务或交接详情'));
+  assert.match(text, /caseId=case-1/);
+  assert.match(text, /jobId=job-1/);
+  assert.match(text, /originSessionId=origin-1/);
   assert.match(text, /h-1/);
   assert.match(text, /review/);
   assert.match(text, /host:other/);

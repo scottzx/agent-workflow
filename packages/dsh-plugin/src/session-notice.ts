@@ -94,6 +94,50 @@ function parseOptionalMessageId(raw: unknown, field: string): string | undefined
 }
 
 const MERGE_HEADER = /^\[队列合并 · 共 \d+ 条消息\]\n\n/;
+const SNAPSHOT_HEADER_RE = /^\[Async Todo Snapshot · board r(\d+)\]$/;
+const SNAPSHOT_TOTALS_RE = /^active \d+ · parked_waiting \d+ · blocked_human \d+ · terminal \d+$/;
+const SNAPSHOT_NOTE_RE = /^（.*(?:已折叠|未展开|无待处理项).*）$/;
+
+/** Self-contained snapshot extractor (avoids a runtime import cycle with `@1agents/acp-service`). */
+function extractTodoSnapshotBlocks(text: string): {
+  body: string;
+  snapshots: { revision: number; block: string }[];
+} {
+  const lines = text.split('\n');
+  const kept: string[] = [];
+  const snapshots: { revision: number; block: string }[] = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const header = SNAPSHOT_HEADER_RE.exec(lines[i]!);
+    if (header && i + 1 < lines.length && SNAPSHOT_TOTALS_RE.test(lines[i + 1]!)) {
+      const start = i;
+      i += 2;
+      while (i < lines.length) {
+        const line = lines[i]!;
+        if (line.startsWith('- ')) {
+          i += 1;
+          while (i < lines.length && lines[i]!.startsWith('  ')) i += 1;
+          continue;
+        }
+        break;
+      }
+      if (i < lines.length && SNAPSHOT_NOTE_RE.test(lines[i]!)) i += 1;
+      snapshots.push({ revision: Number(header[1]), block: lines.slice(start, i).join('\n') });
+      i -= 1;
+      continue;
+    }
+    kept.push(lines[i]!);
+  }
+  const body = kept.join('\n').replace(/\n{3,}/g, '\n\n').replace(/\n+$/u, '');
+  return { body, snapshots };
+}
+
+function pickLatestTodoSnapshot(snapshots: readonly { revision: number; block: string }[]): string | undefined {
+  let picked: { revision: number; block: string } | undefined;
+  for (const candidate of snapshots) {
+    if (!picked || candidate.revision >= picked.revision) picked = candidate;
+  }
+  return picked?.block;
+}
 
 /** Matches `@deepseek-ai/dsh-llm`'s `boundContextSummary` (120 chars, single-line). */
 export function boundNoticeSummary(summary: string): string {
@@ -172,8 +216,11 @@ function replacePendingQueueTail(inbox: unknown, input: SessionNoticeInput): boo
     : [];
   const originalId = typeof source.rpcId === 'string' ? source.rpcId : undefined;
   const ids = [...new Set([...previousIds, ...(originalId ? [originalId] : []), input.requestId])];
-  const body = messageText(tail).replace(MERGE_HEADER, '');
-  const mergedText = `[队列合并 · 共 ${ids.length} 条消息]\n\n${body}\n\n—— 第 ${ids.length} 条 ——\n${input.text}`;
+  const bodyExtracted = extractTodoSnapshotBlocks(messageText(tail).replace(MERGE_HEADER, ''));
+  const inputExtracted = extractTodoSnapshotBlocks(input.text);
+  const latestSnapshot = pickLatestTodoSnapshot([...bodyExtracted.snapshots, ...inputExtracted.snapshots]);
+  const mergedCore = `[队列合并 · 共 ${ids.length} 条消息]\n\n${bodyExtracted.body}\n\n—— 第 ${ids.length} 条 ——\n${inputExtracted.body}`;
+  const mergedText = latestSnapshot ? `${mergedCore}\n\n${latestSnapshot}` : mergedCore;
   if (Buffer.byteLength(mergedText, 'utf8') > MAX_TEXT_BYTES) return false;
   const form = source.form === 'notice' || input.form === 'notice' ? 'notice' : 'relay';
   const previousSummary = typeof source.summary === 'string' ? source.summary : undefined;
