@@ -558,17 +558,24 @@ export function resultOf(reason: TurnEndReason, text: string, finalAnswerExpecte
           text,
           failureReason: 'empty-turn',
           detail: 'DSH completed the task with empty output and no tool activity',
-          error: toSafeError({ category: 'unknown', code: 'EMPTY_TURN', retryable: true, outcomeUnknown: true, origin: 'dsh' }, { trustedProjection: true, operationId }),
+          error: toSafeError({ category: 'unknown', code: 'ACP_TURN_FAILED', retryable: true, outcomeUnknown: true, origin: 'dsh' }, { trustedProjection: true, operationId }),
         };
       }
       const banner = detectStandaloneProviderErrorText(text);
       if (banner) {
+        const signal = banner.category === 'quota'
+          ? { providerCode: 'quota_exhausted' }
+          : banner.category === 'rate_limit'
+            ? { providerCode: 'rateLimitExceeded' }
+            : banner.category === 'auth'
+              ? { providerCode: 'unauthorized' }
+              : { code: 'TIMEOUT' };
         return {
           outcome: 'failed',
           text,
           failureReason: 'provider-error-banner',
           detail: banner.message,
-          error: toSafeError({ category: banner.category, code: banner.code, retryable: banner.retryable, outcomeUnknown: false, origin: 'dsh' }, { trustedProjection: true, operationId }),
+          error: toSafeError({ category: banner.category, ...signal, retryable: banner.retryable, outcomeUnknown: false, origin: 'dsh' }, { trustedProjection: true, operationId }),
         };
       }
       return { outcome: 'completed', text };

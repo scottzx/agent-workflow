@@ -517,8 +517,9 @@ test('a ghost empty turn with no output and no tool activity fails with empty-tu
   const value = await result;
   assert.equal(value.outcome, 'failed');
   assert.equal(value.failureReason, 'empty-turn');
-  assert.equal(value.error.code, 'EMPTY_TURN');
+  assert.equal(value.error.code, 'ACP_TURN_FAILED');
   assert.equal(value.error.retryable, true);
+  assert.equal(value.error.outcomeUnknown, true);
   assert.equal(value.error.operationId, 'ghost-empty');
 });
 
@@ -533,7 +534,7 @@ test('a standalone quota banner fails with provider-error-banner without leaking
   assert.equal(value.outcome, 'failed');
   assert.equal(value.failureReason, 'provider-error-banner');
   assert.equal(value.error.category, 'quota');
-  assert.equal(value.error.code, 'QUOTA');
+  assert.equal(value.error.providerCode, 'quota_exhausted');
   assert.equal(value.error.message, 'Provider quota exhausted.');
   assert.ok(!value.error.message.includes('Third-party'));
   assert.equal(value.error.operationId, 'quota-banner');
