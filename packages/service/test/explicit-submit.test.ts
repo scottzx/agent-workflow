@@ -5,6 +5,9 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { Task } from '@a2a-js/sdk';
 import { JobLedger } from '../src/execution/ledger.js';
+import { todoDispatchInputOf, type TodoItem } from '../src/execution/async-todo.js';
+import { compileAsyncTodosToStepWorkflow, stepDefinitionsOf } from '../src/execution/async-todo-compiler.js';
+import { initializeSteps } from '../src/execution/step-orchestration.js';
 import { generateResultBrief } from '../src/execution/result-brief.js';
 import { advanceStepJob, type StepDriverAdapter } from '../src/execution/step-driver.js';
 import { REMOTE_AGENT_METHODS, RemoteAgentGateway } from '../src/a2a/gateway.js';
@@ -387,4 +390,200 @@ test('single-round nudge budget persists across continue attempts and readRoleCo
   mkdirSync(escapeDir, { recursive: true });
   symlinkSync(outsideProfile, join(escapeDir, 'profile.json'));
   assert.equal(internals.readRoleCompletionDefaults('escape-role', dir), undefined);
+});
+
+test('PR #199 CR regressions: M1 retry, M2 re-entrant nudge, M3 todoDispatchInputOf, M4 explicit_completed override, empty-turn attribution, and reworkNote', async t => {
+  const { gateway, dir } = createTempGateway(t);
+  const internals = gateway as unknown as {
+    state: { jobs: Array<Record<string, unknown>>; notices: Array<{ notice: RemoteAgentNotice }> };
+    update: (job: unknown, task: Task) => void;
+    invoke: (method: string, params: Record<string, unknown>) => Promise<unknown>;
+  };
+  const continued: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const origInvoke = internals.invoke.bind(gateway);
+  internals.invoke = async (method, params) => {
+    if (method === 'execution_continue') {
+      continued.push({ method, params });
+      return { ok: true };
+    }
+    return origInvoke(method, params);
+  };
+
+  // M1: single-round TASK_STATE_FAILED with onProviderError='retry' queues retry on Attempt 1, then fails on Attempt 2.
+  const pRetry = gateway.ledger.prepare({
+    originSessionId: 'origin-1', targetSnapshot: { targetId: 'host:host' }, input: {},
+    completionPolicy: { onProviderError: 'retry', providerErrorMaxRetries: 1 },
+  });
+  gateway.ledger.markDispatching(pRetry.attempt.attemptId);
+  const jobRetry1 = {
+    originSessionId: 'origin-1', remote: 'host', remoteEndpoint: 'http://127.0.0.1:9',
+    taskId: 't-r1', contextId: 'c-r1', ledgerJobId: pRetry.job.jobId, attemptId: pRetry.attempt.attemptId,
+    cwd: dir, title: 'Retry Test',
+    task: Task.toJSON(Task.fromJSON({ id: 't-r1', contextId: 'c-r1', status: { state: 'TASK_STATE_WORKING', timestamp: '2026-12-26T01:00:00.000Z' } })),
+  };
+  internals.state.jobs.push(jobRetry1);
+  internals.update(jobRetry1, Task.fromJSON({
+    id: 't-r1', contextId: 'c-r1',
+    status: { state: 'TASK_STATE_FAILED', timestamp: '2026-12-26T01:01:00.000Z' },
+  }));
+  await new Promise(resolve => setImmediate(resolve));
+  const r1Attempt = gateway.ledger.getAttempt(pRetry.attempt.attemptId);
+  assert.equal(r1Attempt.completionPolicyRetries, 1);
+  assert.equal(r1Attempt.completionPolicyDispatched, 'retry');
+  assert.equal(r1Attempt.executionStatus, 'input_required');
+  assert.equal(internals.state.notices.filter(n => n.notice.taskId === 't-r1').length, 0);
+  assert.equal(continued.filter(c => c.params.jobId === pRetry.job.jobId).length, 1);
+
+  const pRetry2 = gateway.ledger.prepare({
+    originSessionId: 'origin-1', jobId: pRetry.job.jobId, targetSnapshot: { targetId: 'host:host' },
+    input: { prompt: 'retry' }, operation: 'continue',
+  });
+  gateway.ledger.markDispatching(pRetry2.attempt.attemptId);
+  const jobRetry2 = {
+    originSessionId: 'origin-1', remote: 'host', remoteEndpoint: 'http://127.0.0.1:9',
+    taskId: 't-r2', contextId: 'c-r2', ledgerJobId: pRetry.job.jobId, attemptId: pRetry2.attempt.attemptId,
+    cwd: dir, title: 'Retry Test 2',
+    task: Task.toJSON(Task.fromJSON({ id: 't-r2', contextId: 'c-r2', status: { state: 'TASK_STATE_WORKING', timestamp: '2026-12-26T01:02:00.000Z' } })),
+  };
+  internals.state.jobs.push(jobRetry2);
+  internals.update(jobRetry2, Task.fromJSON({
+    id: 't-r2', contextId: 'c-r2',
+    status: { state: 'TASK_STATE_FAILED', timestamp: '2026-12-26T01:03:00.000Z' },
+  }));
+  assert.equal(gateway.ledger.getAttempt(pRetry2.attempt.attemptId).executionStatus, 'failed');
+  assert.equal(internals.state.notices.find(n => n.notice.taskId === 't-r2')?.notice.state, 'TASK_STATE_FAILED');
+
+  // M2: default explicit_submit (nudge_then_block, max=1) survives re-entrant update() without flipping to block.
+  const pNudge = gateway.ledger.prepare({
+    originSessionId: 'origin-1', targetSnapshot: { targetId: 'host:host' }, input: {},
+    submitMode: 'explicit_submit',
+    completionPolicy: { onMissingSubmit: 'nudge_then_block', missingSubmitMaxNudges: 1 },
+  });
+  gateway.ledger.markDispatching(pNudge.attempt.attemptId);
+  const jobNudge1 = {
+    originSessionId: 'origin-1', remote: 'host', remoteEndpoint: 'http://127.0.0.1:9',
+    taskId: 't-nd1', contextId: 'c-nd1', ledgerJobId: pNudge.job.jobId, attemptId: pNudge.attempt.attemptId,
+    cwd: dir, title: 'Default Nudge Test',
+    task: Task.toJSON(Task.fromJSON({ id: 't-nd1', contextId: 'c-nd1', status: { state: 'TASK_STATE_WORKING', timestamp: '2026-12-26T01:04:00.000Z' } })),
+  };
+  internals.state.jobs.push(jobNudge1);
+  const nd1Task = Task.fromJSON({
+    id: 't-nd1', contextId: 'c-nd1',
+    status: { state: 'TASK_STATE_COMPLETED', timestamp: '2026-12-26T01:05:00.000Z' },
+    artifacts: [{ artifactId: 'a-nd1', parts: [{ text: 'done without submit' }] }],
+  });
+  internals.update(jobNudge1, nd1Task);
+  // Re-entrant poll/refresh on the same Attempt 1 must NOT escalate to block or emit premature notice.
+  internals.update(jobNudge1, nd1Task);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(gateway.ledger.getAttempt(pNudge.attempt.attemptId).completionPolicyDispatched, 'nudge');
+  assert.equal(gateway.ledger.getAttempt(pNudge.attempt.attemptId).completionPolicyNudges, 1);
+  assert.equal(gateway.ledger.getAttempt(pNudge.attempt.attemptId).executionStatus, 'input_required');
+  assert.equal(internals.state.notices.filter(n => n.notice.taskId === 't-nd1').length, 0);
+  assert.equal(continued.filter(c => c.params.jobId === pNudge.job.jobId).length, 1);
+
+  // M3: todoDispatchInputOf preserves completionPolicy into compiled StepRecord.
+  const todoItem: TodoItem = {
+    todoId: 'todo-cp-1', originSessionId: 'origin-1', title: 'Policy Todo', goal: '验证策略透传至步骤',
+    dependsOn: [], advancePolicy: 'coordinator', submitMode: 'explicit_submit',
+    completionPolicy: { onMissingSubmit: 'nudge_then_accept', missingSubmitMaxNudges: 2 },
+    gates: { humanGate: false }, acceptance: { criteria: ['passes'], allowHumanOverride: false },
+    contractRevision: 1, contractDigest: 'abc', lifecycle: 'active',
+    jobs: [], reviews: [], order: 1,
+    wakePolicy: { scope: 'on_each', notifyOnTerminal: true, nudgeWhenIdle: true, quietGraceMs: 900_000, maxNudges: 1 },
+    todoRevision: 1, createdAt: '2026-12-26T01:00:00.000Z', updatedAt: '2026-12-26T01:00:00.000Z',
+  };
+  const dispatchInput = todoDispatchInputOf(todoItem);
+  assert.deepEqual(dispatchInput.completionPolicy, { onMissingSubmit: 'nudge_then_accept', missingSubmitMaxNudges: 2 });
+  const compiled = compileAsyncTodosToStepWorkflow([dispatchInput]);
+  const steps = initializeSteps(stepDefinitionsOf(compiled.workflow));
+  assert.deepEqual(steps[0]!.completionPolicy, { onMissingSubmit: 'nudge_then_accept', missingSubmitMaxNudges: 2 });
+
+  // M4: explicit completed outranks standalone quota banner heuristic.
+  const pExp = gateway.ledger.prepare({
+    originSessionId: 'origin-1', targetSnapshot: { targetId: 'host:host' }, input: {},
+    submitMode: 'explicit_submit',
+  });
+  gateway.ledger.markDispatching(pExp.attempt.attemptId);
+  gateway.ledger.accept(pExp.attempt.attemptId, {
+    provider: 'a2a', remote: 'host', endpoint: 'http://127.0.0.1:9', taskId: 't-exp', contextId: 'c-exp', sessionId: 's-exp',
+  }, { executionStatus: 'working', providerState: 'TASK_STATE_WORKING', resultSummary: '' });
+  gateway.ledger.recordExplicitSubmit('origin-1', pExp.job.jobId, { attemptId: pExp.attempt.attemptId, sessionId: 's-exp', via: 'dsh' }, {
+    summary: '已确认配额告警为历史日志', status: 'completed',
+  });
+  const jobExp = {
+    originSessionId: 'origin-1', remote: 'host', remoteEndpoint: 'http://127.0.0.1:9',
+    taskId: 't-exp', contextId: 'c-exp', ledgerJobId: pExp.job.jobId, attemptId: pExp.attempt.attemptId,
+    cwd: dir, title: 'Explicit Completed Over Banner',
+    task: Task.toJSON(Task.fromJSON({ id: 't-exp', contextId: 'c-exp', status: { state: 'TASK_STATE_WORKING', timestamp: '2026-12-26T01:05:00.000Z' } })),
+  };
+  internals.state.jobs.push(jobExp);
+  internals.update(jobExp, Task.fromJSON({
+    id: 't-exp', contextId: 'c-exp',
+    status: { state: 'TASK_STATE_COMPLETED', timestamp: '2026-12-26T01:06:00.000Z' },
+    artifacts: [{ artifactId: 'a-exp', parts: [{ text: 'Quota exceeded.' }] }],
+  }));
+  const expAttempt = gateway.ledger.getAttempt(pExp.attempt.attemptId);
+  assert.equal(expAttempt.executionStatus, 'completed');
+  assert.equal(expAttempt.completionAttribution, 'explicit_completed');
+  assert.equal(expAttempt.result?.resultBrief, '已确认配额告警为历史日志');
+  assert.equal(internals.state.notices.find(n => n.notice.taskId === 't-exp')?.notice.state, 'TASK_STATE_COMPLETED');
+
+  // SHOULD 1: failureReason='empty-turn' maps to empty_or_truncated -> nudge (single-round and step-driver).
+  const pEmpty = gateway.ledger.prepare({
+    originSessionId: 'origin-1', targetSnapshot: { targetId: 'host:host' }, input: {},
+    completionPolicy: { onEmptyTurn: 'nudge_then_fail', emptyTurnMaxNudges: 1 },
+  });
+  gateway.ledger.markDispatching(pEmpty.attempt.attemptId);
+  const jobEmpty = {
+    originSessionId: 'origin-1', remote: 'host', remoteEndpoint: 'http://127.0.0.1:9',
+    taskId: 't-emp', contextId: 'c-emp', ledgerJobId: pEmpty.job.jobId, attemptId: pEmpty.attempt.attemptId,
+    cwd: dir, title: 'Empty Turn Nudge',
+    task: Task.toJSON(Task.fromJSON({ id: 't-emp', contextId: 'c-emp', status: { state: 'TASK_STATE_WORKING', timestamp: '2026-12-26T01:06:00.000Z' } })),
+  };
+  internals.state.jobs.push(jobEmpty);
+  internals.update(jobEmpty, Task.fromJSON({
+    id: 't-emp', contextId: 'c-emp',
+    status: { state: 'TASK_STATE_FAILED', timestamp: '2026-12-26T01:07:00.000Z' },
+    metadata: { '1agents': { result: { failureReason: 'empty-turn', artifacts: [] } } },
+  }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(gateway.ledger.getAttempt(pEmpty.attempt.attemptId).completionAttribution, 'empty_or_truncated');
+  assert.equal(gateway.ledger.getAttempt(pEmpty.attempt.attemptId).completionPolicyDispatched, 'nudge');
+  assert.equal(continued.filter(c => c.params.jobId === pEmpty.job.jobId).length, 1);
+
+  const ledger = new JobLedger(undefined, () => { /* in-memory */ });
+  const pStepEmpty = ledger.prepare({
+    originSessionId: 'o-1', targetSnapshot: { targetId: 'host:host' }, input: {},
+    stepDefinitions: [{
+      stepId: 's1', title: 'Empty Step',
+      completionPolicy: { onEmptyTurn: 'nudge_then_fail', emptyTurnMaxNudges: 1 },
+      gates: { humanGate: false },
+    }],
+    stepId: 's1', sessionRole: 'executor', stepAttemptIndex: 1,
+  });
+  ledger.markDispatching(pStepEmpty.attempt.attemptId);
+  ledger.accept(pStepEmpty.attempt.attemptId, {
+    provider: 'a2a', remote: 'host', endpoint: 'http://127.0.0.1:9', taskId: 'se-1', contextId: 'sec-1', sessionId: 'ses-1',
+  }, { executionStatus: 'failed', providerState: 'TASK_STATE_FAILED', resultSummary: 'empty', failureReason: 'empty-turn' });
+  const seenPrompts: string[] = [];
+  const stepAdapter: StepDriverAdapter = {
+    runRoleTurn: async (input) => { seenPrompts.push(input.prompt); return { status: 'pending', sessionId: 'ses-1' }; },
+    runScriptGate: async () => ({ passed: true, artifacts: [] }),
+  };
+  await advanceStepJob(ledger, stepAdapter, 'o-1', pStepEmpty.job.jobId);
+  assert.equal(ledger.getAttempt(pStepEmpty.attempt.attemptId).completionAttribution, 'empty_or_truncated');
+  assert.equal(ledger.getAttempt(pStepEmpty.attempt.attemptId).completionPolicyNudges, 1);
+  assert.match(seenPrompts[0] ?? '', /未检测到任何输出或工具活动/);
+
+  // SHOULD 3: recordStepRework persists step.reworkNote and a fresh advanceStepJob forwards it into runRoleTurn.
+  const pNote = ledger.prepare({
+    originSessionId: 'o-1', targetSnapshot: { targetId: 'host:host' }, input: {},
+    stepDefinitions: [{ stepId: 's1', title: 'BG Wait Nudge Step', gates: { humanGate: false } }],
+    stepId: 's1', sessionRole: 'executor', stepAttemptIndex: 1,
+  });
+  ledger.recordStepRework('o-1', pNote.job.jobId, 's1', { note: '后台等待已超时，请核查并交卷', role: 'executor', limit: 3 });
+  assert.equal(ledger.get('o-1', pNote.job.jobId).steps![0]!.reworkNote, '后台等待已超时，请核查并交卷');
+  await advanceStepJob(ledger, stepAdapter, 'o-1', pNote.job.jobId);
+  assert.match(seenPrompts.at(-1) ?? '', /后台等待已超时，请核查并交卷/);
 });

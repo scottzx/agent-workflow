@@ -114,6 +114,8 @@ export interface LedgerResult {
   resultArtifacts?: unknown[];
   /** True when the execution host reported running background/ACP tool tasks at turn end. */
   backgroundTasksPending?: boolean;
+  /** Structured host failure reason (e.g. `empty-turn`, `max-tokens`, `provider-error-banner`). */
+  failureReason?: string;
   resultAvailable: boolean;
   observedAt: string;
 }
@@ -222,6 +224,8 @@ export interface LedgerAttempt {
   completionPolicyRetries?: number;
   backgroundWaitSince?: string;
   completionAttribution?: TurnCompletionAttribution;
+  /** Prevents a re-entrant `update()` from re-evaluating an attempt after a nudge/retry continue was already queued. */
+  completionPolicyDispatched?: 'nudge' | 'retry';
 }
 /**
  * Which workflow a job was seeded from, frozen at prepare time. `source: 'file'` names a first-class
@@ -401,7 +405,7 @@ export interface LedgerObservation {
   resultSummary?: string; structuredResultRef?: unknown; resultDigest?: string; resultRevision?: string;
   resultBrief?: string;
   resultBriefMeta?: LedgerResult['resultBriefMeta'];
-  artifactLinks?: unknown[]; resultArtifacts?: unknown[]; backgroundTasksPending?: boolean; resultAvailable?: boolean; diagnostic?: string;
+  artifactLinks?: unknown[]; resultArtifacts?: unknown[]; backgroundTasksPending?: boolean; failureReason?: string; resultAvailable?: boolean; diagnostic?: string;
   /** Actual selected route & fallback trail recorded at dispatch acceptance. */
   routing?: AttemptRoutingRecord;
   /** The whitelisted failure facts of a failed round. */
@@ -654,7 +658,7 @@ const isResultBriefOnlyObservation = (input: LedgerObservation): boolean =>
   && input.executionStatus === undefined && input.providerState === undefined && input.phase === undefined
   && input.checkedAt === undefined && input.stale === undefined && input.resultSummary === undefined
   && input.structuredResultRef === undefined && input.resultDigest === undefined && input.resultRevision === undefined
-  && input.artifactLinks === undefined && input.resultArtifacts === undefined && input.backgroundTasksPending === undefined && input.resultAvailable === undefined
+  && input.artifactLinks === undefined && input.resultArtifacts === undefined && input.backgroundTasksPending === undefined && input.failureReason === undefined && input.resultAvailable === undefined
   && input.diagnostic === undefined && input.routing === undefined && input.error === undefined
   && input.metrics === undefined && input.backendSessionId === undefined && input.allowManualRecovery === undefined;
 function nonempty(value: unknown, name: string): asserts value is string {
@@ -1630,7 +1634,10 @@ export class JobLedger {
         step.status = 'blocked';
         step.blockedReason = 'bounce_limit_exceeded';
         delete step.blockedSessionRole;
+        delete step.reworkNote;
         step.blockedDetail = `step '${stepId}' submit precondition bounced ${step.attemptCount - 1} time(s) (limit ${limit}): ${input.note}`;
+      } else {
+        step.reworkNote = input.note;
       }
       this.event(state, job, undefined, exceeded ? 'step.blocked' : 'step.bounced', {
         stepId, stage: 'submit', status: step.status, attemptCount: step.attemptCount,
@@ -3574,7 +3581,7 @@ export class JobLedger {
       if (terminal.has(attempt.executionStatus)) stampAttemptTiming(attempt, { terminalAt: timestamp });
     }
     if (!conflict && (input.resultSummary !== undefined || input.structuredResultRef !== undefined || input.resultDigest !== undefined
-      || input.artifactLinks !== undefined || input.resultArtifacts !== undefined || input.backgroundTasksPending !== undefined || input.resultAvailable !== undefined || input.resultRevision !== undefined
+      || input.artifactLinks !== undefined || input.resultArtifacts !== undefined || input.backgroundTasksPending !== undefined || input.failureReason !== undefined || input.resultAvailable !== undefined || input.resultRevision !== undefined
       || input.resultBrief !== undefined)) {
       const previous = attempt.result;
       const result: LedgerResult = { ...previous, attemptId: attempt.attemptId, artifactLinks: clone(input.artifactLinks ?? previous?.artifactLinks ?? []),
@@ -3583,6 +3590,7 @@ export class JobLedger {
         ...(input.structuredResultRef !== undefined ? { structuredResultRef: clone(input.structuredResultRef) } : {}),
         ...(input.resultArtifacts !== undefined ? { resultArtifacts: clone(input.resultArtifacts) } : {}),
         ...(input.backgroundTasksPending !== undefined ? { backgroundTasksPending: input.backgroundTasksPending } : {}),
+        ...(input.failureReason !== undefined ? { failureReason: input.failureReason } : {}),
         ...(input.resultDigest !== undefined ? { resultDigest: input.resultDigest } : {}),
         ...(input.resultRevision !== undefined ? { resultRevision: input.resultRevision } : {}) };
       if (manualRecovery) {
@@ -4339,6 +4347,7 @@ export class JobLedger {
       completionPolicyRetries?: number;
       backgroundWaitSince?: string | null;
       completionAttribution?: TurnCompletionAttribution;
+      completionPolicyDispatched?: 'nudge' | 'retry';
     },
   ): void {
     this.mutate(state => {
@@ -4349,6 +4358,7 @@ export class JobLedger {
       if (patch.backgroundWaitSince === null) delete attempt.backgroundWaitSince;
       else if (patch.backgroundWaitSince !== undefined) attempt.backgroundWaitSince = patch.backgroundWaitSince;
       if (patch.completionAttribution !== undefined) attempt.completionAttribution = patch.completionAttribution;
+      if (patch.completionPolicyDispatched !== undefined) attempt.completionPolicyDispatched = patch.completionPolicyDispatched;
       attempt.updatedAt = now();
     });
   }

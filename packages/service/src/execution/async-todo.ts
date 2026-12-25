@@ -895,6 +895,7 @@ export function todoDispatchInputOf(todo: TodoItem): TodoItemInput {
     dependsOn: [...todo.dependsOn],
     advancePolicy: todo.advancePolicy,
     submitMode: todo.submitMode,
+    ...(todo.completionPolicy !== undefined ? { completionPolicy: { ...todo.completionPolicy } } : {}),
     gates,
     acceptance: {
       criteria: [...todo.acceptance.criteria],

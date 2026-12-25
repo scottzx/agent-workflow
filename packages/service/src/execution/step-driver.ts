@@ -77,6 +77,7 @@ export interface StepRoleTurnResult {
   artifacts?: FrozenStepArtifact[];
   backgroundTasksPending?: boolean;
   emptyTurn?: boolean;
+  truncated?: boolean;
 }
 
 export interface ScriptCheckRunnerResult {
@@ -863,12 +864,17 @@ function turnResultFromAttempt(job: LedgerJobView, attempt: LedgerAttempt): Step
   }
   // failed | canceled | rejected: fail closed. A session-ish error is a lost session; anything else is a hard
   // failure. Either way the step blocks — an async failure is never retried in an endless dispatch loop.
+  const failureReason = attempt.result?.failureReason;
+  const emptyTurn = failureReason === 'empty-turn' || failureReason === 'missing-final-answer';
+  const truncated = failureReason === 'max-tokens';
   const message = attempt.error?.message || attempt.result?.resultSummary || attempt.diagnostic
     || `remote ${attempt.sessionRole ?? 'companion'} turn ${attempt.executionStatus}`;
   if (/session|context|not found|lost|closed|expired/i.test(message)) {
-    return { status: 'session_lost', error: message, ...(sessionId ? { sessionId } : {}), ...(backendRunRef ? { backendRunRef } : {}) };
+    return { status: 'session_lost', error: message, ...(sessionId ? { sessionId } : {}), ...(backendRunRef ? { backendRunRef } : {}),
+      ...(emptyTurn ? { emptyTurn: true } : {}), ...(truncated ? { truncated: true } : {}) };
   }
-  return { status: 'failed', error: message, ...(sessionId ? { sessionId } : {}), ...(backendRunRef ? { backendRunRef } : {}) };
+  return { status: 'failed', error: message, ...(sessionId ? { sessionId } : {}), ...(backendRunRef ? { backendRunRef } : {}),
+    ...(emptyTurn ? { emptyTurn: true } : {}), ...(truncated ? { truncated: true } : {}) };
 }
 
 export function artifactsDigest(artifacts: readonly FrozenStepArtifact[] | undefined, fallback: string): string {
@@ -1137,7 +1143,7 @@ async function driveExecutorTurn(
     || effectiveSubmitMode === 'explicit_submit'
     || (effectiveSubmitMode === 'ticket_submit' && hasExplicitPolicy)
     || (turn.status === 'failed' && hasExplicitPolicy)
-    || (turn.emptyTurn && hasExplicitPolicy),
+    || ((turn.emptyTurn || turn.truncated) && hasExplicitPolicy),
   );
   if (usePolicyEngine) {
     const ticketReady = effectiveSubmitMode === 'ticket_submit'
@@ -1147,10 +1153,11 @@ async function driveExecutorTurn(
       submitMode: effectiveSubmitMode,
       explicitStatus: explicit?.status,
       ticketReady,
-      hasProviderError: turn.status === 'failed',
+      hasProviderError: turn.status === 'failed' && !turn.emptyTurn && !turn.truncated,
       backgroundTasksPending,
       hasActiveChildJobs,
       emptyTurn: turn.emptyTurn === true,
+      truncated: turn.truncated === true,
     });
     const elapsedSinceBackgroundWaitMs = existing?.backgroundWaitSince
       ? Math.max(0, Date.parse(options.now ?? new Date().toISOString()) - Date.parse(existing.backgroundWaitSince))
@@ -1164,6 +1171,7 @@ async function driveExecutorTurn(
       policy,
       nudgesUsed: stepNudgesUsed,
       retriesUsed: stepRetriesUsed,
+      // Model fallback runs at the dispatch boundary (`routing.ts`); post-turn fallback_model degrades safely to fail.
       hasFallbackRoute: false,
       elapsedSinceBackgroundWaitMs,
       explicitSummary: explicit?.summary,
@@ -1290,6 +1298,7 @@ function reworkFeedback(step: StepRecord): string {
   if (step.gateReceipts.script?.note) parts.push(`脚本关口：${step.gateReceipts.script.note}`);
   if (step.gateReceipts.checklist?.note) parts.push(`Checklist 复审：${step.gateReceipts.checklist.note}`);
   if (step.gateReceipts.human?.note) parts.push(`人工意见：${step.gateReceipts.human.note}`);
+  if (step.reworkNote) parts.push(step.reworkNote);
   return parts.join('\n');
 }
 

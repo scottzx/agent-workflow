@@ -156,6 +156,8 @@ export interface StepRecord {
   blockedReason?: BlockedReason;
   blockedSessionRole?: CompanionSessionRole;
   blockedDetail?: string;
+  /** Durable feedback note for a running-step rework (e.g. `recordStepRework` / `checkBackgroundWaitNudges`). */
+  reworkNote?: string;
   gateReceipts: StepGateReceipts;
   frozenArtifacts?: FrozenStepArtifact[];
   resultRevision?: string;
@@ -318,6 +320,7 @@ function clearBlocked(step: StepRecord): void {
   delete step.blockedReason;
   delete step.blockedSessionRole;
   delete step.blockedDetail;
+  delete step.reworkNote;
 }
 
 /**
@@ -421,6 +424,7 @@ export function transitionStep(
   const finalizePass = (data: Record<string, unknown>): StepTransitionResult => {
     step.status = 'passed';
     delete step.gateStage;
+    delete step.reworkNote;
     step.passedAt = nowIso;
     touch();
     const next = index + 1 < copy.length ? copy[index + 1]! : undefined;
@@ -497,6 +501,7 @@ export function transitionStep(
   switch (action.type) {
     case 'submit': {
       if (from !== 'running') throw new StepOrchestrationError(`submit is only legal from running (step '${stepId}' is ${from})`);
+      delete step.reworkNote;
       assignCandidate(action.resultRevision, action.resultDigest);
       if (action.frozenArtifacts !== undefined) step.frozenArtifacts = structuredClone(action.frozenArtifacts);
       const stages = configuredGateStages(step.gates);
