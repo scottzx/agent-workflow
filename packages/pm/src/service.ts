@@ -2174,11 +2174,12 @@ export class PmService {
 
   getTodoPrSummaries(
     todoIds: readonly string[],
-    options: { originSessionId?: string; viewerScope?: string; limitPerTodo?: number } = {},
+    options: { originSessionId?: string; originSessionIds?: readonly string[]; viewerScope?: string; limitPerTodo?: number } = {},
   ): Record<string, TodoPrSummary[]> {
     return listPrSummariesForTodos(this.db, {
       todoIds,
       originSessionId: options.originSessionId,
+      originSessionIds: options.originSessionIds,
       viewerScope: options.viewerScope,
       limitPerTodo: options.limitPerTodo ?? 3,
     });

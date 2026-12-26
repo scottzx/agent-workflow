@@ -921,3 +921,49 @@ test('SQLite backend round-trips legacy capabilities and optional roleKind/roleI
   assert.deepEqual(reloaded.capabilitiesOf('sq-legacy'), legacyCaps);
   assert.deepEqual(reloaded.capabilitiesOf('sq-extended'), extendedCaps);
 });
+
+test('SQLite backend persists one-time additive backfill of roleKind/roleId and enforces permanent freeze', async t => {
+  const root = await makeRoot(t);
+  const hosts = hostsFor('http://127.0.0.1:9');
+
+  const initial = new SessionDelivery(root, hosts, { storageBackend: 'sqlite' });
+  initial.declareCapabilities({ originSessionId: 'sq-bob', host: 'dsh', sessionId: 's-bob', capabilities: { pm: false, resident: true, homeCwd: root } });
+  initial.declareCapabilities({ originSessionId: 'sq-alice', host: 'dsh', sessionId: 's-alice', capabilities: { pm: true, resident: true, homeCwd: root } });
+  initial.declareCapabilities({ originSessionId: 'sq-pm', host: 'dsh', sessionId: 's-pm', capabilities: { pm: true, resident: true, homeCwd: root } });
+  initial.close();
+
+  const upgraded = new SessionDelivery(root, hosts, { storageBackend: 'sqlite' });
+  upgraded.declareCapabilities({
+    originSessionId: 'sq-bob', host: 'dsh', sessionId: 's-bob',
+    capabilities: { pm: false, resident: true, homeCwd: root, roleKind: 'bob', roleId: 'sa-bob' },
+  });
+  upgraded.declareCapabilities({
+    originSessionId: 'sq-alice', host: 'dsh', sessionId: 's-alice',
+    capabilities: { pm: true, resident: true, homeCwd: root, roleKind: 'alice', roleId: 'sa-alice' },
+  });
+  upgraded.declareCapabilities({
+    originSessionId: 'sq-pm', host: 'dsh', sessionId: 's-pm',
+    capabilities: { pm: true, resident: true, homeCwd: root, roleKind: 'pm', roleId: 'sa-pm-root' },
+  });
+  upgraded.close();
+
+  const reopened = new SessionDelivery(root, hosts, { storageBackend: 'sqlite' });
+  t.after(() => reopened.close());
+  assert.deepEqual(reopened.capabilitiesOf('sq-bob'), { pm: false, resident: true, homeCwd: root, roleKind: 'bob', roleId: 'sa-bob' });
+  assert.deepEqual(reopened.capabilitiesOf('sq-alice'), { pm: true, resident: true, homeCwd: root, roleKind: 'alice', roleId: 'sa-alice' });
+  assert.deepEqual(reopened.capabilitiesOf('sq-pm'), { pm: true, resident: true, homeCwd: root, roleKind: 'pm', roleId: 'sa-pm-root' });
+
+  // Replay is idempotent; mutation or omission is rejected.
+  reopened.declareCapabilities({
+    originSessionId: 'sq-bob', host: 'dsh', sessionId: 's-bob',
+    capabilities: { roleId: 'sa-bob', roleKind: 'bob', homeCwd: root, resident: true, pm: false },
+  });
+  assert.throws(() => reopened.declareCapabilities({
+    originSessionId: 'sq-pm', host: 'dsh', sessionId: 's-pm',
+    capabilities: { pm: true, resident: true, homeCwd: root, roleKind: 'pm', roleId: 'sa-pm-other' },
+  }), /frozen/);
+  assert.throws(() => reopened.declareCapabilities({
+    originSessionId: 'sq-alice', host: 'dsh', sessionId: 's-alice',
+    capabilities: { pm: true, resident: true, homeCwd: root },
+  }), /frozen/);
+});

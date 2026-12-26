@@ -548,6 +548,7 @@ export function listPrSummariesForTodos(
   params: {
     todoIds: readonly string[];
     originSessionId?: string;
+    originSessionIds?: readonly string[];
     viewerScope?: string;
     limitPerTodo?: number;
   },
@@ -556,10 +557,14 @@ export function listPrSummariesForTodos(
   const limitPerTodo = Math.max(1, Math.min(20, params.limitPerTodo ?? 3));
   const uniqueIds = [...new Set(params.todoIds.filter(id => id.length > 0))];
   if (uniqueIds.length === 0) return result;
+  const origins = [...new Set([
+    ...(params.originSessionIds ?? []),
+    ...(params.originSessionId ? [params.originSessionId] : []),
+  ].filter(id => id.length > 0))];
 
   for (const todoId of uniqueIds) {
     let rows: Array<Record<string, unknown>>;
-    if (params.originSessionId) {
+    if (origins.length === 1) {
       rows = db.all(
         `SELECT pr.*, s.label AS scope_label
          FROM pm_prs pr
@@ -567,7 +572,20 @@ export function listPrSummariesForTodos(
          WHERE pr.origin_session_id = ?1 AND pr.todo_id = ?2
          ORDER BY pr.updated_at DESC, pr.pr_id DESC
          LIMIT ?3`,
-        params.originSessionId,
+        origins[0]!,
+        todoId,
+        limitPerTodo,
+      );
+    } else if (origins.length > 1) {
+      const placeholders = origins.map((_, i) => `?${i + 1}`).join(', ');
+      rows = db.all(
+        `SELECT pr.*, s.label AS scope_label
+         FROM pm_prs pr
+         JOIN pm_scopes s ON s.scope_root = pr.scope_root
+         WHERE pr.origin_session_id IN (${placeholders}) AND pr.todo_id = ?${origins.length + 1}
+         ORDER BY pr.updated_at DESC, pr.pr_id DESC
+         LIMIT ?${origins.length + 2}`,
+        ...origins,
         todoId,
         limitPerTodo,
       );
