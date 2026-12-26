@@ -51,7 +51,7 @@ import {
   type OptionCatalogLookupResult,
 } from './dispatch-preflight.js';
 import { a2aPreflightInputSchema, a2aPreflightRequirementsSchema, a2aPreflightReportSchema, validateReadOnlyPaths } from './preflight.js';
-import { a2aResultContractSchema, type A2AResultContract, type A2AResultMetadata } from './result-metadata.js';
+import { a2aResultContractSchema, sanitizeFailureReason, type A2AResultContract, type A2AResultMetadata } from './result-metadata.js';
 import { ARTIFACT_CONTENT_LIMIT } from './artifact-content.js';
 import { deliveryInstructions, deliveryModeSchema, resolveDefaultJobDirectory, snapshotInstructions, spaceInstructions, submitModeInstructions, type DeliveryMode } from './job-directory.js';
 import { WORKBENCH_UI_PATH, WorkbenchUi } from './workbench-ui.js';
@@ -6836,11 +6836,12 @@ export class RemoteAgentGateway {
       }
     }
     const resultSummary = effectiveFailure ? readableErrorDigest(effectiveFailure) : rawText;
+    const failureReason = sanitizeFailureReason(metadata?.failureReason);
     return { executionStatus, providerState: state,
       resultSummary, artifactLinks: links,
       resultArtifacts: metadata?.artifacts ?? [], ...(metadata?.recordPath ? { structuredResultRef: metadata.recordPath } : {}),
       ...(metadata?.backgroundTasksPending ? { backgroundTasksPending: true } : {}),
-      ...(metadata?.failureReason ? { failureReason: metadata.failureReason } : {}),
+      ...(failureReason ? { failureReason } : {}),
       ...(metrics && Object.keys(metrics).length > 0 ? { metrics } : {}),
       ...(backendSessionId ? { backendSessionId } : {}),
       ...(allowManualRecovery ? { allowManualRecovery: true } : {}),
@@ -7021,7 +7022,7 @@ export class RemoteAgentGateway {
     const backgroundTasksPending = meta?.result?.backgroundTasksPending === true;
     const hasActiveChildJobs = this.ledger.hasActiveChildJobs(job.originSessionId, job.ledgerJobId);
     const explicit = attempt.explicitSubmission;
-    const failureReason = observed.failureReason ?? meta?.result?.failureReason;
+    const failureReason = observed.failureReason ?? sanitizeFailureReason(meta?.result?.failureReason);
     const emptyTurn = failureReason === 'empty-turn' || failureReason === 'missing-final-answer';
     const truncated = failureReason === 'max-tokens';
     const isFailure = observed.executionStatus === 'failed' || state === 'TASK_STATE_FAILED';
@@ -11361,7 +11362,7 @@ export class RemoteAgentGateway {
       const initialState = taskStateOf(task);
       if (failedStates.has(initialState)) {
         const resultMeta = (task.metadata?.['1agents'] as { result?: A2AResultMetadata } | undefined)?.result;
-        const failureReason = resultMeta?.failureReason;
+        const failureReason = sanitizeFailureReason(resultMeta?.failureReason);
         const emptyTurn = failureReason === 'empty-turn' || failureReason === 'missing-final-answer';
         const truncated = failureReason === 'max-tokens';
         return { status: 'failed', error: resultText(task) || `remote ${input.role} turn ${initialState}`,

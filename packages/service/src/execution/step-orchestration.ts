@@ -488,6 +488,7 @@ export function transitionStep(
   const block = (reason: BlockedReason, role: CompanionSessionRole | undefined, detail: string | undefined, data: Record<string, unknown>): StepTransitionResult => {
     step.status = 'blocked';
     step.blockedReason = reason;
+    delete step.reworkNote;
     if (role) step.blockedSessionRole = role; else delete step.blockedSessionRole;
     if (detail) step.blockedDetail = detail; else delete step.blockedDetail;
     touch();
