@@ -1854,6 +1854,7 @@ export class RemoteAgentGateway {
             { executionStatus: run.executionStatus, phase: run.phase });
         }
       }
+      this.reconcileStaleInFlightAttempts();
       this.save();
       this.flush();
       const startupLedger = this.ledger.readonlyState();
@@ -5112,6 +5113,7 @@ export class RemoteAgentGateway {
       ...(options.asyncTodo?.expectedTodoRevision !== undefined ? { expectedTodoRevision: options.asyncTodo.expectedTodoRevision } : {}) } } : {}),
       ...(mountedSkills ? { mountedSkills } : {}), ...(acceptanceLock ? { acceptanceLock } : {}),
       ...(options.submissionUnknownConvergence ? { submissionUnknownConvergence: options.submissionUnknownConvergence } : {}),
+      ...(options.resumingFromAwaitOptions ? { supersedePreviousAttempt: true } : {}),
       // A NEW job freezes the resolved trace; a continue keeps whatever the job already has.
       ...(!options.jobId && causalityPlan.traceId ? { traceId: causalityPlan.traceId } : {}),
       requestDigestInput, jobId: options.jobId, targetSnapshot: { ...this.targetSnapshot(resolved), ...(development ? { development } : {}), ...(effectiveLifecycleMode ? { lifecycleMode: effectiveLifecycleMode } : {}), ...(reportRequest !== undefined ? { provider: 'report_review', targetKind: 'workflow', driver: 'report_review' } : {}) },
@@ -5581,6 +5583,15 @@ export class RemoteAgentGateway {
       }
       // The caller-facing error stays the raw failure message; the audit labels live on the ledger diagnostic.
       return { ...this.ledgerView(input.originSessionId, job.jobId), error: message };
+    } finally {
+      if (prepared.supersededAttemptIds?.length) {
+        const nowIso = new Date(this.now()).toISOString();
+        let wrappersChanged = false;
+        for (const supersededId of prepared.supersededAttemptIds) {
+          if (this.settleSupersededWrapperJob(supersededId, nowIso)) wrappersChanged = true;
+        }
+        if (wrappersChanged) this.save();
+      }
     }
   }
   private resolvePeerActualEndpoint(originSessionId: string, peerJobId: string, required: boolean): RoutingEndpoint | undefined {
@@ -5827,6 +5838,10 @@ export class RemoteAgentGateway {
     }
     this.save();
     if (!['completed', 'failed', 'canceled', 'rejected'].includes(job.executionStatus)) this.ledger.requestCancellation(job.currentAttemptId);
+    for (const attemptId of job.inFlightAttemptIds) {
+      if (attemptId === job.currentAttemptId && !['completed', 'failed', 'canceled', 'rejected'].includes(job.executionStatus)) continue;
+      try { this.ledger.requestCancellation(attemptId); } catch { /* already terminal */ }
+    }
     // Durably persist the cancellation record (and the closed `assertDispatchOpen` admission gate) BEFORE we
     // contact any backend. A write failure must abort here, not leave a crash window where the gate is unrecorded.
     this.flush();
@@ -5876,7 +5891,22 @@ export class RemoteAgentGateway {
           const raw = this.state.jobs.find(item => item.attemptId === attempt.attemptId);
           if (raw) await this.invokeMethod('remote_agent_cancel', { originSessionId: raw.originSessionId, remote: raw.remote, taskId: raw.taskId });
           else if (attempt.submissionStatus === 'prepared') this.ledger.knownNotSubmitted(attempt.attemptId, { executionStatus: 'canceled', diagnostic: 'Closed before dispatch' });
-          else throw new Error(`Cannot confirm backend admission for ${attempt.attemptId}`);
+          else if (attempt.submissionStatus === 'accepted' && attempt.backendRunRef?.remote && attempt.backendRunRef?.taskId) {
+            this.ledger.requestCancellation(attempt.attemptId);
+            const remote = attempt.backendRunRef.remote;
+            const endpoint = typeof attempt.backendRunRef.endpoint === 'string'
+              ? attempt.backendRunRef.endpoint
+              : (typeof attempt.targetSnapshot?.endpoint === 'string' ? attempt.targetSnapshot.endpoint : undefined);
+            const client = await this.client(remote, endpoint);
+            const canceledTask = await client.cancelTask(CancelTaskRequest.fromJSON({ id: attempt.backendRunRef.taskId }), this.auth(remote));
+            const nextState = wire(canceledTask).status?.state ?? 'TASK_STATE_CANCELED';
+            this.ledger.observe(attempt.attemptId, {
+              executionStatus: this.standardState(nextState),
+              providerState: nextState,
+              checkedAt: new Date(this.now()).toISOString(),
+              stale: false,
+            });
+          } else throw new Error(`Cannot confirm backend admission for ${attempt.attemptId}`);
         } catch (error) {
           const diagnostic = error instanceof Error ? error.message : 'Cancellation could not be confirmed';
           if (!record.diagnostics.includes(diagnostic)) record.diagnostics.push(diagnostic);
@@ -7891,6 +7921,62 @@ export class RemoteAgentGateway {
     return { converged: converged.length, attemptIds: converged };
   }
 
+  private settleSupersededWrapperJob(attemptId: string, nowIso: string): boolean {
+    let changed = false;
+    for (const wrapper of this.state.jobs) {
+      if (wrapper.attemptId !== attemptId) continue;
+      if (wrapper.awaitingOptions) {
+        wrapper.awaitingOptions = false;
+        changed = true;
+      }
+      if (!terminal.has(taskState(wrapper))) {
+        const existing = wire(Task.fromJSON(wrapper.task));
+        wrapper.task = { ...existing, status: { ...(existing.status ?? {}), state: 'TASK_STATE_CANCELED', timestamp: nowIso } };
+        this.refreshBackoff.delete(this.jobRefreshKey(wrapper));
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  reconcileStaleInFlightAttempts(): { healed: number; attemptIds: string[]; jobIds: string[] } {
+    const activeWrapperAttemptIds = new Set<string>();
+    for (const wrapper of this.state.jobs) {
+      if (wrapper.attemptId && !terminal.has(taskState(wrapper))) activeWrapperAttemptIds.add(wrapper.attemptId);
+    }
+    for (const run of Object.values(this.state.pptDeliveries?.runs ?? {}) as PptDeliveryRun[]) {
+      if (run?.attemptId && !ledgerTerminalStatuses.has(run.executionStatus as ExecutionStatus)) {
+        activeWrapperAttemptIds.add(run.attemptId);
+      }
+    }
+    for (const report of Object.values(this.state.reportReviews ?? {})) {
+      if (report?.attemptId && !ledgerTerminalStatuses.has(report.executionStatus as ExecutionStatus)) {
+        activeWrapperAttemptIds.add(report.attemptId);
+      }
+    }
+    const activeCancellationJobIds = new Set<string>();
+    for (const cancellation of Object.values(this.state.executionCancellations ?? {})) {
+      if (cancellation.status === 'completed') continue;
+      activeCancellationJobIds.add(cancellation.jobId);
+      for (const target of cancellation.targets ?? []) activeCancellationJobIds.add(target.jobId);
+    }
+    const nowIso = new Date(this.now()).toISOString();
+    const result = this.ledger.reconcileStaleInFlightAttempts({
+      activeWrapperAttemptIds,
+      activeCancellationJobIds,
+      now: nowIso,
+    });
+    let wrappersChanged = false;
+    for (const attemptId of result.attemptIds) {
+      if (this.settleSupersededWrapperJob(attemptId, nowIso)) wrappersChanged = true;
+    }
+    if (wrappersChanged) this.save();
+    if (result.healed > 0 || result.jobIds.length > 0 || wrappersChanged) {
+      try { this.flush(); } catch { /* storage unavailable: durable write retries on next tick */ }
+    }
+    return result;
+  }
+
   async reconcile(): Promise<void> {
     if (this.closed) return;
     if (this.reconciling) return this.reconciling;
@@ -7905,7 +7991,13 @@ export class RemoteAgentGateway {
         .filter(target => target.enabled && target.kind !== 'workflow' && !this.targets.getHealth(target.targetId))
         .map(target => this.probeTarget(target.targetId))), phaseTimeoutMs);
       await this.runReconcilePhase('refreshJobs', async () => {
-        await Promise.allSettled(this.state.jobs.filter(job => !terminal.has(taskState(job))).map(job => this.refreshWithBackoff(job)));
+        const ledgerAttempts = this.ledger.readonlyState().attempts;
+        await Promise.allSettled(this.state.jobs.filter(job => {
+          if (terminal.has(taskState(job))) return false;
+          const attempt = job.attemptId ? ledgerAttempts[job.attemptId] : undefined;
+          if (attempt && (ledgerTerminalStatuses.has(attempt.executionStatus) || attempt.supersededByAttemptId)) return false;
+          return true;
+        }).map(job => this.refreshWithBackoff(job)));
         this.pruneRefreshBackoff();
       }, phaseTimeoutMs);
       // Reconcile `submission_unknown` A2A attempts that lack a remote reference by querying the remote host
@@ -7917,6 +8009,9 @@ export class RemoteAgentGateway {
       // consumer drives the job again, so the active view and the later session-archive scan see a terminal job.
       await this.runReconcilePhase('convergeZombieUnknown', () => {
         if (this.storage.healthy) this.convergeZombieUnknownAttempts();
+      }, phaseTimeoutMs);
+      await this.runReconcilePhase('reconcileStaleInFlight', () => {
+        if (this.storage.healthy) this.reconcileStaleInFlightAttempts();
       }, phaseTimeoutMs);
       // Resume the step funnel for every active multi-step job whose current executor turn has finished.
       // The ledger is the only state: a restart simply re-runs this loop from `job.steps[]`.
@@ -9363,6 +9458,12 @@ export class RemoteAgentGateway {
         ...(input.resultRevision ? { resultRevision: input.resultRevision } : {}),
         ...(input.resultDigest ? { resultDigest: input.resultDigest } : {}),
         ...(input.note ? { note: input.note } : {}) } as StepDecision);
+      if (input.decision === 'cancel') {
+        const afterCancel = this.ledger.get(input.originSessionId, input.jobId);
+        if (afterCancel.executionStatus === 'canceled' && afterCancel.inFlightAttemptIds.length > 0) {
+          await this.cancelExecution(input.originSessionId, input.jobId, false, input.note);
+        }
+      }
       this.emitStepJobProgressIfActive(input.originSessionId, input.jobId);
       this.emitAttemptFailedNoticeForLedgerJob(input.originSessionId, input.jobId);
       this.emitStepJobTerminalNoticeIfReady(input.originSessionId, input.jobId);
@@ -11399,6 +11500,15 @@ export class RemoteAgentGateway {
       try { this.ledger.knownNotSubmitted(prepared.attempt.attemptId, { executionStatus: 'failed', diagnostic: message.slice(0, 500) }); } catch { /* already accepted or unknown */ }
       if (/session|context|not found|lost|closed|expired/i.test(message)) return { status: 'session_lost', error: message };
       return { status: 'failed', error: message };
+    } finally {
+      if (prepared.supersededAttemptIds?.length) {
+        const nowIso = new Date(this.now()).toISOString();
+        let wrappersChanged = false;
+        for (const supersededId of prepared.supersededAttemptIds) {
+          if (this.settleSupersededWrapperJob(supersededId, nowIso)) wrappersChanged = true;
+        }
+        if (wrappersChanged) this.save();
+      }
     }
   }
   /**
@@ -11454,6 +11564,12 @@ export class RemoteAgentGateway {
         ...(parsed.resultRevision ? { resultRevision: parsed.resultRevision } : {}),
         ...(parsed.resultDigest ? { resultDigest: parsed.resultDigest } : {}),
         ...(parsed.note ? { note: parsed.note } : {}) });
+      if (parsed.decision === 'cancel') {
+        const afterCancel = this.ledger.get(scope.originSessionId, jobId);
+        if (afterCancel.executionStatus === 'canceled' && afterCancel.inFlightAttemptIds.length > 0) {
+          await this.cancelExecution(scope.originSessionId, jobId, false, parsed.note);
+        }
+      }
       this.recordHumanWait(scope.currentAttemptId, awaitingSince);
       this.emitStepJobProgressIfActive(scope.originSessionId, jobId);
       this.emitAttemptFailedNoticeForLedgerJob(scope.originSessionId, jobId);
