@@ -4054,9 +4054,14 @@ export class RemoteAgentGateway {
         .filter((todo): todo is TodoItemView => todo !== undefined)
       : page;
     if (!input.includePredecessors) {
+      const predecessorOrigins = includePrs ? this.predecessorOriginsOf(input.originSessionId) : [];
       const prMap = includePrs
         ? await this.pm.loadTodoPrSummaries(
-          ownTodos.map(todo => ({ originSessionId: input.originSessionId, todoId: todo.todoId })),
+          ownTodos.map(todo => ({
+            originSessionId: input.originSessionId,
+            ...(predecessorOrigins.length > 0 ? { predecessorOriginSessionIds: predecessorOrigins } : {}),
+            todoId: todo.todoId,
+          })),
           { viewerScopeByOrigin: origin => this.sessions.capabilitiesOf(origin)?.homeCwd, limitPerTodo: 3 },
         )
         : undefined;
@@ -4090,9 +4095,25 @@ export class RemoteAgentGateway {
       }
     }
     const slice = merged.slice(input.offset, input.offset + input.limit);
+    const predecessorCache = new Map<string, string[]>();
+    const predecessorsFor = (origin: string): string[] => {
+      let cached = predecessorCache.get(origin);
+      if (!cached) {
+        cached = this.predecessorOriginsOf(origin);
+        predecessorCache.set(origin, cached);
+      }
+      return cached;
+    };
     const prMap = includePrs
       ? await this.pm.loadTodoPrSummaries(
-        slice.map(entry => ({ originSessionId: entry.origin, todoId: entry.todo.todoId })),
+        slice.map(entry => {
+          const preds = predecessorsFor(entry.origin);
+          return {
+            originSessionId: entry.origin,
+            ...(preds.length > 0 ? { predecessorOriginSessionIds: preds } : {}),
+            todoId: entry.todo.todoId,
+          };
+        }),
         { viewerScopeByOrigin: origin => this.sessions.capabilitiesOf(origin)?.homeCwd, limitPerTodo: 3 },
       )
       : undefined;

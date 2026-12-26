@@ -217,4 +217,50 @@ describe('SQLite STRICT DDL, recursive CTE subtree, and incremental reindex', ()
       service.close();
     }
   });
+
+  it('projects Todo PR summaries across multiple originSessionIds capped at 3 and excludes unrelated sessions', async () => {
+    const repo = path.join(tmpRoot, 'rot-repo');
+    mkdirSync(repo, { recursive: true });
+    let tick = Date.parse('2026-12-26T00:00:00.000Z');
+    const now = () => {
+      tick += 1000;
+      return new Date(tick);
+    };
+
+    const service = await PmService.open({ dbPath: ':memory:', now });
+    try {
+      service.scopeRegister({ scopeRoot: repo, label: 'rot-repo', roleId: 'sa-pm-rot' });
+      const gen1: PmActor = { roleKind: 'pm', roleId: 'sa-pm-rot', actorKind: 'agent', actorId: 'sa-pm-rot', sessionId: 'sess-gen1', cwd: repo };
+      const gen2: PmActor = { roleKind: 'pm', roleId: 'sa-pm-rot', actorKind: 'agent', actorId: 'sa-pm-rot', sessionId: 'sess-gen2', cwd: repo };
+      const other: PmActor = { roleKind: 'interactive', actorKind: 'agent', actorId: 'sess-other', sessionId: 'sess-other', cwd: repo };
+
+      const pr1 = service.executePr({
+        action: 'open', cwd: repo, kind: 'report', todoId: 'todo-shared', title: 'Gen1 PR1', summary: 'First gen1 PR', payload: { report: {} },
+      }, gen1) as { prId: string };
+      const pr2 = service.executePr({
+        action: 'open', cwd: repo, kind: 'report', todoId: 'todo-shared', title: 'Gen1 PR2', summary: 'Second gen1 PR', payload: { report: {} },
+      }, gen1) as { prId: string };
+      const otherPr = service.executePr({
+        action: 'open', cwd: repo, kind: 'report', todoId: 'todo-shared', title: 'Other PR', summary: 'Unrelated session PR', payload: { report: {} },
+      }, other) as { prId: string };
+      const pr3 = service.executePr({
+        action: 'open', cwd: repo, kind: 'report', todoId: 'todo-shared', title: 'Gen2 PR3', summary: 'First gen2 PR', payload: { report: {} },
+      }, gen2) as { prId: string };
+      const pr4 = service.executePr({
+        action: 'open', cwd: repo, kind: 'report', todoId: 'todo-shared', title: 'Gen2 PR4', summary: 'Second gen2 PR', payload: { report: {} },
+      }, gen2) as { prId: string };
+
+      const summaries = service.getTodoPrSummaries(['todo-shared'], {
+        originSessionIds: ['sess-gen2', 'sess-gen1'],
+        viewerScope: repo,
+        limitPerTodo: 3,
+      });
+      const rows = summaries['todo-shared'] ?? [];
+      assert.deepEqual(rows.map(r => r.prId), [pr4.prId, pr3.prId, pr2.prId]);
+      assert.equal(rows.some(r => r.prId === pr1.prId), false);
+      assert.equal(rows.some(r => r.prId === otherPr.prId), false);
+    } finally {
+      service.close();
+    }
+  });
 });

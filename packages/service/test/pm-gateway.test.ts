@@ -822,3 +822,113 @@ test('M3-R1: routing.selected.readOnly=true without input.sandboxMode or state.j
   assert.equal(crReview.status, 200);
   assert.equal(crReview.body.state, 'approved');
 });
+
+test('session_rotate preserves todo(list) prs[] projection across predecessor origins and survives pm reindex --force', async t => {
+  const f = await setupFixture(t);
+  await f.invoke('pm_scope_register', { scopeRoot: f.projRoot, label: 'proj', roleId: 'sa-pm-rot' }, f.saHeaders);
+  await f.invoke('pm_scope_register', { scopeRoot: f.childDir, parentScopeRoot: f.projRoot, label: 'fe', roleId: 'sa-pm-other' }, f.saHeaders);
+
+  await f.declareCap('sess-pm-gen1', { pm: true, resident: true, homeCwd: f.projRoot, roleKind: 'pm', roleId: 'sa-pm-rot' });
+  await f.declareCap('sess-other-pm', { pm: true, resident: true, homeCwd: f.childDir, roleKind: 'pm', roleId: 'sa-pm-other' });
+  await f.declareCap('sess-pm-gen2', { pm: true, resident: true, homeCwd: f.projRoot, roleKind: 'pm', roleId: 'sa-pm-rot' });
+
+  const todoRes = await f.invoke('async_todo_upsert', {
+    originSessionId: 'sess-pm-gen1',
+    items: [{ todoId: 'todo-rot-1', title: 'Rotation PR projection', goal: 'Preserve PR summaries across session rotation' }],
+  });
+  assert.equal(todoRes.status, 200);
+
+  const pr1 = await f.invoke('pm_pr', {
+    originSessionId: 'sess-pm-gen1',
+    action: 'open',
+    kind: 'report',
+    todoId: 'todo-rot-1',
+    title: 'Pre-rotation PR 1',
+    summary: 'Opened by gen1 before session_rotate.',
+    payload: { report: {} },
+  });
+  assert.equal(pr1.status, 200);
+  const pr1Id = pr1.body.prId as string;
+
+  const otherPr = await f.invoke('pm_pr', {
+    originSessionId: 'sess-other-pm',
+    action: 'open',
+    kind: 'report',
+    todoId: 'todo-rot-1',
+    title: 'Unrelated PM PR',
+    summary: 'Must never leak into rotated lineage.',
+    payload: { report: {} },
+  });
+  assert.equal(otherPr.status, 200);
+  const otherPrId = otherPr.body.prId as string;
+
+  const rotated = await f.invoke('session_rotate', {
+    fromOriginSessionId: 'sess-pm-gen1',
+    toOriginSessionId: 'sess-pm-gen2',
+    host: 'dsh',
+    clientRequestId: 'rot-pm-pr-1',
+  }, f.saHeaders);
+  assert.equal(rotated.status, 200);
+
+  // Default includePredecessors: false still sees pre-rotation PR on migrated unsettled todo.
+  const afterRot = await f.invoke('async_todo_list', { originSessionId: 'sess-pm-gen2', includePrs: true });
+  assert.equal(afterRot.status, 200);
+  const rowAfterRot = afterRot.body.items.find((item: any) => item.todoId === 'todo-rot-1');
+  assert.ok(rowAfterRot);
+  assert.deepEqual(rowAfterRot.prs.map((p: any) => p.prId), [pr1Id]);
+  assert.equal(rowAfterRot.prs.some((p: any) => p.prId === otherPrId), false);
+
+  // New shell retains roleId ownership and opens post-rotation PR on the same todo.
+  const pr2 = await f.invoke('pm_pr', {
+    originSessionId: 'sess-pm-gen2',
+    action: 'open',
+    kind: 'report',
+    todoId: 'todo-rot-1',
+    title: 'Post-rotation PR 2',
+    summary: 'Opened by gen2 after session_rotate.',
+    payload: { report: {} },
+  });
+  assert.equal(pr2.status, 200);
+  const pr2Id = pr2.body.prId as string;
+
+  // Forced reindex rebuilds pm_prs from immutable PR.md SSOT files — projection must survive.
+  const pmService = await (f.served.gateway as any).pm.getService();
+  pmService.reindex({ force: true });
+
+  for (const includePredecessors of [false, true]) {
+    const listed = await f.invoke('async_todo_list', {
+      originSessionId: 'sess-pm-gen2',
+      includePredecessors,
+      includePrs: true,
+    });
+    assert.equal(listed.status, 200);
+    const todoRow = listed.body.items.find((item: any) => item.todoId === 'todo-rot-1');
+    assert.ok(todoRow, `todo-rot-1 must exist (includePredecessors=${includePredecessors})`);
+    const ids = todoRow.prs.map((p: any) => p.prId);
+    assert.equal(ids.length, 2);
+    assert.equal(ids.includes(pr1Id), true);
+    assert.equal(ids.includes(pr2Id), true);
+    assert.equal(ids.includes(otherPrId), false);
+    assert.equal(todoRow.prs[0].updatedAt >= todoRow.prs[1].updatedAt, true);
+  }
+
+  // Opening 2 more PRs on gen2 respects the cap of 3 across the rotation lineage.
+  for (const n of [3, 4]) {
+    const extra = await f.invoke('pm_pr', {
+      originSessionId: 'sess-pm-gen2',
+      action: 'open',
+      kind: 'report',
+      todoId: 'todo-rot-1',
+      title: `Post-rotation PR ${n}`,
+      summary: `Extra PR ${n} checking cap of 3.`,
+      payload: { report: {} },
+    });
+    assert.equal(extra.status, 200);
+  }
+  const capped = await f.invoke('async_todo_list', { originSessionId: 'sess-pm-gen2', includePrs: true });
+  assert.equal(capped.status, 200);
+  const cappedRow = capped.body.items.find((item: any) => item.todoId === 'todo-rot-1');
+  assert.ok(cappedRow);
+  assert.equal(cappedRow.prs.length, 3);
+  assert.equal(cappedRow.prs.some((p: any) => p.prId === otherPrId), false);
+});

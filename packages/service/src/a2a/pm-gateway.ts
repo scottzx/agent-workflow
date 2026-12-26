@@ -233,6 +233,12 @@ export function buildPmActorFromCapabilities(input: PmActorDerivationInput): PmA
   };
 }
 
+export interface TodoPrProjectionEntry {
+  originSessionId: string;
+  predecessorOriginSessionIds?: readonly string[];
+  todoId: string;
+}
+
 export function todoPrProjectionKey(originSessionId: string, todoId: string): string {
   return `${originSessionId}\0${todoId}`;
 }
@@ -477,7 +483,7 @@ export class PmGateway {
    * Each `(originSessionId, todoId)` is capped at `limitPerTodo` (default 3) most recently updated PRs.
    */
   projectTodoPrSummaries(
-    entries: readonly { originSessionId: string; todoId: string }[],
+    entries: readonly TodoPrProjectionEntry[],
     options: { viewerScopeByOrigin?: (originSessionId: string) => string | undefined; limitPerTodo?: number } = {},
   ): Map<string, TodoPrSummary[]> {
     const result = new Map<string, TodoPrSummary[]>();
@@ -487,7 +493,7 @@ export class PmGateway {
 
   /** Ensure `pm-index.sqlite` is opened if it already exists on disk before projecting PR summaries. */
   async loadTodoPrSummaries(
-    entries: readonly { originSessionId: string; todoId: string }[],
+    entries: readonly TodoPrProjectionEntry[],
     options: { viewerScopeByOrigin?: (originSessionId: string) => string | undefined; limitPerTodo?: number } = {},
   ): Promise<Map<string, TodoPrSummary[]>> {
     const result = new Map<string, TodoPrSummary[]>();
@@ -499,7 +505,7 @@ export class PmGateway {
 
   private queryTodoPrSummaries(
     service: PmService,
-    entries: readonly { originSessionId: string; todoId: string }[],
+    entries: readonly TodoPrProjectionEntry[],
     options: { viewerScopeByOrigin?: (originSessionId: string) => string | undefined; limitPerTodo?: number },
   ): Map<string, TodoPrSummary[]> {
     const result = new Map<string, TodoPrSummary[]>();
@@ -511,22 +517,48 @@ export class PmGateway {
       if (seen.has(key)) continue;
       seen.add(key);
 
-      const rows = service.db.all(
-        `SELECT pr.pr_id, pr.scope_root, pr.number, pr.revision, pr.kind, pr.state,
-                pr.latest_verdict, pr.summary, pr.file_path, pr.updated_at,
-                s.label AS scope_label
-         FROM pm_prs pr
-         JOIN pm_scopes s ON s.scope_root = pr.scope_root
-         WHERE pr.origin_session_id = ?1 AND pr.todo_id = ?2
-         ORDER BY pr.updated_at DESC, pr.pr_id DESC
-         LIMIT ?3`,
+      const origins = [...new Set([
         entry.originSessionId,
-        entry.todoId,
-        limitPerTodo,
-      );
+        ...(entry.predecessorOriginSessionIds ?? []),
+      ].filter(id => id.length > 0))];
+      if (origins.length === 0) continue;
+
+      const rows = origins.length === 1
+        ? service.db.all(
+          `SELECT pr.pr_id, pr.scope_root, pr.number, pr.revision, pr.kind, pr.state,
+                  pr.latest_verdict, pr.summary, pr.file_path, pr.updated_at,
+                  s.label AS scope_label
+           FROM pm_prs pr
+           JOIN pm_scopes s ON s.scope_root = pr.scope_root
+           WHERE pr.origin_session_id = ?1 AND pr.todo_id = ?2
+           ORDER BY pr.updated_at DESC, pr.pr_id DESC
+           LIMIT ?3`,
+          origins[0]!,
+          entry.todoId,
+          limitPerTodo,
+        )
+        : service.db.all(
+          `SELECT pr.pr_id, pr.scope_root, pr.number, pr.revision, pr.kind, pr.state,
+                  pr.latest_verdict, pr.summary, pr.file_path, pr.updated_at,
+                  s.label AS scope_label
+           FROM pm_prs pr
+           JOIN pm_scopes s ON s.scope_root = pr.scope_root
+           WHERE pr.origin_session_id IN (${origins.map((_, i) => `?${i + 1}`).join(', ')}) AND pr.todo_id = ?${origins.length + 1}
+           ORDER BY pr.updated_at DESC, pr.pr_id DESC
+           LIMIT ?${origins.length + 2}`,
+          ...origins,
+          entry.todoId,
+          limitPerTodo,
+        );
       if (rows.length === 0) continue;
 
-      const requestedViewer = options.viewerScopeByOrigin?.(entry.originSessionId);
+      let requestedViewer = options.viewerScopeByOrigin?.(entry.originSessionId);
+      if (!requestedViewer) {
+        for (const pred of origins.slice(1)) {
+          requestedViewer = options.viewerScopeByOrigin?.(pred);
+          if (requestedViewer) break;
+        }
+      }
       let resolvedViewer: string | undefined;
       if (requestedViewer) {
         try {

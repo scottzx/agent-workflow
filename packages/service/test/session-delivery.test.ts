@@ -893,9 +893,13 @@ test('sessionCapabilitySchema accepts legacy payloads and optional roleKind/role
     true,
   );
 
-  // Invalid roleKind, blank/overlong roleId, and unknown fields are rejected.
+  // Invalid roleKind, blank/overlong roleId, mismatched pm/roleKind, and unknown fields are rejected.
   assert.equal(sessionCapabilitySchema.safeParse({ pm: true, resident: true, homeCwd: root, roleKind: 'worker' }).success, false);
   assert.equal(sessionCapabilitySchema.safeParse({ pm: true, resident: true, homeCwd: root, roleKind: 'org-builder' }).success, false);
+  assert.equal(sessionCapabilitySchema.safeParse({ pm: false, resident: true, homeCwd: root, roleKind: 'alice' }).success, false);
+  assert.equal(sessionCapabilitySchema.safeParse({ pm: false, resident: true, homeCwd: root, roleKind: 'pm' }).success, false);
+  assert.equal(sessionCapabilitySchema.safeParse({ pm: true, resident: true, homeCwd: root, roleKind: 'bob' }).success, false);
+  assert.equal(sessionCapabilitySchema.safeParse({ pm: true, resident: true, homeCwd: root, roleKind: 'specialist' }).success, false);
   assert.equal(sessionCapabilitySchema.safeParse({ pm: true, resident: true, homeCwd: root, roleId: '' }).success, false);
   assert.equal(sessionCapabilitySchema.safeParse({ pm: true, resident: true, homeCwd: root, roleId: '   ' }).success, false);
   assert.equal(sessionCapabilitySchema.safeParse({ pm: true, resident: true, homeCwd: root, roleId: 'x'.repeat(129) }).success, false);
@@ -923,4 +927,95 @@ test('sessionCapabilitySchema accepts legacy payloads and optional roleKind/role
   assert.deepEqual(reloaded.capabilitiesOf('cap-legacy'), { pm: true, resident: false, homeCwd: root });
   assert.deepEqual(reloaded.capabilitiesOf('cap-pm-role'), { pm: true, resident: true, homeCwd: root, roleKind: 'alice', roleId: 'sa-alice-01' });
   assert.deepEqual(reloaded.capabilitiesOf('cap-bob-role'), { pm: false, resident: true, homeCwd: root, roleKind: 'bob', roleId: 'sa-bob-01' });
+});
+
+test('declareCapabilities supports one-time additive backfill of roleKind/roleId and freezes all fields once set', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'session-cap-backfill-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const hosts = { dsh: sessionHostSchema.parse({ kind: 'dsh', url: 'http://127.0.0.1:1' }) };
+
+  const first = new SessionDelivery(root, hosts);
+  // Legacy Bob declaration without roleKind/roleId.
+  first.declareCapabilities({
+    originSessionId: 'legacy-bob', host: 'dsh', sessionId: 's-bob',
+    capabilities: { pm: false, resident: true, homeCwd: root },
+  });
+  // Legacy PM declaration for staged backfill.
+  first.declareCapabilities({
+    originSessionId: 'legacy-pm', host: 'dsh', sessionId: 's-pm',
+    capabilities: { pm: true, resident: true, homeCwd: root },
+  });
+
+  // Changing core triple (pm/resident/homeCwd) during backfill is rejected.
+  assert.throws(() => first.declareCapabilities({
+    originSessionId: 'legacy-bob', host: 'dsh', sessionId: 's-bob',
+    capabilities: { pm: true, resident: true, homeCwd: root, roleKind: 'pm', roleId: 'sa-bob' },
+  }), /frozen/);
+  assert.throws(() => first.declareCapabilities({
+    originSessionId: 'legacy-bob', host: 'dsh', sessionId: 's-bob',
+    capabilities: { pm: false, resident: false, homeCwd: root, roleKind: 'bob', roleId: 'sa-bob' },
+  }), /frozen/);
+  assert.throws(() => first.declareCapabilities({
+    originSessionId: 'legacy-bob', host: 'dsh', sessionId: 's-bob',
+    capabilities: { pm: false, resident: true, homeCwd: join(root, 'other'), roleKind: 'bob', roleId: 'sa-bob' },
+  }), /frozen/);
+
+  // Inconsistent roleKind/pm defense-in-depth check inside declareCapabilities.
+  assert.throws(() => first.declareCapabilities({
+    originSessionId: 'legacy-bob', host: 'dsh', sessionId: 's-bob',
+    capabilities: { pm: false, resident: true, homeCwd: root, roleKind: 'pm', roleId: 'sa-bob' },
+  }), /conflicts with pm/);
+
+  // One-time additive backfill succeeds for legacy Bob.
+  const echoed = first.declareCapabilities({
+    originSessionId: 'legacy-bob', host: 'dsh', sessionId: 's-bob',
+    capabilities: { roleId: 'sa-bob', homeCwd: root, roleKind: 'bob', resident: true, pm: false },
+  });
+  assert.deepEqual(echoed.capabilities, { pm: false, resident: true, homeCwd: root, roleKind: 'bob', roleId: 'sa-bob' });
+
+  // Replaying with different key order is idempotent.
+  const replayed = first.declareCapabilities({
+    originSessionId: 'legacy-bob', host: 'dsh', sessionId: 's-bob',
+    capabilities: { pm: false, roleKind: 'bob', resident: true, roleId: 'sa-bob', homeCwd: root },
+  });
+  assert.deepEqual(replayed.capabilities, { pm: false, resident: true, homeCwd: root, roleKind: 'bob', roleId: 'sa-bob' });
+
+  // Mutating or omitting already-set roleKind/roleId is rejected.
+  assert.throws(() => first.declareCapabilities({
+    originSessionId: 'legacy-bob', host: 'dsh', sessionId: 's-bob',
+    capabilities: { pm: false, resident: true, homeCwd: root, roleKind: 'specialist', roleId: 'sa-bob' },
+  }), /frozen/);
+  assert.throws(() => first.declareCapabilities({
+    originSessionId: 'legacy-bob', host: 'dsh', sessionId: 's-bob',
+    capabilities: { pm: false, resident: true, homeCwd: root, roleKind: 'bob', roleId: 'sa-bob-2' },
+  }), /frozen/);
+  assert.throws(() => first.declareCapabilities({
+    originSessionId: 'legacy-bob', host: 'dsh', sessionId: 's-bob',
+    capabilities: { pm: false, resident: true, homeCwd: root, roleKind: 'bob' },
+  }), /frozen/);
+  assert.throws(() => first.declareCapabilities({
+    originSessionId: 'legacy-bob', host: 'dsh', sessionId: 's-bob',
+    capabilities: { pm: false, resident: true, homeCwd: root },
+  }), /frozen/);
+
+  // Staged backfill: add roleKind first, then roleId; afterward both are frozen.
+  first.declareCapabilities({
+    originSessionId: 'legacy-pm', host: 'dsh', sessionId: 's-pm',
+    capabilities: { pm: true, resident: true, homeCwd: root, roleKind: 'pm' },
+  });
+  first.declareCapabilities({
+    originSessionId: 'legacy-pm', host: 'dsh', sessionId: 's-pm',
+    capabilities: { pm: true, resident: true, homeCwd: root, roleKind: 'pm', roleId: 'sa-pm-1' },
+  });
+  assert.throws(() => first.declareCapabilities({
+    originSessionId: 'legacy-pm', host: 'dsh', sessionId: 's-pm',
+    capabilities: { pm: true, resident: true, homeCwd: root, roleKind: 'pm', roleId: 'sa-pm-2' },
+  }), /frozen/);
+  await first.close();
+
+  // Confirm backfilled declarations survive JSON reload.
+  const reloaded = new SessionDelivery(root, hosts);
+  t.after(() => reloaded.close());
+  assert.deepEqual(reloaded.capabilitiesOf('legacy-bob'), { pm: false, resident: true, homeCwd: root, roleKind: 'bob', roleId: 'sa-bob' });
+  assert.deepEqual(reloaded.capabilitiesOf('legacy-pm'), { pm: true, resident: true, homeCwd: root, roleKind: 'pm', roleId: 'sa-pm-1' });
 });
