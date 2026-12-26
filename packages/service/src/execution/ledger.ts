@@ -1436,11 +1436,13 @@ export class JobLedger {
   }
   /**
    * Reconcile historical or drifted `inFlightAttemptIds` entries without touching genuine concurrent work:
-   *  - Rule 1: non-current paused (`input_required`/`auth_required`) attempts that were superseded by a later
-   *    attempt (or sit on a terminal job) are closed as `canceled` with `supersededByAttemptId`.
+   *  - Rule 1: non-current paused (`input_required`/`auth_required`) attempts with a real `previousAttemptId`
+   *    successor are closed as `canceled` with `supersededByAttemptId` set to that successor.
    *  - Rule 2: when no cancellation record is still active for the job, orphaned non-terminal attempts on a
-   *    `canceled` job (with no active wrapper) or paused attempts on any terminal job are closed as `canceled`.
-   *  - Rule 3: any job whose cached `inFlightAttemptIds` drifted from its attempts is re-refreshed.
+   *    `canceled` job (with no active wrapper) or paused attempts on any terminal job (without a real
+   *    `previousAttemptId` successor) are closed as `canceled` without fabricating `supersededByAttemptId`.
+   *  - Rule 3: any job whose cached `inFlightAttemptIds` drifted from its attempts (including reverse drift
+   *    where the cache is `[]` while live in-flight attempts exist) is re-refreshed.
    * Zero-write fast path when nothing needs healing; terminal jobs keep their `executionStatus`, so the
    * Async Todo / Heartbeat quiet window is never reset.
    */
@@ -1449,9 +1451,13 @@ export class JobLedger {
     activeCancellationJobIds?: ReadonlySet<string>;
     now?: string;
   } = {}): { healed: number; attemptIds: string[]; jobIds: string[] } {
+    const liveInFlightJobIds = new Set<string>();
+    for (const attempt of Object.values(this.state.attempts)) {
+      if (inFlight(attempt)) liveInFlightJobIds.add(attempt.jobId);
+    }
     const candidateJobIds: string[] = [];
     for (const job of Object.values(this.state.jobs)) {
-      if (!job.inFlightAttemptIds.length) continue;
+      if (!job.inFlightAttemptIds.length && !liveInFlightJobIds.has(job.jobId)) continue;
       const attempts = this.attemptsFor(job.jobId);
       const supersededBy = new Map<string, string>();
       for (const attempt of attempts) {
@@ -1462,7 +1468,8 @@ export class JobLedger {
       for (const attempt of attempts) {
         if (!['prepared', 'dispatching', 'accepted'].includes(attempt.submissionStatus) || terminal.has(attempt.executionStatus)) continue;
         const paused = attempt.executionStatus === 'input_required' || attempt.executionStatus === 'auth_required';
-        if (attempt.attemptId !== job.currentAttemptId && paused && (supersededBy.has(attempt.attemptId) || terminal.has(job.executionStatus))) {
+        const successorId = supersededBy.get(attempt.attemptId);
+        if (attempt.attemptId !== job.currentAttemptId && paused && successorId !== undefined) {
           needsHeal = true; break;
         }
         if (!cancellationActive) {
@@ -1500,8 +1507,9 @@ export class JobLedger {
         for (const attempt of attempts) {
           if (!['prepared', 'dispatching', 'accepted'].includes(attempt.submissionStatus) || terminal.has(attempt.executionStatus)) continue;
           const paused = attempt.executionStatus === 'input_required' || attempt.executionStatus === 'auth_required';
-          if (attempt.attemptId !== job.currentAttemptId && paused && (supersededBy.has(attempt.attemptId) || terminal.has(job.executionStatus))) {
-            if (this.supersedeAttempt(state, job, attempt, supersededBy.get(attempt.attemptId) ?? job.currentAttemptId, timestamp, 'historical_superseded_reconcile')) {
+          const successorId = supersededBy.get(attempt.attemptId);
+          if (attempt.attemptId !== job.currentAttemptId && paused && successorId !== undefined) {
+            if (this.supersedeAttempt(state, job, attempt, successorId, timestamp, 'historical_superseded_reconcile')) {
               healedAttemptIds.push(attempt.attemptId);
               touched = true;
             }

@@ -832,3 +832,105 @@ test('json startup self-healing: repairs historical input_required & canceled-jo
   await h.reconcile();
   assert.equal(h.store.listDeliveriesByOrigin(originB).filter(d => d.messageId.startsWith('async-todo-heartbeat:')).length, 1);
 });
+
+test('ledger: reconcileStaleInFlightAttempts catches reverse drift and avoids fabricating supersededByAttemptId', () => {
+  const ledger = new JobLedger(undefined, () => {});
+  const target = { targetId: 'host:local', provider: 'a2a', remote: 'local' };
+
+  // Case A: reverse drift — cached inFlightAttemptIds is [] while a genuinely working attempt exists.
+  const work = ledger.prepare({ originSessionId: 'o-rev', targetSnapshot: target, input: { prompt: 'live' } });
+  ledger.markDispatching(work.attempt.attemptId);
+  ledger.accept(work.attempt.attemptId, { provider: 'a2a', remote: 'local', taskId: 't-rev' }, { executionStatus: 'working' });
+  ledger.readonlyState().jobs[work.job.jobId]!.inFlightAttemptIds = [];
+  const resRev = ledger.reconcileStaleInFlightAttempts();
+  assert.equal(resRev.healed, 0);
+  assert.deepEqual(resRev.attemptIds, []);
+  assert.deepEqual(resRev.jobIds, [work.job.jobId]);
+  assert.deepEqual(ledger.get('o-rev', work.job.jobId).inFlightAttemptIds, [work.attempt.attemptId]);
+  assert.deepEqual(ledger.reconcileStaleInFlightAttempts(), { healed: 0, attemptIds: [], jobIds: [] });
+
+  // Case B: terminal job with non-current paused attempt and NO previousAttemptId successor must settle
+  // via Rule 2b (attempt.stale_in_flight_reconciled) without fabricating supersededByAttemptId — even under reverse drift.
+  const att1 = ledger.prepare({ originSessionId: 'o-lin', targetSnapshot: target, input: { prompt: 'old' } });
+  ledger.markDispatching(att1.attempt.attemptId);
+  ledger.accept(att1.attempt.attemptId, { provider: 'a2a', remote: 'local', taskId: 't-lin-1' }, { executionStatus: 'input_required' });
+  const att2 = ledger.prepare({ originSessionId: 'o-lin', jobId: att1.job.jobId, targetSnapshot: target, input: { prompt: 'new' }, operation: 'continue' });
+  ledger.markDispatching(att2.attempt.attemptId);
+  ledger.accept(att2.attempt.attemptId, { provider: 'a2a', remote: 'local', taskId: 't-lin-2' }, { executionStatus: 'completed' });
+
+  const state = ledger.readonlyState();
+  delete state.attempts[att2.attempt.attemptId]!.previousAttemptId;
+  delete state.attempts[att1.attempt.attemptId]!.supersededByAttemptId;
+  state.attempts[att1.attempt.attemptId]!.executionStatus = 'input_required';
+  state.jobs[att1.job.jobId]!.inFlightAttemptIds = [];
+  const eventsBefore = ledger.events('o-lin', att1.job.jobId).filter(e => e.type === 'attempt.superseded').length;
+
+  const resLin = ledger.reconcileStaleInFlightAttempts();
+  assert.equal(resLin.healed, 1);
+  assert.deepEqual(resLin.attemptIds, [att1.attempt.attemptId]);
+  assert.equal(ledger.getAttempt(att1.attempt.attemptId).executionStatus, 'canceled');
+  assert.equal(ledger.getAttempt(att1.attempt.attemptId).supersededByAttemptId, undefined);
+  assert.deepEqual(ledger.get('o-lin', att1.job.jobId).inFlightAttemptIds, []);
+  const eventsAfter = ledger.events('o-lin', att1.job.jobId);
+  assert.equal(eventsAfter.filter(e => e.type === 'attempt.superseded').length, eventsBefore, 'must not append attempt.superseded without real lineage');
+  assert.ok(eventsAfter.some(e => e.type === 'attempt.stale_in_flight_reconciled' && e.attemptId === att1.attempt.attemptId));
+});
+
+test('gateway e2e: decideWorkbenchStep(cancel) reconciles working step_turn attempt so inFlightAttemptIds becomes empty', async t => {
+  const h = await createGatewayHarness(t);
+  const stub = cancelRpcStub(() => {});
+  const stubUrl = await listen(stub.server);
+  stub.setBaseUrl(stubUrl);
+  t.after(() => stop(stub.server));
+
+  const origin = 'origin-wb-decide-cancel';
+  const inputs = normalizeQueueTodoInputs([{ todoId: 'wbc-1', title: 'WB Gate', goal: '验证工作台取消收口在途轮次', advancePolicy: 'person' }]);
+  const compiled = compileAsyncTodosToStepWorkflow(inputs, {});
+  const plan = prepareStepWorkflow({ stepWorkflow: compiled.workflow });
+  const stepId = todoStepId('wbc-1');
+  const prepared = h.ledger.prepare({
+    originSessionId: origin,
+    targetSnapshot: { targetId: 'host:local', provider: 'a2a', remote: 'local', endpoint: stubUrl },
+    input: { cwd: h.root },
+    stepDefinitions: plan.definitions, stepWorkflow: plan.workflow, stepRuntime: plan.runtime, sessions: plan.sessions,
+    stepId: plan.workflow.steps[0]!.id, sessionRole: 'executor', stepAttemptIndex: 1,
+  });
+  h.ledger.knownNotSubmitted(prepared.attempt.attemptId, { executionStatus: 'canceled' });
+  const turn = h.ledger.prepare({
+    originSessionId: origin, jobId: prepared.job.jobId,
+    targetSnapshot: { targetId: 'host:local', provider: 'a2a', remote: 'local', endpoint: stubUrl },
+    input: { prompt: 'wb work' }, operation: 'step_turn', stepId, sessionRole: 'executor', stepAttemptIndex: 1,
+  });
+  h.ledger.markDispatching(turn.attempt.attemptId);
+  h.ledger.accept(turn.attempt.attemptId, { provider: 'a2a', remote: 'local', endpoint: stubUrl, taskId: 'task-wbc-1' }, { executionStatus: 'working' });
+  h.ledger.transitionJobStep(origin, prepared.job.jobId, stepId, { type: 'submit', resultRevision: 'r-wbc', resultDigest: 'd-wbc' });
+  assert.equal(h.ledger.get(origin, prepared.job.jobId).steps![0]!.status, 'awaiting_approval');
+
+  const view = await h.gateway.decideWorkbenchStep(prepared.job.jobId, stepId, { decision: 'cancel', note: 'wb cancel' }, 'page');
+  assert.equal(view.executionStatus, 'canceled');
+  assert.deepEqual(view.inFlightAttemptIds, []);
+  assert.equal(h.ledger.getAttempt(turn.attempt.attemptId).executionStatus, 'canceled');
+  assert.deepEqual(stub.canceledTaskIds, ['task-wbc-1']);
+});
+
+test('gateway e2e: execution_cancel stays fail-closed on submission_unknown without backendRunRef', async t => {
+  const h = await createGatewayHarness(t);
+  const origin = 'origin-unknown-failclosed';
+  const prepared = h.ledger.prepare({
+    originSessionId: origin,
+    targetSnapshot: { targetId: 'host:local', provider: 'a2a', remote: 'local' },
+    input: { prompt: 'unknown dispatch' },
+  });
+  h.ledger.markDispatching(prepared.attempt.attemptId);
+  h.ledger.markUnknown(prepared.attempt.attemptId, 'response lost');
+
+  const canceled = await h.invoke('execution_cancel', { originSessionId: origin, jobId: prepared.job.jobId });
+  assert.equal(canceled.status, 200, JSON.stringify(canceled.body));
+  assert.equal(canceled.body.cancellation.status, 'blocked');
+  assert.ok(canceled.body.cancellation.diagnostics.some((line: string) => /Cannot confirm backend admission/.test(line)));
+  assert.equal(h.ledger.getAttempt(prepared.attempt.attemptId).submissionStatus, 'submission_unknown');
+  assert.deepEqual(h.ledger.get(origin, prepared.job.jobId).unresolvedAttemptIds, [prepared.attempt.attemptId]);
+
+  assert.deepEqual(h.gateway.reconcileStaleInFlightAttempts(), { healed: 0, attemptIds: [], jobIds: [] });
+  assert.deepEqual(h.ledger.get(origin, prepared.job.jobId).unresolvedAttemptIds, [prepared.attempt.attemptId]);
+});
