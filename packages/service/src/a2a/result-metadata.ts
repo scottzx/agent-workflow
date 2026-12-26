@@ -430,6 +430,12 @@ const ALLOWED_FAILURE_REASONS = new Set<NonNullable<A2ARunResult['failureReason'
   'interrupted',
 ]);
 
+export function sanitizeFailureReason(value: unknown): A2ARunResult['failureReason'] | undefined {
+  return typeof value === 'string' && ALLOWED_FAILURE_REASONS.has(value as NonNullable<A2ARunResult['failureReason']>)
+    ? value as NonNullable<A2ARunResult['failureReason']>
+    : undefined;
+}
+
 /** Produce identities even for an admission failure; artifact checks only run after completed execution. */
 export async function createA2AResultMetadata(input: {
   taskId: string; contextId: string; requestId: string; startedAt: string;
@@ -444,6 +450,7 @@ export async function createA2AResultMetadata(input: {
   // the metadata never invents a zero.
   const recorded = takeHostUsage(input.requestId);
   const usage = sanitizeHostUsage(input.usage) ?? recorded;
+  const failureReason = sanitizeFailureReason(input.failureReason);
   const metadata: A2AResultMetadata = {
     version: 1, producer: '1agents/a2a-host', taskId: input.taskId, contextId: input.contextId,
     requestId: input.requestId, ...(target ? { sessionId: target.sessionId, cwd: target.cwd,
@@ -458,7 +465,7 @@ export async function createA2AResultMetadata(input: {
     ...(target?.preflight || input.preflight ? { preflight: target?.preflight ?? input.preflight } : {}), artifacts: [],
     ...(usage ? { usage } : {}),
     ...(input.backgroundTasksPending ? { backgroundTasksPending: true } : {}),
-    ...(input.failureReason && ALLOWED_FAILURE_REASONS.has(input.failureReason) ? { failureReason: input.failureReason } : {}),
+    ...(failureReason ? { failureReason } : {}),
     validation: input.validationCode ? { status: 'failed', code: input.validationCode } : { status: 'not-requested' },
   };
   if (contract?.deliveryMode === 'workspace_git' && input.outcome === 'completed' && target?.cwd) {

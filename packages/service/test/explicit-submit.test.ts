@@ -11,6 +11,7 @@ import { initializeSteps } from '../src/execution/step-orchestration.js';
 import { generateResultBrief } from '../src/execution/result-brief.js';
 import { advanceStepJob, type StepDriverAdapter } from '../src/execution/step-driver.js';
 import { REMOTE_AGENT_METHODS, RemoteAgentGateway } from '../src/a2a/gateway.js';
+import { sanitizeFailureReason } from '../src/a2a/result-metadata.js';
 import { invokeTicket } from '../src/execution/ticket.js';
 import type { RemoteAgentNotice } from '../src/a2a/notices.js';
 
@@ -586,4 +587,102 @@ test('PR #199 CR regressions: M1 retry, M2 re-entrant nudge, M3 todoDispatchInpu
   assert.equal(ledger.get('o-1', pNote.job.jobId).steps![0]!.reworkNote, '后台等待已超时，请核查并交卷');
   await advanceStepJob(ledger, stepAdapter, 'o-1', pNote.job.jobId);
   assert.match(seenPrompts.at(-1) ?? '', /后台等待已超时，请核查并交卷/);
+});
+
+test('PR #199 SHOULD cleanup: block() clears reworkNote and gateway read path enforces ALLOWED_FAILURE_REASONS', async t => {
+  // A: block() clears reworkNote across direct block and session_lost paths.
+  const ledger = new JobLedger(undefined, () => { /* in-memory */ });
+  const pBlock = ledger.prepare({
+    originSessionId: 'o-1', targetSnapshot: { targetId: 'host:host' }, input: {},
+    stepDefinitions: [{ stepId: 's1', title: 'Block Note Step', gates: { humanGate: false } }],
+    stepId: 's1', sessionRole: 'executor', stepAttemptIndex: 1,
+  });
+  ledger.recordStepRework('o-1', pBlock.job.jobId, 's1', { note: '旧返工提示', role: 'executor', limit: 3 });
+  assert.equal(ledger.get('o-1', pBlock.job.jobId).steps![0]!.reworkNote, '旧返工提示');
+  ledger.transitionJobStep('o-1', pBlock.job.jobId, 's1', { type: 'block', reason: 'explicit_blocked', detail: '缺凭据' });
+  const blockedStep = ledger.get('o-1', pBlock.job.jobId).steps![0]!;
+  assert.equal(blockedStep.status, 'blocked');
+  assert.equal(blockedStep.blockedReason, 'explicit_blocked');
+  assert.equal(blockedStep.reworkNote, undefined);
+  assert.equal('reworkNote' in blockedStep, false);
+
+  const pLost = ledger.prepare({
+    originSessionId: 'o-1', targetSnapshot: { targetId: 'host:host' }, input: {},
+    stepDefinitions: [{ stepId: 's1', title: 'Session Lost Note Step', gates: { humanGate: false } }],
+    stepId: 's1', sessionRole: 'executor', stepAttemptIndex: 1,
+  });
+  ledger.recordStepRework('o-1', pLost.job.jobId, 's1', { note: '待清理返工提示', role: 'executor', limit: 3 });
+  ledger.transitionJobStep('o-1', pLost.job.jobId, 's1', { type: 'session_lost', role: 'executor', detail: 'lost' });
+  const lostStep = ledger.get('o-1', pLost.job.jobId).steps![0]!;
+  assert.equal(lostStep.status, 'blocked');
+  assert.equal(lostStep.reworkNote, undefined);
+  assert.equal('reworkNote' in lostStep, false);
+
+  // B: sanitizeFailureReason and gateway resultObservation()/update() enforce ALLOWED_FAILURE_REASONS on read.
+  assert.equal(sanitizeFailureReason('empty-turn'), 'empty-turn');
+  assert.equal(sanitizeFailureReason('max-tokens'), 'max-tokens');
+  assert.equal(sanitizeFailureReason('synthetic-unrecognized-reason'), undefined);
+  assert.equal(sanitizeFailureReason(123), undefined);
+
+  const { gateway, dir } = createTempGateway(t);
+  const internals = gateway as unknown as {
+    state: { jobs: Array<Record<string, unknown>> };
+    resultObservation: (task: Task) => { failureReason?: string };
+    update: (job: unknown, task: Task) => void;
+    invoke: (method: string, params: Record<string, unknown>) => Promise<unknown>;
+  };
+  const origInvoke = internals.invoke.bind(gateway);
+  internals.invoke = async (method, params) => {
+    if (method === 'execution_continue') return { ok: true };
+    return origInvoke(method, params);
+  };
+
+  const pUnknown = gateway.ledger.prepare({
+    originSessionId: 'origin-1', targetSnapshot: { targetId: 'host:host' }, input: {},
+    completionPolicy: { onEmptyTurn: 'nudge_then_fail', emptyTurnMaxNudges: 1 },
+  });
+  gateway.ledger.markDispatching(pUnknown.attempt.attemptId);
+  const jobUnknown = {
+    originSessionId: 'origin-1', remote: 'host', remoteEndpoint: 'http://127.0.0.1:9',
+    taskId: 't-unk-fr', contextId: 'c-unk-fr', ledgerJobId: pUnknown.job.jobId, attemptId: pUnknown.attempt.attemptId,
+    cwd: dir, title: 'Unknown Failure Reason',
+    task: Task.toJSON(Task.fromJSON({ id: 't-unk-fr', contextId: 'c-unk-fr', status: { state: 'TASK_STATE_WORKING', timestamp: '2026-12-26T02:00:00.000Z' } })),
+  };
+  internals.state.jobs.push(jobUnknown);
+  const unknownTask = Task.fromJSON({
+    id: 't-unk-fr', contextId: 'c-unk-fr',
+    status: { state: 'TASK_STATE_FAILED', timestamp: '2026-12-26T02:01:00.000Z' },
+    metadata: { '1agents': { result: { failureReason: 'synthetic-unrecognized-reason', artifacts: [] } } },
+  });
+  assert.equal(internals.resultObservation(unknownTask).failureReason, undefined);
+  internals.update(jobUnknown, unknownTask);
+  await new Promise(resolve => setImmediate(resolve));
+  const unkAttempt = gateway.ledger.getAttempt(pUnknown.attempt.attemptId);
+  assert.equal(unkAttempt.result?.failureReason, undefined);
+  assert.equal(unkAttempt.completionAttribution, 'provider_error');
+  assert.notEqual(unkAttempt.completionAttribution, 'empty_or_truncated');
+
+  const pValid = gateway.ledger.prepare({
+    originSessionId: 'origin-1', targetSnapshot: { targetId: 'host:host' }, input: {},
+    completionPolicy: { onEmptyTurn: 'nudge_then_fail', emptyTurnMaxNudges: 1 },
+  });
+  gateway.ledger.markDispatching(pValid.attempt.attemptId);
+  const jobValid = {
+    originSessionId: 'origin-1', remote: 'host', remoteEndpoint: 'http://127.0.0.1:9',
+    taskId: 't-max-tok', contextId: 'c-max-tok', ledgerJobId: pValid.job.jobId, attemptId: pValid.attempt.attemptId,
+    cwd: dir, title: 'Valid Max Tokens Reason',
+    task: Task.toJSON(Task.fromJSON({ id: 't-max-tok', contextId: 'c-max-tok', status: { state: 'TASK_STATE_WORKING', timestamp: '2026-12-26T02:02:00.000Z' } })),
+  };
+  internals.state.jobs.push(jobValid);
+  const validTask = Task.fromJSON({
+    id: 't-max-tok', contextId: 'c-max-tok',
+    status: { state: 'TASK_STATE_FAILED', timestamp: '2026-12-26T02:03:00.000Z' },
+    metadata: { '1agents': { result: { failureReason: 'max-tokens', artifacts: [] } } },
+  });
+  assert.equal(internals.resultObservation(validTask).failureReason, 'max-tokens');
+  internals.update(jobValid, validTask);
+  await new Promise(resolve => setImmediate(resolve));
+  const validAttempt = gateway.ledger.getAttempt(pValid.attempt.attemptId);
+  assert.equal(validAttempt.result?.failureReason, 'max-tokens');
+  assert.equal(validAttempt.completionAttribution, 'empty_or_truncated');
 });
