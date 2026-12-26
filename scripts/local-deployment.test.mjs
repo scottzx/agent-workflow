@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { activateStage, assertRestartTargetAllowed, assertServiceUptimePreserved, captureRelease, checkGatewayDrain, DEFAULT_ACP_SERVICE_URL, DEFAULT_GATEWAY_URL, fileInventory, inventoryHash, materializeDependencyRoot, parseCliArgs, PROTECTED_DAEMON_LABELS, resolveReleaseTarball, rollbackActivation, sha256, sourceFiles, stageRelease, syncDesktopProfile, verifyDependencies, verifyInstalledPackage, verifyLiveCssSync, verifyRelease, verifyResolvedDependencies, verifyStage, versionSatisfies } from './local-deployment.mjs';
-import { expectedDshA2AFiles, expectedDshFiles, expectedDshPathFenceFiles, expectedRuntimeFiles, flowOriginal } from './package-embed.mjs';
+import { expectedDshA2AFiles, expectedDshFiles, expectedDshPathFenceFiles, expectedPmFiles, expectedRuntimeFiles, flowOriginal } from './package-embed.mjs';
 const sourceManifest = JSON.parse(readFileSync(new URL('../packages/service/package.json', import.meta.url), 'utf8'));
 const save = (path, value) => { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, value); };
 const saveJSON = (path, value) => save(path, JSON.stringify(value));
@@ -973,7 +973,7 @@ function captureReleasePnpmFixture(t) {
     if (target !== './package.json') save(join(service, target), 'fixture\n');
   }
   for (const target of Object.values(manifest.bin)) save(join(service, target), 'fixture\n');
-  for (const target of ['vendor/runtime/package.json', 'vendor/dsh/service-worker.js', 'vendor/dsh-a2a/index.js', 'vendor/dsh-a2a/cli.js', 'vendor/dsh-path-fence/index.js', 'vendor/dsh-path-fence/sandbox-provider.js', 'dist/workbench-ui/index.html', 'dist/workbench-ui/app.js']) save(join(service, target), 'fixture\n');
+  for (const target of ['vendor/runtime/package.json', 'vendor/pm/dist/index.js', 'vendor/dsh/service-worker.js', 'vendor/dsh-a2a/index.js', 'vendor/dsh-a2a/cli.js', 'vendor/dsh-path-fence/index.js', 'vendor/dsh-path-fence/sandbox-provider.js', 'dist/workbench-ui/index.html', 'dist/workbench-ui/app.js']) save(join(service, target), 'fixture\n');
   const patchText = ["- id: oneagents", "  name: '@1agents/acp-service'", "- id: oneagents-dsh-a2a", "  name: '@1agents/acp-service/dsh-a2a'", "- id: oneagents-path-fence", "  name: '@1agents/acp-service/path-fence'", ''].join('\n');
   save(join(service, manifest.dsh.bundle.patch), patchText);
   save(join(service, manifest.exports['./client']), 'load({id:"@1agents/acp-service"});\n');
@@ -996,10 +996,14 @@ function captureReleasePnpmFixture(t) {
   const pf = join(root, 'packages/dsh-path-fence');
   saveJSON(join(pf, 'package.json'), { name: '@1agents/dsh-path-fence', private: true, dependencies: {} });
   save(join(pf, 'dist/index.js'), 'pf'); save(join(pf, 'README.md'), 'readme');
+  const pm = join(root, 'packages/pm');
+  saveJSON(join(pm, 'package.json'), { name: '@1agents/acp-pm', private: true, dependencies: {} });
+  save(join(pm, 'dist/index.js'), 'pm'); save(join(pm, 'README.md'), 'readme');
 
   const reqVendor = [...new Set([...Object.values(manifest.exports).flatMap(value => typeof value === 'string' ? [value] : Object.values(value)), ...Object.values(manifest.bin)].map(value => value.replace(/^\.\//, '')).filter(value => value.startsWith('vendor/')))];
   for (const target of reqVendor) {
     if (target.startsWith('vendor/runtime/')) { const rel = target.slice('vendor/runtime/'.length); if (!existsSync(join(runtimeRoot, rel))) save(join(runtimeRoot, rel), 'fixture\n'); }
+    else if (target.startsWith('vendor/pm/')) { const rel = target.slice('vendor/pm/'.length); if (!existsSync(join(pm, rel))) save(join(pm, rel), 'fixture\n'); }
     else if (target.startsWith('vendor/dsh/')) { const rel = target.slice('vendor/dsh/'.length); if (!existsSync(join(plugin, 'dist', rel))) save(join(plugin, 'dist', rel), 'fixture\n'); }
     else if (target.startsWith('vendor/dsh-a2a/')) { const rel = target.slice('vendor/dsh-a2a/'.length); if (!existsSync(join(a2a, 'dist', rel))) save(join(a2a, 'dist', rel), 'fixture\n'); }
     else if (target.startsWith('vendor/dsh-path-fence/')) { const rel = target.slice('vendor/dsh-path-fence/'.length); if (!existsSync(join(pf, 'dist', rel))) save(join(pf, 'dist', rel), 'fixture\n'); }
@@ -1008,6 +1012,7 @@ function captureReleasePnpmFixture(t) {
   save(join(plugin, 'dist/client.js'), 'load({id:"@1agents/acp-service"});\n');
   const writeMap = (directory, map) => { rmSync(directory, { recursive: true, force: true }); mkdirSync(directory, { recursive: true }); for (const [rel, content] of map) save(join(directory, rel), content); };
   writeMap(join(service, 'vendor/runtime'), expectedRuntimeFiles(runtimeRoot));
+  writeMap(join(service, 'vendor/pm'), expectedPmFiles(pm));
   writeMap(join(service, 'vendor/dsh'), expectedDshFiles(plugin));
   writeMap(join(service, 'vendor/dsh-a2a'), expectedDshA2AFiles(a2a));
   writeMap(join(service, 'vendor/dsh-path-fence'), expectedDshPathFenceFiles(pf));

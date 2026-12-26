@@ -17,6 +17,7 @@ export function validateManifest(packed, source) {
   assert.equal(packed.version, source.version);
   assert.ok(!packed.private, 'Cannot publish a private package');
   assert.ok(!packed.dependencies?.['@scottzx/1acp'], 'Runtime must be embedded');
+  assert.ok(!packed.dependencies?.['@1agents/acp-pm'], 'PM package must be embedded');
   assert.ok(!packed.dependencies?.['@1agents/dsh-acp'], 'DSH plugin must be embedded');
   assert.ok(!packed.dependencies?.['@1agents/dsh-a2a'], 'DSH A2A plugin must be embedded');
   assert.deepEqual(packed.dependencies, source.dependencies, 'Packed dependencies differ from source');
