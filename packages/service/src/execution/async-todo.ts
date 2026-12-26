@@ -183,6 +183,8 @@ export const todoItemInputSchema = z.object({
   title: shortText(200),
   goal: shortText(4000),
   caseId: id.optional(),
+  /** Optional PM Issue link (global `iss_*` or local `#N`). Deliberately excluded from `contractDigest`. */
+  issueId: z.string().trim().min(1).max(128).optional(),
   dependsOn: z.array(id).max(100).default([]),
   advancePolicy: todoAdvancePolicySchema.default('coordinator'),
   submitMode: z.enum(['turn_end', 'explicit_submit', 'ticket_submit']).default('turn_end'),
@@ -265,12 +267,38 @@ export interface TodoJobLinkView extends TodoJobLink {
   readonly queueDelivery?: QueueDeliveryBinding;
 }
 
+export const todoListSchema = z.object({
+  lifecycle: todoLifecycleSchema.optional(),
+  caseId: id.optional(),
+  /** Include read-only summaries of linked PRs (default `true`, capped at the most recent 3). */
+  includePrs: z.boolean().default(true),
+  limit: z.number().int().min(1).max(100).default(50),
+  offset: z.number().int().min(0).default(0),
+}).strict();
+export type TodoListInput = z.infer<typeof todoListSchema>;
+
+/** Read-only compact summary of a PR linked to a Todo item (never persisted on the Todo board). */
+export interface TodoPrSummary {
+  readonly prId: string;
+  readonly shortRef: string;
+  readonly scopeRoot: string;
+  readonly revision: number;
+  readonly kind: 'code' | 'artifacts' | 'report';
+  readonly state: 'draft' | 'open' | 'changes_requested' | 'approved' | 'merged' | 'closed';
+  readonly latestVerdict?: 'comment' | 'request_changes' | 'approve';
+  readonly summary: string;
+  readonly filePath: string;
+  readonly updatedAt: string;
+}
+
 export interface TodoItem {
   todoId: string;
   originSessionId: string;
   title: string;
   goal: string;
   caseId?: string;
+  /** Optional PM Issue link (never included in `contractDigest`). */
+  issueId?: string;
   dependsOn: string[];
   waveId?: string;
   /**
@@ -306,6 +334,7 @@ export interface TodoItem {
 /** The read view of one todo: links projected as {@link TodoJobLinkView}, board bytes untouched. */
 export interface TodoItemView extends Omit<TodoItem, 'jobs'> {
   jobs: TodoJobLinkView[];
+  readonly prs?: readonly TodoPrSummary[];
 }
 
 export interface AsyncTodoBoard {
@@ -892,6 +921,7 @@ export function todoDispatchInputOf(todo: TodoItem): TodoItemInput {
     title: todo.title,
     goal: todo.goal,
     ...(todo.caseId !== undefined ? { caseId: todo.caseId } : {}),
+    ...(todo.issueId !== undefined ? { issueId: todo.issueId } : {}),
     dependsOn: [...todo.dependsOn],
     advancePolicy: todo.advancePolicy,
     submitMode: todo.submitMode,

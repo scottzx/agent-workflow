@@ -76,11 +76,37 @@ export function isReservedMessageId(messageId: string): boolean {
 }
 export const sessionOriginSchema = z.object({ originSessionId: id }).strict();
 export const sessionBindSchema = sessionOriginSchema.extend({ host: id, sessionId: id }).strict();
+export const sessionCapabilityRoleKindSchema = z.enum(['alice', 'bob', 'pm', 'specialist']);
+export type SessionCapabilityRoleKind = z.infer<typeof sessionCapabilityRoleKindSchema>;
+function isRoleKindConsistentWithPm(pm: boolean, roleKind: SessionCapabilityRoleKind | undefined): boolean {
+  if (roleKind === undefined) return true;
+  if (roleKind === 'alice' || roleKind === 'pm') return pm === true;
+  return pm === false;
+}
+function canonicalCapabilities(caps: SessionCapabilities): SessionCapabilities {
+  return {
+    pm: caps.pm,
+    resident: caps.resident,
+    homeCwd: caps.homeCwd,
+    ...(caps.roleKind !== undefined ? { roleKind: caps.roleKind } : {}),
+    ...(caps.roleId !== undefined ? { roleId: caps.roleId } : {}),
+  };
+}
 export const sessionCapabilitySchema = z.object({
   pm: z.boolean(),
   resident: z.boolean(),
   homeCwd: z.string().trim().min(1).max(4096),
-}).strict();
+  roleKind: sessionCapabilityRoleKindSchema.optional(),
+  roleId: z.string().trim().min(1).max(128).optional(),
+}).strict().superRefine((value, ctx) => {
+  if (!isRoleKindConsistentWithPm(value.pm, value.roleKind)) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['roleKind'],
+      message: `roleKind "${value.roleKind}" conflicts with pm=${value.pm} (alice/pm require pm=true; bob/specialist require pm=false)`,
+    });
+  }
+});
 export const sessionCapabilityDeclareSchema = sessionOriginSchema.extend({
   host: id,
   sessionId: id,
@@ -129,7 +155,13 @@ export const sessionHostMigrateSchema = z.object({
   releaseMismatchUnknown: z.boolean().optional().default(true),
 }).strict();
 
-export interface SessionCapabilities { pm: boolean; resident: boolean; homeCwd: string }
+export interface SessionCapabilities {
+  pm: boolean;
+  resident: boolean;
+  homeCwd: string;
+  roleKind?: SessionCapabilityRoleKind;
+  roleId?: string;
+}
 export interface SessionBinding {
   originSessionId: string;
   host: string;
@@ -834,6 +866,9 @@ export class SessionDelivery {
     if (!host) throw new Error('Unknown session host');
     const sessionId = normalizeSessionIdForHost(host, input.sessionId);
     if (host.kind === 'codex' && !z.uuid().safeParse(sessionId).success) throw new Error('Codex session ID must be a thread UUID');
+    if (!isRoleKindConsistentWithPm(input.capabilities.pm, input.capabilities.roleKind)) {
+      throw new Error('Session capabilities roleKind conflicts with pm boolean');
+    }
     const previous = this.store.findBinding(input.originSessionId);
     if (previous) {
       if (previous.host !== input.host || previous.sessionId !== sessionId) {
@@ -841,15 +876,27 @@ export class SessionDelivery {
       }
       if (previous.hostFingerprint !== fingerprint(host)) throw new Error(HOST_FINGERPRINT_CHANGED_ERROR);
     }
-    if (previous?.capabilities && JSON.stringify(previous.capabilities) !== JSON.stringify(input.capabilities)) {
-      throw new Error('Session capabilities are frozen; a different declaration requires a new session binding');
+    const next = canonicalCapabilities(input.capabilities);
+    const prev = previous?.capabilities;
+    if (prev) {
+      const frozenError = 'Session capabilities are frozen; a different declaration requires a new session binding';
+      if (prev.pm !== next.pm || prev.resident !== next.resident || prev.homeCwd !== next.homeCwd) {
+        throw new Error(frozenError);
+      }
+      // Allow one-time additive backfill of roleKind/roleId (undefined -> valid); once set, both are frozen.
+      if (prev.roleKind !== undefined && next.roleKind !== prev.roleKind) {
+        throw new Error(frozenError);
+      }
+      if (prev.roleId !== undefined && next.roleId !== prev.roleId) {
+        throw new Error(frozenError);
+      }
     }
     const binding: StoredBinding = previous
-      ? { ...previous, capabilities: input.capabilities }
+      ? { ...previous, capabilities: next }
       : { originSessionId: input.originSessionId, host: input.host, sessionId,
-        hostFingerprint: fingerprint(host), createdAt: new Date().toISOString(), capabilities: input.capabilities };
+        hostFingerprint: fingerprint(host), createdAt: new Date().toISOString(), capabilities: next };
     this.store.upsertBinding(binding);
-    return { originSessionId: input.originSessionId, capabilities: binding.capabilities! };
+    return { originSessionId: input.originSessionId, capabilities: { ...binding.capabilities! } };
   }
 
   /**

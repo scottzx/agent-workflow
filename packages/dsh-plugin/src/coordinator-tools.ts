@@ -145,6 +145,7 @@ function todoRow(raw: unknown): Record<string, unknown> {
     ...(todo.terminalReason !== undefined ? { terminalReason: todo.terminalReason } : {}),
     advancePolicy: todo.advancePolicy, submitMode: todo.submitMode,
     ...(todo.caseId !== undefined ? { caseId: todo.caseId } : {}),
+    ...(todo.issueId !== undefined ? { issueId: todo.issueId } : {}),
     dependsOn: Array.isArray(todo.dependsOn) ? todo.dependsOn : [],
     order: todo.order, todoRevision: todo.todoRevision,
     jobs: jobs.map(job => ({
@@ -158,6 +159,7 @@ function todoRow(raw: unknown): Record<string, unknown> {
     })),
     reviewCount: reviews.length,
     ...(latestReview ? { latestReview } : {}),
+    ...(todo.prs !== undefined ? { prs: todo.prs } : {}),
     updatedAt: todo.updatedAt,
   };
 }
@@ -175,6 +177,7 @@ async function todoList(gateway: CoordinatorGateway, ctx: CoordinatorContext, ar
     originSessionId: ctx.sessionId,
     ...(args.lifecycle !== undefined ? { lifecycle: args.lifecycle } : {}),
     ...(args.caseId !== undefined ? { caseId: args.caseId } : {}),
+    ...(args.includePrs !== undefined ? { includePrs: args.includePrs } : {}),
     ...(args.limit !== undefined ? { limit: args.limit } : {}),
     ...(args.offset !== undefined ? { offset: args.offset } : {}),
   }));

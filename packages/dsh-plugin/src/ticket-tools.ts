@@ -44,7 +44,10 @@ export function createTicketGateway(options: { url: string; token?: string }): T
         const readable = typeof body.message === 'string' && body.message.trim()
           ? body.message
           : typeof body.error === 'string' ? body.error : `网关返回 ${response.status}`;
-        throw new Error(readable);
+        const err = new Error(readable) as Error & { code?: string; status?: number };
+        if (typeof body.error === 'string' && body.error.trim()) err.code = body.error.trim();
+        err.status = response.status;
+        throw err;
       }
       return body;
     },

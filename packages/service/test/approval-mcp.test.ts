@@ -14,6 +14,7 @@ import {
   A2A_APPROVAL_MCP_TOOLS,
   COORDINATOR_LAYER_B_TOOL_NAMES,
   COORDINATOR_PROFILE_TOOLS,
+  PM_PROFILE_TOOL_NAMES,
   createA2AApprovalMcpHandler,
   runA2AApprovalMcpStdio,
 } from '../src/a2a/approval-mcp.js';
@@ -45,8 +46,9 @@ test('validateTodoGoal enforces tier-1 explicit goal checks (non-empty, >=8 code
   assert.equal(okEn.ok, true);
 });
 
-test('unified MCP exposes 8 Layer A + 5 Layer B tools for PM sessions and hides legacy a2a_* tools', async () => {
+test('unified MCP exposes 8 Layer A + 5 Layer B + 2 PM tools for PM sessions and hides legacy a2a_* tools', async () => {
   assert.deepEqual(COORDINATOR_LAYER_B_TOOL_NAMES, ['todo', 'task', 'approval', 'discover', 'observe']);
+  assert.deepEqual(PM_PROFILE_TOOL_NAMES, ['issue', 'pr']);
   assert.equal(A2A_APPROVAL_MCP_TOOLS, COORDINATOR_PROFILE_TOOLS);
   const { fetch } = fakeFetch({
     session_capability_get: () => ({ capabilities: { pm: true } }),
@@ -63,12 +65,46 @@ test('unified MCP exposes 8 Layer A + 5 Layer B tools for PM sessions and hides 
     'session_identity', 'session_bind', 'conversation_send', 'conversation_inbox',
     'room_create', 'room_members', 'room_post', 'room_history',
     'todo', 'task', 'approval', 'discover', 'observe',
+    'issue', 'pr',
   ]);
   // Legacy tool call is rejected cleanly.
   const legacy = await mcp.handleJsonRpc({
     jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'a2a_task_dispatch', arguments: {} },
   });
   assert.equal(legacy?.error?.code, -32602);
+});
+
+test('PM tools (issue/pr) are exposed and callable without PM stamp and reject identity spoofing', async () => {
+  const { calls, fetch } = fakeFetch({
+    session_capability_get: () => ({ capabilities: { pm: false, roleKind: 'bob' } }),
+    pm_issue: p => ({ ok: true, rpc: 'pm_issue', params: p }),
+    pm_pr: p => ({ ok: true, rpc: 'pm_pr', params: p }),
+  });
+  const mcp = createA2AApprovalMcpHandler({
+    gatewayUrl: 'http://127.0.0.1:36814',
+    defaultOriginSessionId: 'sess-bob',
+    defaultSessionHost: 'dsh-local',
+    fetch,
+  });
+  const listed = await mcp.handleJsonRpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) as { result: { tools: { name: string }[] } };
+  const names = listed.result.tools.map(t => t.name);
+  assert.equal(names.includes('task'), false, 'Layer B stays PM-gated');
+  assert.equal(names.includes('issue'), true, 'issue stays visible for non-PM sessions');
+  assert.equal(names.includes('pr'), true, 'pr stays visible for non-PM sessions');
+
+  const issueRes = await mcp.invokeTool('issue', { action: 'list', cwd: '/proj', scopeMode: 'subtree' });
+  assert.equal(issueRes.isError, undefined, issueRes.content[0]?.text);
+  assert.deepEqual(calls.at(-1)?.params, { action: 'list', cwd: '/proj', scopeMode: 'subtree', originSessionId: 'sess-bob' });
+
+  const prRes = await mcp.invokeTool('pr', { action: 'list', cwd: '/proj', state: 'open' });
+  assert.equal(prRes.isError, undefined, prRes.content[0]?.text);
+  assert.deepEqual(calls.at(-1)?.params, { action: 'list', cwd: '/proj', state: 'open', originSessionId: 'sess-bob' });
+
+  for (const key of ['originSessionId', 'authorKind', 'authorId', 'roleKind', 'roleId', 'actor', 'author', 'role', 'isA2AWorker', 'sandboxMode']) {
+    const forged = await mcp.invokeTool('pr', { action: 'list', [key]: 'spoof' });
+    assert.equal(forged.isError, true, `${key} must be rejected`);
+    assert.match(forged.content[0]!.text, /not accepted/);
+  }
 });
 
 test('task(dispatch) enforces mandatory Todo 4-choose-1, goal validation, remote normalization and coach stamping', async () => {

@@ -133,6 +133,7 @@ import { listWorkbenchTasksFromSource, listScopedWorkbenchTasksFromSource, filte
 import { deriveTodoRelationProjection, derivedRowKey, type TodoDerivedRelationRow, type TodoDerivedRelationScope } from './todo-relation-view.js';
 import { WORKBENCH_EVENTS_PATH, WORKBENCH_EVENT_PREVIEW_MAX_CHARS, WorkbenchEventHub } from './workbench-events.js';
 import { RoomError, RoomService, roomCreateSchema, roomHistorySchema, roomMembersSchema, roomPostSchema, type RoomWake } from './rooms.js';
+import { isPmError, PM_SCOPE_METHODS, pmErrorHttpStatus, PmGateway, resolveWorktreeOriginalCwdFromMappings, todoPrProjectionKey, type WorkerPmInfo } from './pm-gateway.js';
 import { classifyProbeError, redactForLog } from './safe-diagnostics.js';
 import { branchIsMerged, createManagedWorktree, disallowedDirtyFiles, fastForwardManagedWorktree, inspectManagedWorktree, removeManagedWorktree, worktreeIsolationRecordSchema, type WorktreeIsolationRecord } from '../execution/worktree-isolation.js';
 import { DEFAULT_ARCHIVE_AFTER_MS, DEFAULT_DEVICE_ID, DEFAULT_SENTINEL_HITS, DEFAULT_SENTINEL_WINDOW_MS, canonicalWorkspacePath, decideWorkspace, emptyWorkspaceActivity, projectWorkspaceActivity, observeWorkspaceDispatch, WORKSPACE_DECISION_CHOICES, type WorkspaceActivitySettings, type WorkspaceActivityState, type WorkspaceDecision } from '../execution/workspace-activity.js';
@@ -152,7 +153,7 @@ import {
   ASYNC_TODO_EVENT_JOB_PREFIX, AsyncTodoError, asyncTodoBoardJobId, asyncTodoQuietAnchor, buildTodoSnapshot, clipCodePoints, computeTodoCandidateSignature,
   isAsyncTodoJob, todoDispatchInputOf, todoItemInputSchema, todoJobFactsOf, todoLifecycleSchema, todoLiveLifecycle, todoNudgeDedupeKey, todoSnapshotReadiness,
   todoWaveDedupeKey, todoWaveMembers, todoWaveTerminalStatus, asyncTodoNudgeMessageId, asyncTodoWaveMessageId, validateTodoGoal,
-  type AsyncTodoBoard, type TodoItem, type TodoItemInput, type TodoItemView, type TodoSnapshot, type TodoUpdateItemInput,
+  type AsyncTodoBoard, type TodoItem, type TodoItemInput, type TodoItemView, type TodoPrSummary, type TodoSnapshot, type TodoUpdateItemInput,
 } from '../execution/async-todo.js';
 import type { AsyncTodoQueueReviewResult } from '../execution/ledger.js';
 import {
@@ -575,6 +576,8 @@ const asyncTodoUpsertSchema = z.object({ ...originFields,
   items: z.array(z.unknown()).min(1).max(50),
   expectedBoardRevision: z.number().int().min(0).optional(),
   clientRequestId: string.optional(),
+  /** Optional cwd used to normalize local `#N` `issueId` refs when the session has no `homeCwd`. */
+  cwd: z.string().trim().min(1).max(4096).optional(),
   /** Optional audit identity; it may name a coach, never a person (§6.1 permission column). */
   decidedBy: actorSchema.optional(),
 }).strict();
@@ -608,6 +611,7 @@ const asyncTodoListSchema = z.object({ ...originFields,
   /** S1: depth cap of a root expansion; only effective together with `rootTodoId`. */
   maxDepth: z.number().int().min(0).max(64).optional(),
   includePredecessors: z.boolean().optional(),
+  includePrs: z.boolean().default(true),
   limit: z.number().int().min(1).max(100).default(50),
   offset: z.number().int().min(0).default(0),
 }).strict();
@@ -1680,6 +1684,8 @@ export class RemoteAgentGateway {
   private readonly taskUpdateSignatures = new Map<string, string>();
   /** Immutable, digest-anchored workflow version history; the formal pointer is a person's decision only. */
   private readonly workflowVersions: WorkflowVersionStore;
+  /** Hierarchical PM scope/issue/PR service mounted on `<stateDirectory>/pm-index.sqlite`. */
+  readonly pm: PmGateway;
   private readonly timer: NodeJS.Timeout;
   private closed = false;
   private readonly finalizingIsolations = new Set<string>();
@@ -1878,6 +1884,15 @@ export class RemoteAgentGateway {
     this.rooms = new RoomService({ directory: this.config.stateDirectory, now: this.now,
       ...(options.roomDebounceMs !== undefined ? { debounceMs: options.roomDebounceMs } : {}),
       onWake: wakes => this.deliverRoomWakes(wakes) });
+    this.pm = new PmGateway({
+      stateDirectory: this.config.stateDirectory,
+      now: () => new Date(this.now()),
+      getWorktreeMappings: () => Object.values(this.state.worktreeIsolations ?? {}),
+      resolveWorktreeOriginalCwd: cwd => resolveWorktreeOriginalCwdFromMappings(
+        cwd,
+        Object.values(this.state.worktreeIsolations ?? {}),
+      ),
+    });
     this.timer = setInterval(() => {
       // Never silently swallow a failed round: `logReconcileError` is throttled per phase, so a persistent
       // fault is visible in the log without writing one line per poll tick.
@@ -3790,7 +3805,8 @@ export class RemoteAgentGateway {
    * read live from the ledger, so a client cannot mistake `TodoItem.lifecycle` for a Job status.
    */
   private asyncTodoProjection(originSessionId: string, todo: TodoItemView,
-    derivedRelations?: TodoDerivedRelationRow): Record<string, unknown> {
+    derivedRelations?: TodoDerivedRelationRow,
+    prs?: readonly TodoPrSummary[]): Record<string, unknown> {
     const jobs = todo.jobs.map(link => {
       let view: LedgerJobView | undefined;
       try { view = this.ledger.get(originSessionId, link.jobId); } catch { view = undefined; }
@@ -3817,11 +3833,189 @@ export class RemoteAgentGateway {
     // S1: the derived relation projection is APPENDED to the existing `{...todo, jobs}` shape. It adds
     // fields only — it never rewrites one — and it is dropped entirely when the derivation has no row
     // for this todo, so the old projection stays byte-compatible for every existing consumer.
-    return { ...todo, jobs, ...(derivedRelations ? { derivedRelations } : {}) };
+    // Phase 1B: read-only `prs` summary array is attached only when matching PRs exist.
+    return {
+      ...todo,
+      jobs,
+      ...(derivedRelations ? { derivedRelations } : {}),
+      ...(prs && prs.length > 0 ? { prs } : {}),
+    };
+  }
+
+  /**
+   * Detect whether an invocation session belongs to a dispatched A2A Worker (or read-only CR worker).
+   * Persisted `this.ledger` (hot + cold/archived) is authoritative so archived/hidden worker sessions
+   * never downgrade to `interactive` and CR `sandboxMode` never depends on remote `task.metadata`.
+   */
+  private workerPmInfoOf(originSessionId: string): WorkerPmInfo | undefined {
+    const candidates = new Set<string>([originSessionId]);
+    const canonical = this.resolveOriginSessionId(originSessionId);
+    candidates.add(canonical);
+    const aliases = this.state.sessionAliases;
+    if (aliases) {
+      for (const aliasKey of Object.keys(aliases)) {
+        const resolved = this.resolveOriginSessionId(aliasKey);
+        if (resolved === canonical || resolved === originSessionId) {
+          candidates.add(aliasKey);
+        }
+      }
+    }
+
+    const worktreeMappings = Object.values(this.state.worktreeIsolations ?? {});
+    const resolveDispatchedCwd = (rawCwd: string | undefined, isolationToken?: string): string | undefined => {
+      if (isolationToken && this.state.worktreeIsolations?.[isolationToken]?.originalCwd) {
+        return this.state.worktreeIsolations[isolationToken]!.originalCwd;
+      }
+      if (!rawCwd || !rawCwd.trim()) return undefined;
+      return resolveWorktreeOriginalCwdFromMappings(rawCwd, worktreeMappings) ?? rawCwd;
+    };
+
+    const stateJob = this.state.jobs.find(item => item.sessionId && candidates.has(item.sessionId));
+    const matches = this.ledger.findAttemptsByBackendSession([...candidates]);
+
+    let selected: { job: LedgerJob; attempt: LedgerAttempt } | undefined;
+    if (matches.length > 0) {
+      matches.sort((a, b) => {
+        const aActive = !ledgerTerminalStatuses.has(a.attempt.executionStatus);
+        const bActive = !ledgerTerminalStatuses.has(b.attempt.executionStatus);
+        if (aActive !== bActive) return aActive ? -1 : 1;
+        const aUpdated = a.attempt.updatedAt ?? '';
+        const bUpdated = b.attempt.updatedAt ?? '';
+        if (aUpdated !== bUpdated) return bUpdated.localeCompare(aUpdated);
+        const aCreated = a.attempt.createdAt ?? '';
+        const bCreated = b.attempt.createdAt ?? '';
+        if (aCreated !== bCreated) return bCreated.localeCompare(aCreated);
+        return b.attempt.attemptId.localeCompare(a.attempt.attemptId);
+      });
+      selected = matches[0];
+    } else if (stateJob?.ledgerJobId) {
+      const ledgerJob = this.ledger.findJobReadonly(stateJob.ledgerJobId);
+      const ledgerAttempt = stateJob.attemptId
+        ? this.ledger.findAttemptReadonly(stateJob.attemptId)
+        : (ledgerJob ? this.ledger.findAttemptReadonly(ledgerJob.currentAttemptId) : undefined);
+      if (ledgerJob && ledgerAttempt) {
+        selected = { job: ledgerJob, attempt: ledgerAttempt };
+      }
+    }
+
+    if (selected) {
+      const { job, attempt } = selected;
+      const attemptInput = attempt.input && typeof attempt.input === 'object' && !Array.isArray(attempt.input)
+        ? attempt.input as Record<string, unknown>
+        : undefined;
+      const snapshot = attempt.targetSnapshot && typeof attempt.targetSnapshot === 'object'
+        ? attempt.targetSnapshot as Record<string, unknown>
+        : undefined;
+      const snapshotBinding = snapshot?.binding && typeof snapshot.binding === 'object'
+        ? snapshot.binding as Record<string, unknown>
+        : undefined;
+      const isolationToken = typeof attemptInput?.isolationToken === 'string'
+        ? attemptInput.isolationToken
+        : undefined;
+      const rawCwd = typeof snapshot?.cwd === 'string' && snapshot.cwd.trim()
+        ? snapshot.cwd
+        : typeof snapshotBinding?.cwd === 'string' && snapshotBinding.cwd.trim()
+          ? snapshotBinding.cwd
+          : typeof attemptInput?.cwd === 'string' && attemptInput.cwd.trim()
+            ? attemptInput.cwd
+            : typeof job.stepRuntime?.cwd === 'string' && job.stepRuntime.cwd.trim()
+              ? job.stepRuntime.cwd
+              : (stateJob && stateJob.ledgerJobId === job.jobId ? stateJob.cwd : undefined);
+      const dispatchedCwd = resolveDispatchedCwd(rawCwd, isolationToken);
+      const matchingStateMeta = stateJob && stateJob.ledgerJobId === job.jobId && (!stateJob.attemptId || stateJob.attemptId === attempt.attemptId)
+        ? (stateJob.task as { metadata?: Record<string, unknown> } | undefined)?.metadata
+        : undefined;
+      const matchingOneAgentsMeta = matchingStateMeta && typeof matchingStateMeta === 'object'
+        && matchingStateMeta['1agents'] && typeof matchingStateMeta['1agents'] === 'object'
+        ? matchingStateMeta['1agents'] as Record<string, unknown>
+        : undefined;
+      const sandboxMode = attemptInput?.sandboxMode === 'read-only'
+        || attempt.routing?.selected?.readOnly === true
+        || matchingOneAgentsMeta?.sandboxMode === 'read-only'
+        ? 'read-only'
+        : undefined;
+
+      const currentStep = attempt.stepId
+        ? job.steps?.find(step => step.stepId === attempt.stepId)
+        : undefined;
+      const todoIdSet = new Set<string>();
+      if (attempt.asyncTodoId) todoIdSet.add(attempt.asyncTodoId);
+      if (job.asyncTodoId) todoIdSet.add(job.asyncTodoId);
+      if (currentStep?.asyncTodoId) todoIdSet.add(currentStep.asyncTodoId);
+      for (const step of job.steps ?? []) {
+        if (step.asyncTodoId) todoIdSet.add(step.asyncTodoId);
+      }
+      const boundTodoIds = [...todoIdSet];
+      const currentTodoId = attempt.asyncTodoId
+        ?? job.asyncTodoId
+        ?? currentStep?.asyncTodoId
+        ?? (boundTodoIds.length === 1 ? boundTodoIds[0] : undefined);
+
+      return {
+        jobId: job.jobId,
+        attemptId: attempt.attemptId,
+        originSessionId: job.originSessionId,
+        boundTodoIds,
+        ...(currentTodoId ? { currentTodoId } : {}),
+        ...(dispatchedCwd ? { dispatchedCwd } : {}),
+        ...(sandboxMode ? { sandboxMode } : {}),
+      };
+    }
+
+    if (!stateJob) return undefined;
+    const taskMeta = (stateJob.task as { metadata?: Record<string, unknown> } | undefined)?.metadata;
+    const oneAgentsMeta = taskMeta && typeof taskMeta === 'object' && taskMeta['1agents'] && typeof taskMeta['1agents'] === 'object'
+      ? taskMeta['1agents'] as Record<string, unknown>
+      : undefined;
+    const sandboxMode = oneAgentsMeta?.sandboxMode === 'read-only' ? 'read-only' : undefined;
+    const dispatchedCwd = resolveDispatchedCwd(stateJob.cwd);
+    return {
+      ...(stateJob.ledgerJobId ? { jobId: stateJob.ledgerJobId } : {}),
+      ...(stateJob.attemptId ? { attemptId: stateJob.attemptId } : {}),
+      ...(stateJob.originSessionId ? { originSessionId: stateJob.originSessionId } : {}),
+      ...(dispatchedCwd ? { dispatchedCwd } : {}),
+      ...(sandboxMode ? { sandboxMode } : {}),
+    };
+  }
+
+  /** Normalize local `#N` `issueId` refs in `async_todo_upsert` items to global `iss_*` ids (fail-closed). */
+  private async normalizeAsyncTodoIssueIds(
+    originSessionId: string,
+    items: readonly unknown[],
+    explicitCwd?: string,
+  ): Promise<unknown[]> {
+    const sessionCwd = explicitCwd ?? this.sessions.capabilitiesOf(originSessionId)?.homeCwd;
+    const out: unknown[] = [];
+    for (const raw of items) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        out.push(raw);
+        continue;
+      }
+      const record = raw as Record<string, unknown>;
+      if (record.delete === true || typeof record.issueId !== 'string') {
+        out.push(raw);
+        continue;
+      }
+      const trimmed = record.issueId.trim();
+      if (!trimmed || trimmed.startsWith('iss_')) {
+        out.push(raw);
+        continue;
+      }
+      try {
+        const normalizedId = await this.pm.normalizeIssueRef(trimmed, sessionCwd);
+        out.push({ ...record, issueId: normalizedId });
+      } catch (error) {
+        if (isPmError(error)) {
+          throw new AsyncTodoError('invalid', `Failed to resolve issueId "${trimmed}" (${error.code}): ${error.message}`);
+        }
+        throw error;
+      }
+    }
+    return out;
   }
 
   /** `async_todo_list`: one page of the origin's todo summaries plus the board revision and total. */
-  private asyncTodoList(input: z.output<typeof asyncTodoListSchema>): Record<string, unknown> {
+  private async asyncTodoList(input: z.output<typeof asyncTodoListSchema>): Promise<Record<string, unknown>> {
     const filter = {
       ...(input.lifecycle !== undefined ? { lifecycle: input.lifecycle } : {}),
       ...(input.caseId !== undefined ? { caseId: input.caseId } : {}),
@@ -3852,14 +4046,31 @@ export class RemoteAgentGateway {
     // A root expansion OR an explicit todoIds filter is resolved BY the derivation, so the page is
     // then exactly the derived slice — otherwise `total` (derived) and `items` (unfiltered) disagree.
     const expanded = input.rootTodoId !== undefined || input.maxDepth !== undefined || input.todoIds !== undefined;
-    const ownItems = expanded
+    const includePrs = input.includePrs !== false;
+    const ownTodos = expanded
       ? derived.scope.items
         .map(row => page.find(todo => derivedRowKey(todo) === derivedRowKey(row))
           ?? this.ledger.getAsyncTodo(input.originSessionId, row.todoId))
         .filter((todo): todo is TodoItemView => todo !== undefined)
-        .map(todo => this.asyncTodoProjection(input.originSessionId, todo, derived.rows.get(derivedRowKey(todo))))
-      : page.map(todo => this.asyncTodoProjection(input.originSessionId, todo, derived.rows.get(derivedRowKey(todo))));
+      : page;
     if (!input.includePredecessors) {
+      const predecessorOrigins = includePrs ? this.predecessorOriginsOf(input.originSessionId) : [];
+      const prMap = includePrs
+        ? await this.pm.loadTodoPrSummaries(
+          ownTodos.map(todo => ({
+            originSessionId: input.originSessionId,
+            ...(predecessorOrigins.length > 0 ? { predecessorOriginSessionIds: predecessorOrigins } : {}),
+            todoId: todo.todoId,
+          })),
+          { viewerScopeByOrigin: origin => this.sessions.capabilitiesOf(origin)?.homeCwd, limitPerTodo: 3 },
+        )
+        : undefined;
+      const ownItems = ownTodos.map(todo => this.asyncTodoProjection(
+        input.originSessionId,
+        todo,
+        derived.rows.get(derivedRowKey(todo)),
+        prMap?.get(todoPrProjectionKey(input.originSessionId, todo.todoId)),
+      ));
       return {
         boardRevision: this.asyncTodoBoardRevision(input.originSessionId),
         total: expanded ? derived.scope.pagination.total : scopedTodoIds.length,
@@ -3884,9 +4095,32 @@ export class RemoteAgentGateway {
       }
     }
     const slice = merged.slice(input.offset, input.offset + input.limit);
+    const predecessorCache = new Map<string, string[]>();
+    const predecessorsFor = (origin: string): string[] => {
+      let cached = predecessorCache.get(origin);
+      if (!cached) {
+        cached = this.predecessorOriginsOf(origin);
+        predecessorCache.set(origin, cached);
+      }
+      return cached;
+    };
+    const prMap = includePrs
+      ? await this.pm.loadTodoPrSummaries(
+        slice.map(entry => {
+          const preds = predecessorsFor(entry.origin);
+          return {
+            originSessionId: entry.origin,
+            ...(preds.length > 0 ? { predecessorOriginSessionIds: preds } : {}),
+            todoId: entry.todo.todoId,
+          };
+        }),
+        { viewerScopeByOrigin: origin => this.sessions.capabilitiesOf(origin)?.homeCwd, limitPerTodo: 3 },
+      )
+      : undefined;
     const items = slice.map(entry => {
+      const prs = prMap?.get(todoPrProjectionKey(entry.origin, entry.todo.todoId));
       if (entry.origin === input.originSessionId) {
-        return this.asyncTodoProjection(entry.origin, entry.todo, derived.rows.get(derivedRowKey(entry.todo)));
+        return this.asyncTodoProjection(entry.origin, entry.todo, derived.rows.get(derivedRowKey(entry.todo)), prs);
       }
       const predDerived = deriveTodoRelationProjection(state, {
         originSessionId: entry.origin,
@@ -3896,7 +4130,7 @@ export class RemoteAgentGateway {
         offset: 0,
       });
       return {
-        ...this.asyncTodoProjection(entry.origin, entry.todo, predDerived.rows.get(derivedRowKey(entry.todo))),
+        ...this.asyncTodoProjection(entry.origin, entry.todo, predDerived.rows.get(derivedRowKey(entry.todo)), prs),
         inheritedFromOriginSessionId: entry.origin,
       };
     });
@@ -4053,8 +4287,10 @@ export class RemoteAgentGateway {
         throw new AsyncTodoError('invalid', `atomicTaskId ${input.atomicTaskId} conflicts with the todo's own atomicTaskId ${declared}`);
       }
       contracts = [{ ...input.todo, ...(input.atomicTaskId !== undefined && declared === undefined ? { atomicTaskId: input.atomicTaskId } : {}) }];
+      contracts = await this.normalizeAsyncTodoIssueIds(originSessionId, contracts, input.cwd) as TodoItemInput[];
     } else {
       contracts = normalizeQueueTodoInputs(input.todos ?? [], { minItems: 2 });
+      contracts = await this.normalizeAsyncTodoIssueIds(originSessionId, contracts, input.cwd) as TodoItemInput[];
     }
     for (const contract of contracts) {
       const checked = validateTodoGoal(contract.goal);
@@ -4414,6 +4650,8 @@ export class RemoteAgentGateway {
         throw new Error('input.todos and input.atomicTaskId are mutually exclusive; set atomicTaskId on each todo instead');
       }
       queueTodos = normalizeQueueTodoInputs(Array.isArray(todosRaw) ? todosRaw : [todosRaw]);
+      const explicitTodosCwd = typeof input.input.cwd === 'string' ? input.input.cwd : undefined;
+      queueTodos = await this.normalizeAsyncTodoIssueIds(input.originSessionId, queueTodos, explicitTodosCwd) as TodoItemInput[];
       const { todos: _todos, ...rest } = input.input;
       input = { ...input, input: rest };
     }
@@ -9402,7 +9640,8 @@ export class RemoteAgentGateway {
     if (method === 'async_todo_upsert') {
       const input = asyncTodoUpsertSchema.parse(params);
       this.assertAsyncTodoCoachClaim(input.decidedBy, 'async_todo_upsert');
-      const result = this.ledger.upsertAsyncTodos(input.originSessionId, input.items as TodoUpdateItemInput[], {
+      const normalizedItems = await this.normalizeAsyncTodoIssueIds(input.originSessionId, input.items, input.cwd);
+      const result = this.ledger.upsertAsyncTodos(input.originSessionId, normalizedItems as TodoUpdateItemInput[], {
         ...(input.expectedBoardRevision !== undefined ? { expectedBoardRevision: input.expectedBoardRevision } : {}),
         ...(input.clientRequestId !== undefined ? { clientRequestId: input.clientRequestId } : {}),
         ...(input.decidedBy !== undefined ? { decidedBy: input.decidedBy } : {}),
@@ -9696,6 +9935,24 @@ export class RemoteAgentGateway {
       const result = this.rotateSession(sessionRotateSchema.parse(params));
       void this.reconcile().catch(() => {});
       return result;
+    }
+    // Private SuperAgent PM scope RPCs: intentionally absent from REMOTE_AGENT_METHODS / manifest.
+    if (method === 'pm_scope_register') return this.pm.scopeRegister(params);
+    if (method === 'pm_scope_update') return this.pm.scopeUpdate(params);
+    if (method === 'pm_scope_archive') return this.pm.scopeArchive(params);
+    if (method === 'pm_scope_list') return this.pm.scopeList(params);
+    // Private PM tool RPCs: intentionally absent from REMOTE_AGENT_METHODS / manifest.
+    if (method === 'pm_issue') {
+      return this.pm.executeIssue(params, {
+        capabilitiesOf: id => this.sessions.capabilitiesOf(id),
+        workerInfoOf: id => this.workerPmInfoOf(id),
+      });
+    }
+    if (method === 'pm_pr') {
+      return this.pm.executePr(params, {
+        capabilitiesOf: id => this.sessions.capabilitiesOf(id),
+        workerInfoOf: id => this.workerPmInfoOf(id),
+      });
     }
     // PRIVATE ops RPC: controlled host-entry migration. Deliberately absent from REMOTE_AGENT_METHODS
     // and the published /manifest (byte-exact snapshot); reachable only over loopback /invoke.
@@ -11240,6 +11497,7 @@ export class RemoteAgentGateway {
       ? (baseInput.deliveryMode ?? baseDeclaredResult?.deliveryMode ?? baseAttempt?.routing?.selected?.deliveryMode ?? baseA2aJob?.deliveryMode)
       : undefined;
     const executorDeliveryMode = rawExecutorMode !== undefined ? deliveryModeSchema.safeParse(rawExecutorMode).data : undefined;
+    const stepReadOnly = readOnly || (input.role === 'checker' && (slotConfig?.blind ?? true));
     const baseDispatchPrompt = readOnly ? input.prompt + '\n\n[Routing constraint: this turn must run read-only; do not modify repository files, commit, or push.]' : input.prompt;
     let prepared;
     try {
@@ -11248,6 +11506,7 @@ export class RemoteAgentGateway {
         input: { ...(resolved.cwd ? { cwd: resolved.cwd } : {}), ...(resolved.agentPreset ? { agentPreset: resolved.agentPreset } : {}),
           ...(route ? { provider: route.provider, model: route.model } : {}),
           ...(executorDeliveryMode ? { deliveryMode: executorDeliveryMode } : {}),
+          ...(stepReadOnly ? { sandboxMode: 'read-only' as const } : {}),
           prompt: baseDispatchPrompt },
         stepId: input.stepId, sessionRole: input.role, stepAttemptIndex: step?.attemptCount ?? 1,
       });
@@ -11312,7 +11571,7 @@ export class RemoteAgentGateway {
               ...(stepResultContract ? { resultContract: stepResultContract } : {}),
               ...(candidateProvider && candidateModel ? { provider: candidateProvider, model: candidateModel } : {}),
               // Preserve the legacy blind-checker sandbox even when no routingProfile is declared.
-              ...(readOnly || (input.role === 'checker' && (slotConfig?.blind ?? true)) ? { sandboxMode: 'read-only' as const } : {}),
+              ...(stepReadOnly ? { sandboxMode: 'read-only' as const } : {}),
               execution: {
                 jobId: job.jobId,
                 attemptId: prepared.attempt.attemptId,
@@ -13190,6 +13449,7 @@ export class RemoteAgentGateway {
     // SSE stream, or the process keeps a live socket and a heartbeat timer forever.
     this.workbenchEvents.close();
     this.rooms?.close();
+    await this.pm.close();
     // Exit is a durability boundary: persist any pending coalesced write before releasing storage. Best-effort:
     // a state directory already removed (teardown) must not turn close() into a throw.
     try { this.flush(); } catch { /* storage already gone */ }
@@ -14359,7 +14619,7 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
       if (req.headers.origin) return json(res, 403, { error: 'Browser-origin invocation is not allowed' });
       const request = z.object({ method: string.optional(), capability: string.optional(), params: z.unknown() }).parse(await body(req));
       rejectedMethod = request.method ?? request.capability;
-      if (rejectedMethod === 'session_capability_declare' || rejectedMethod === 'session_rotate') {
+      if (rejectedMethod === 'session_capability_declare' || rejectedMethod === 'session_rotate' || (rejectedMethod !== undefined && PM_SCOPE_METHODS.has(rejectedMethod))) {
         const expected = Buffer.from(process.env[gateway.config.superagentCapabilityTokenEnv] ?? '');
         const supplied = Buffer.from(String(req.headers['x-1agents-superagent-token'] ?? ''));
         if (expected.length === 0 || supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
@@ -14408,6 +14668,14 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
       }
       if (error instanceof CaseDagError) return json(res, error.code === 'not_found' ? 404 : error.code === 'conflict' ? 409 : error.code === 'forbidden' ? 403 : 400,
         { error: error.code, message: error.message });
+      if (isPmError(error)) {
+        return json(res, pmErrorHttpStatus(error.code), {
+          error: error.code,
+          message: error.message,
+          retryable: false,
+          ...(error.details ? { details: error.details } : {}),
+        });
+      }
       // P1: a deterministic 400 gets ONE redacted audit line. It names the status/method/originSessionId/
       // kind and — for a ZodError only — `issues: [{ path, code }]`. It never carries the prompt, the raw
       // params, a token, a secret or a header. An optional `onInvokeRejected` lets a host record it too.

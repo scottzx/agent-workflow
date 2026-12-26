@@ -19,6 +19,7 @@ import type { A2AHostControls } from './a2a.js';
 import { HANDOFF_PATH, HANDOFF_TOOLS, type HandoffTool } from './handoff-spec.js';
 import { CONVERSATION_MCP_SERVER_NAME } from './mcp-registry.js';
 import { COORDINATOR_TOOL_NAMES, coordinatorMcpTools } from './coordinator-spec.js';
+import { PM_TOOL_NAMES, pmMcpTools, validatePmArguments } from './pm-spec.js';
 import { ROLE_RULES_PATH, ROLE_RULES_TOOL, roleRulesArguments, type RoleRulesPhaseName } from './role-rules-spec.js';
 import { TICKET_PATH, TICKET_TOOL_SPECS, ticketMcpTools, validateTicketArguments, type TicketTool } from './ticket-spec.js';
 import { TASK_SUBMIT_PATH, TASK_SUBMIT_TOOL, taskSubmitMcpTool, validateTaskSubmitArguments } from './explicit-submit-spec.js';
@@ -38,6 +39,8 @@ export const CONVERSATION_INBOX_PATH = '/1agents-acp/conversation/inbox';
 export const SESSION_BIND_PATH = '/1agents-acp/conversation/bind';
 /** The stdio fallback's loopback callback for the Layer B coordinator tools. */
 export const COORDINATOR_MCP_PATH = '/1agents-acp/coordinator';
+/** The stdio fallback's loopback callback for PM collaboration tools (`issue`, `pr`). */
+export const PM_MCP_PATH = '/1agents-acp/pm';
 /** Layer A room tools use their own authenticated loopback endpoint for the stdio fallback. */
 export const ROOM_MCP_PATH = '/1agents-acp/rooms';
 /** DSH host Timeline tools bridge endpoint for the stdio fallback (per-session HMAC authenticated). */
@@ -514,6 +517,10 @@ export interface ReviewMcpHttpHandlers {
   coordinatorPm?: (sessionId: string) => Promise<boolean>;
   /** Per-session allowed coordinator tools derived from `CapabilityPack[]`; takes precedence over `coordinatorPm`. */
   allowedCoordinatorTools?: (sessionId: string) => Promise<ReadonlySet<string>>;
+  /** PM collaboration tools (`issue`, `pr`), resolved independently from Layer B coordinator tools. */
+  runPm?: (sessionId: string, tool: string, args: Record<string, unknown>) => Promise<string>;
+  /** Per-session allowed PM tools derived from `CapabilityPack('pm')`; never blocked by A2A worker status. */
+  allowedPmTools?: (sessionId: string) => Promise<ReadonlySet<string>>;
   /** Whether the session is running an A2A execution task; `false` hides the ticket/handoff tools. */
   hasA2AExecution?: (sessionId: string) => boolean;
   /** False on hosts with inbound A2A disabled; hides and rejects the A2A-only submit tool. */
@@ -596,6 +603,8 @@ export class ReviewHandBack {
     defaultHost?: string;
     /** Present only when this session may see the Layer B coordinator tools (not running an A2A task). */
     coordinator?: { url: string };
+    /** PM collaboration tools loopback callback; injected even for active A2A Worker sessions. */
+    pm?: { url: string };
     /** Layer A rooms remain available while a task runs; the URL is injected whenever the host has rooms. */
     room?: { url: string };
     /** Optional DSH Timeline loopback callback for the stdio fallback. */
@@ -627,6 +636,7 @@ export class ReviewHandBack {
         { name: 'ONEAGENTS_CONVERSATION_INBOX_URL', value: new URL(CONVERSATION_INBOX_PATH, origin).href },
         { name: 'ONEAGENTS_SESSION_BIND_URL', value: new URL(SESSION_BIND_PATH, origin).href },
         ...(options.coordinator ? [{ name: 'ONEAGENTS_COORDINATOR_URL', value: options.coordinator.url }] : []),
+        ...(options.pm ? [{ name: 'ONEAGENTS_PM_URL', value: options.pm.url }] : []),
         ...(options.room ? [{ name: 'ONEAGENTS_ROOM_URL', value: options.room.url }] : []),
         ...(options.timeline ? [{ name: 'ONEAGENTS_TIMELINE_URL', value: options.timeline.url }] : []),
         { name: 'ONEAGENTS_REVIEW_SESSION', value: sessionId },
@@ -820,6 +830,41 @@ export class ReviewHandBack {
     };
   }
 
+  /** The stdio fallback's PM collaboration tools (`issue`, `pr`); independent of Layer B coordinator gating. */
+  pmHandler(
+    run: (sessionId: string, tool: string, args: Record<string, unknown>) => Promise<string>,
+    options: { allowedTools?: (sessionId: string) => Promise<ReadonlySet<string>> } = {},
+  ) {
+    return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+      const reply = replier(res), call = await this.authorized(req, reply);
+      if (!call) return;
+      if (call.body.tool === '__pm_visibility__') {
+        if (options.allowedTools) {
+          try {
+            const allowed = await options.allowedTools(call.sessionId);
+            const tools = PM_TOOL_NAMES.filter(name => allowed.has(name));
+            return reply(200, { text: JSON.stringify({ tools }) });
+          } catch {
+            return reply(200, { text: JSON.stringify({ tools: [] }) });
+          }
+        }
+        return reply(200, { text: JSON.stringify({ tools: [...PM_TOOL_NAMES] }) });
+      }
+      const tool = call.body.tool, args = call.body.arguments ?? {};
+      if (typeof tool !== 'string' || !PM_TOOL_NAMES.includes(tool as never) || typeof args !== 'object' || Array.isArray(args)) {
+        return reply(400, { error: 'Unknown PM tool or invalid arguments' });
+      }
+      const validated = validatePmArguments(tool, args);
+      if ('error' in validated) return reply(400, { error: validated.error });
+      try { reply(200, { text: await run(call.sessionId, tool, validated.value) }); }
+      catch (error) {
+        const code = (error as { code?: unknown } | null)?.code;
+        const status = pmErrorHttpStatus(code);
+        reply(status, { error: error instanceof Error ? error.message : String(error), ...(typeof code === 'string' ? { code } : {}) });
+      }
+    };
+  }
+
   /** The stdio fallback's Layer A room tools; same authenticated session boundary as conversation send. */
   roomHandler(run: (sessionId: string, tool: string, args: Record<string, unknown>) => Promise<string>) {
     return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
@@ -921,6 +966,21 @@ export class ReviewHandBack {
         const coordinatorTools = allowedCoordinator.size > 0
           ? coordinatorMcpTools().filter(tool => allowedCoordinator.has(tool.name))
           : [];
+        // PM collaboration tools (`issue`, `pr`): resolved independently of coordinator delegation
+        // so active A2A Worker sessions still receive `issue`/`pr` without opening Layer B.
+        let allowedPm: ReadonlySet<string> = new Set();
+        if (handlers.runPm) {
+          try {
+            allowedPm = handlers.allowedPmTools
+              ? await handlers.allowedPmTools(sessionId)
+              : new Set(PM_TOOL_NAMES);
+          } catch {
+            allowedPm = new Set();
+          }
+        }
+        const pmTools = allowedPm.size > 0
+          ? pmMcpTools().filter(tool => allowedPm.has(tool.name))
+          : [];
         let timelineTools: readonly McpBridgedToolDef[] = [];
         if (handlers.listTimelineTools) {
           try {
@@ -928,7 +988,7 @@ export class ReviewHandBack {
             timelineTools = candidate.length > 0 && await checkPm() ? [] : candidate;
           } catch { timelineTools = []; }
         }
-        return send({ tools: [...(a2aToolsVisible ? [...coreTools, ...A2A_MCP_TOOLS] : coreTools), ...coordinatorTools, ...timelineTools] });
+        return send({ tools: [...(a2aToolsVisible ? [...coreTools, ...A2A_MCP_TOOLS] : coreTools), ...coordinatorTools, ...pmTools, ...timelineTools] });
       }
       if (method === 'tools/call') {
         const name = params.name;
@@ -937,6 +997,7 @@ export class ReviewHandBack {
         if (typeof name !== 'string'
           || (!REVIEW_MCP_TOOLS.some(tool => tool.name === name)
             && !COORDINATOR_TOOL_NAMES.includes(name as never)
+            && !PM_TOOL_NAMES.includes(name as never)
             && !DSH_TIMELINE_TOOL_NAMES.includes(name as never))) {
           return fail(-32602, `Unknown tool: ${String(name)}`);
         }
@@ -1021,6 +1082,13 @@ export class ReviewHandBack {
       try { return text(await handlers.runCoordinator(sessionId, name, (rawArgs ?? {}) as Record<string, unknown>)); }
       catch (error) { return failure(message(error)); }
     }
+    if (PM_TOOL_NAMES.includes(name as never)) {
+      if (!handlers.runPm) return failure('This MCP server was started without its DSH session binding');
+      const validated = validatePmArguments(name, rawArgs);
+      if ('error' in validated) return failure(validated.error);
+      try { return text(await handlers.runPm(sessionId, name, validated.value)); }
+      catch (error) { return failure(message(error)); }
+    }
     if (isDshTimelineToolName(name)) {
       if (handlers.coordinatorPm && await handlers.coordinatorPm(sessionId).catch(() => false)) {
         return failure(PM_TIMELINE_DISABLED_ERROR);
@@ -1052,6 +1120,30 @@ export class ReviewHandBack {
       catch (error) { return failure(message(error)); }
     }
     return failure(`Unknown tool: ${name}`);
+  }
+}
+
+function pmErrorHttpStatus(code: unknown): number {
+  switch (code) {
+    case 'PM_ROLE_FORBIDDEN':
+    case 'PM_SCOPE_FORBIDDEN':
+      return 403;
+    case 'PM_NOT_FOUND':
+      return 404;
+    case 'PM_REVISION_CONFLICT':
+    case 'PM_IDEMPOTENCY_CONFLICT':
+    case 'PM_INVALID_STATE':
+    case 'PM_LINK_CYCLE':
+      return 409;
+    case 'PM_SUMMARY_TOO_LARGE':
+    case 'PM_BODY_TOO_LARGE':
+      return 413;
+    case 'PM_SCOPE_UNREGISTERED':
+      return 400;
+    case 'PM_INDEX_UNAVAILABLE':
+      return 422;
+    default:
+      return 409;
   }
 }
 

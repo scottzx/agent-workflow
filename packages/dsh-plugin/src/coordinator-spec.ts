@@ -138,7 +138,9 @@ export const todoItemProperty: CoordinatorProperty = {
   type: 'object', description: '一项动态 Todo；非删除项必须提供明确 goal（≥8 字符，禁止占位词）。', additionalProperties: false,
   properties: {
     todoId: todoStr('稳定 Todo ID。', 512), title: todoStr('标题。', 200), goal: todoStr('目标（≥8 字符，明确要完成什么）。', 4000),
-    caseId: todoStr('可选 Case 分组。', 512), dependsOn: todoIdsArray('会话层依赖。'),
+    caseId: todoStr('可选 Case 分组。', 512),
+    issueId: todoStr('可选关联 PM Issue（全局 iss_* 或当前目录 #N）。', 128),
+    dependsOn: todoIdsArray('会话层依赖。'),
     waveId: todoStr('可选波次 ID。', 512), replacesTodoId: todoStr('被替代 Todo；落盘保留历史。', 512),
     advancePolicy: { type: 'string', description: '仅横向派单与整单终验；不控制纵向释放。', enum: ['coordinator', 'auto_advance', 'person'] },
     submitMode: { type: 'string', description: '原生交卷模式。', enum: ['turn_end', 'explicit_submit', 'ticket_submit'] },
@@ -191,6 +193,7 @@ export const COORDINATOR_TOOLS: readonly CoordinatorToolSpec[] = [
       action: { type: 'string', enum: ['list', 'update'], description: 'list（查询）或 update（创建/更新/删除）；省略时有 items 则为 update，否则为 list。' },
       lifecycle: { type: 'string', description: 'list：生命周期过滤。', enum: ['active', 'parked_waiting', 'blocked_human', 'terminal'] },
       caseId: todoStr('list：Case 分组过滤。', 512),
+      includePrs: todoBool('list：是否附带关联 PR 只读摘要（默认 true，最近最多 3 条）。'),
       limit: { type: 'integer', description: 'list：每页条数 1..100。', minimum: 1, maximum: 100 },
       offset: { type: 'integer', description: 'list：非负偏移。', minimum: 0 },
       items: { type: 'array', description: 'update：1..50 项待办；delete=true 仅允许 {todoId, delete:true}。', minItems: 1, maxItems: 50, items: todoItemProperty },
