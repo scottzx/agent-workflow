@@ -7,6 +7,7 @@ import {
   installModelSelectStyles,
 } from './model-select.js';
 import { registerWorkbenchPanel } from './workbench-panel.js';
+import { openSessionSafe } from './a2a-subagent-ui.js';
 import { createA2ASidebarVisibility } from './a2a-sidebar-visibility.js';
 import { mountAcpSidebarStatus } from './acp-sidebar-status.js';
 import { registerRowConfigPanels } from './row-config-panel.js';
@@ -248,9 +249,29 @@ export function apply(ctx) {
     for (const id of blockedSessions) ctx.conversation.blocks.set(id, undefined);
     blockedSessions.clear();
   });
+  const isActiveWriteHandleError = message => typeof message === 'string'
+    && /already owned by an active write handle/i.test(message);
+  const tryHostSwitcherTakeover = id => {
+    const fn = globalThis.window?.__DSH_HOST_SWITCHER__?.tryTakeOverLockedSession;
+    if (typeof fn !== 'function') return Promise.resolve({ handled: false });
+    try {
+      return Promise.resolve(fn(id)).catch(() => ({ handled: false }));
+    } catch {
+      return Promise.resolve({ handled: false });
+    }
+  };
   const publish = (id, value) => {
     native.set(id, value);
-    block(id, value?.writable === false ? t(value.blocked === 'active-writer' ? 'activeWriter' : 'error') : undefined);
+    if (value?.writable === false && value?.blocked === 'active-writer') {
+      block(id, t('activeWriter'));
+      void tryHostSwitcherTakeover(id).then(res => {
+        if (!disposed && res?.handled === true && native.get(id) === value) {
+          block(id, undefined);
+        }
+      });
+    } else {
+      block(id, value?.writable === false ? t('error') : undefined);
+    }
     notify(id);
   };
   const load = id => {
@@ -268,6 +289,17 @@ export function apply(ctx) {
         return value;
       }).catch(error => {
         if (!current() || controller.signal.aborted) return undefined;
+        if (isActiveWriteHandleError(error?.message)) {
+          return tryHostSwitcherTakeover(id).then(res => {
+            if (!current() || controller.signal.aborted) return undefined;
+            if (res?.handled === true) {
+              block(id, undefined);
+              return undefined;
+            }
+            block(id, t('error') + ': ' + error.message);
+            throw error;
+          });
+        }
         block(id, t('error') + ': ' + error.message);
         throw error;
       }).finally(() => { if (pending.get(id) === request) pending.delete(id); });
@@ -476,6 +508,20 @@ export function apply(ctx) {
     const disposeSidebarStatus = mountAcpSidebarStatus(subCtx, a2aVisibility, {
       getSelectedPreset: id => selectedPresets.get(id),
     });
+    if (globalThis.window?.__DSH_EMBED_MODE__ && typeof globalThis.window.__DSH_EMBED_OPEN_SESSION__ !== 'function') {
+      const opener = sid => openSessionSafe(subCtx, sid, { fromEmbedParent: true });
+      globalThis.window.__DSH_EMBED_OPEN_SESSION__ = opener;
+      if (globalThis.window.__DSH_EMBED_PENDING_SESSION__) {
+        void openSessionSafe(subCtx, globalThis.window.__DSH_EMBED_PENDING_SESSION__, { fromEmbedParent: true });
+      }
+      const releaseOpener = () => {
+        if (globalThis.window?.__DSH_EMBED_OPEN_SESSION__ === opener) {
+          delete globalThis.window.__DSH_EMBED_OPEN_SESSION__;
+        }
+      };
+      if (typeof subCtx.effect === 'function') subCtx.effect(() => releaseOpener);
+      else if (typeof ctx.effect === 'function') ctx.effect(() => releaseOpener);
+    }
     if (typeof subCtx.effect === 'function') subCtx.effect(() => disposeSidebarStatus);
     else if (typeof ctx.effect === 'function') ctx.effect(() => disposeSidebarStatus);
   };
