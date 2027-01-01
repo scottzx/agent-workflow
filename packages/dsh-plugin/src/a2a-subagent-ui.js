@@ -430,6 +430,24 @@ function ensureSessionSummaryRegistered(ctx, sessionId, options = {}) {
   }
 }
 
+function notifyEmbedParentSession(sessionId, options) {
+  if (options?.fromEmbedParent) return;
+  const win = globalThis.window;
+  if (!win || !win.__DSH_EMBED_MODE__ || !win.parent || win.parent === win) return;
+  if (typeof win.parent.postMessage !== 'function') return;
+  try {
+    win.parent.postMessage(
+      {
+        type: 'dreammate:embed-session-selected',
+        targetKey: typeof win.__DSH_EMBED_MODE__.targetKey === 'string' ? win.__DSH_EMBED_MODE__.targetKey : '',
+        sessionId,
+        urgent: false,
+      },
+      win.location?.origin || '*',
+    );
+  } catch { /* Best-effort cross-frame handoff hint. */ }
+}
+
 /**
  * Safely open a DSH session in the main workspace view.
  * Refreshes session list / stale `blank: true` projections before calling `uiWorkspace.openSession`,
@@ -439,6 +457,7 @@ function ensureSessionSummaryRegistered(ctx, sessionId, options = {}) {
  */
 export async function openSessionSafe(ctx, sessionId, options = {}) {
   if (!ctx || typeof sessionId !== 'string' || !sessionId) return false;
+  notifyEmbedParentSession(sessionId, options);
   const getSummary = () => ctx.sessions?.list?.getSnapshot?.()?.byId?.[sessionId];
   if (!getSummary() && typeof ctx.sessions?.refresh === 'function') {
     try { await ctx.sessions.refresh(); } catch { /* Best-effort session list sync. */ }
@@ -488,6 +507,7 @@ export async function openSessionSafe(ctx, sessionId, options = {}) {
  */
 export async function openSessionAsideSafe(ctx, sessionId, options = {}) {
   if (!ctx || typeof sessionId !== 'string' || !sessionId) return false;
+  notifyEmbedParentSession(sessionId, options);
   const getSummary = () => ctx.sessions?.list?.getSnapshot?.()?.byId?.[sessionId];
   if (!getSummary() && typeof ctx.sessions?.refresh === 'function') {
     try { await ctx.sessions.refresh(); } catch { /* Ignore. */ }
