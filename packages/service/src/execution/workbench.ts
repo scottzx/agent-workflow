@@ -1198,7 +1198,7 @@ function todoTraceStats(ledger: LedgerState, todo: TodoItem, attemptsByJob: Work
     const attempts = attemptsByJob.get(job.jobId) ?? [];
     attemptCount += attempts.length;
     for (const attempt of attempts) {
-      if (attempt.previousAttemptId !== undefined || TRACE_RETRY_STATUSES.has(attempt.executionStatus)) retryCount += 1;
+      if (attempt.previousAttemptId !== undefined || (!attempt.supersededByAttemptId && TRACE_RETRY_STATUSES.has(attempt.executionStatus))) retryCount += 1;
     }
     if (TRACE_DURATION_JOB_STATUSES.has(job.executionStatus)) {
       for (const attempt of attempts) {

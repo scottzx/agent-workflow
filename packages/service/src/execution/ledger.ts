@@ -226,6 +226,8 @@ export interface LedgerAttempt {
   completionAttribution?: TurnCompletionAttribution;
   /** Prevents a re-entrant `update()` from re-evaluating an attempt after a nudge/retry continue was already queued. */
   completionPolicyDispatched?: 'nudge' | 'retry';
+  /** Set when a later attempt on the same job explicitly superseded this paused/preheat round. */
+  supersededByAttemptId?: string;
 }
 /**
  * Which workflow a job was seeded from, frozen at prepare time. `source: 'file'` names a first-class
@@ -396,6 +398,8 @@ export interface LedgerPrepareInput {
    * continuing or replaying under the same `clientRequestId`, without creating a duplicate attempt.
    */
   submissionUnknownConvergence?: 'awaiting_options';
+  /** Trusted adapter only: when continuing from an awaiting-options preheat still in submitted/working, also supersede the job's current non-terminal attempt. */
+  supersedePreviousAttempt?: boolean;
   /** Optional job-level submit mode and layered completion-policy patch (Tier 2). */
   submitMode?: StepSubmitMode;
   completionPolicy?: CompletionPolicyPatch;
@@ -1428,6 +1432,111 @@ export class JobLedger {
         this.event(state, state.jobs[attempt.jobId]!, attemptId, 'attempt.submission_unknown', { reason: 'restart_during_dispatch' });
       }
       return ids;
+    });
+  }
+  /**
+   * Reconcile historical or drifted `inFlightAttemptIds` entries without touching genuine concurrent work:
+   *  - Rule 1: non-current paused (`input_required`/`auth_required`) attempts with a real `previousAttemptId`
+   *    successor are closed as `canceled` with `supersededByAttemptId` set to that successor.
+   *  - Rule 2: when no cancellation record is still active for the job, orphaned non-terminal attempts on a
+   *    `canceled` job (with no active wrapper) or paused attempts on any terminal job (without a real
+   *    `previousAttemptId` successor) are closed as `canceled` without fabricating `supersededByAttemptId`.
+   *  - Rule 3: any job whose cached `inFlightAttemptIds` drifted from its attempts (including reverse drift
+   *    where the cache is `[]` while live in-flight attempts exist) is re-refreshed.
+   * Zero-write fast path when nothing needs healing; terminal jobs keep their `executionStatus`, so the
+   * Async Todo / Heartbeat quiet window is never reset.
+   */
+  reconcileStaleInFlightAttempts(options: {
+    activeWrapperAttemptIds?: ReadonlySet<string>;
+    activeCancellationJobIds?: ReadonlySet<string>;
+    now?: string;
+  } = {}): { healed: number; attemptIds: string[]; jobIds: string[] } {
+    const liveInFlightJobIds = new Set<string>();
+    for (const attempt of Object.values(this.state.attempts)) {
+      if (inFlight(attempt)) liveInFlightJobIds.add(attempt.jobId);
+    }
+    const candidateJobIds: string[] = [];
+    for (const job of Object.values(this.state.jobs)) {
+      if (!job.inFlightAttemptIds.length && !liveInFlightJobIds.has(job.jobId)) continue;
+      const attempts = this.attemptsFor(job.jobId);
+      const supersededBy = new Map<string, string>();
+      for (const attempt of attempts) {
+        if (attempt.previousAttemptId) supersededBy.set(attempt.previousAttemptId, attempt.attemptId);
+      }
+      const cancellationActive = Boolean(options.activeCancellationJobIds?.has(job.jobId));
+      let needsHeal = false;
+      for (const attempt of attempts) {
+        if (!['prepared', 'dispatching', 'accepted'].includes(attempt.submissionStatus) || terminal.has(attempt.executionStatus)) continue;
+        const paused = attempt.executionStatus === 'input_required' || attempt.executionStatus === 'auth_required';
+        const successorId = supersededBy.get(attempt.attemptId);
+        if (attempt.attemptId !== job.currentAttemptId && paused && successorId !== undefined) {
+          needsHeal = true; break;
+        }
+        if (!cancellationActive) {
+          if (job.executionStatus === 'canceled' && !options.activeWrapperAttemptIds?.has(attempt.attemptId)) {
+            needsHeal = true; break;
+          }
+          if (terminal.has(job.executionStatus) && paused) {
+            needsHeal = true; break;
+          }
+        }
+      }
+      if (!needsHeal) {
+        const expected = attempts.filter(inFlight).map(attempt => attempt.attemptId);
+        if (expected.length !== job.inFlightAttemptIds.length || expected.some((id, index) => job.inFlightAttemptIds[index] !== id)) {
+          needsHeal = true;
+        }
+      }
+      if (needsHeal) candidateJobIds.push(job.jobId);
+    }
+    if (!candidateJobIds.length) return { healed: 0, attemptIds: [], jobIds: [] };
+    const timestamp = options.now ?? now();
+    return this.mutate(state => {
+      const healedAttemptIds: string[] = [];
+      const healedJobIds = new Set<string>();
+      for (const jobId of candidateJobIds) {
+        const job = state.jobs[jobId];
+        if (!job) continue;
+        const attempts = this.attemptsOf(state, jobId);
+        const supersededBy = new Map<string, string>();
+        for (const attempt of attempts) {
+          if (attempt.previousAttemptId) supersededBy.set(attempt.previousAttemptId, attempt.attemptId);
+        }
+        const cancellationActive = Boolean(options.activeCancellationJobIds?.has(job.jobId));
+        let touched = false;
+        for (const attempt of attempts) {
+          if (!['prepared', 'dispatching', 'accepted'].includes(attempt.submissionStatus) || terminal.has(attempt.executionStatus)) continue;
+          const paused = attempt.executionStatus === 'input_required' || attempt.executionStatus === 'auth_required';
+          const successorId = supersededBy.get(attempt.attemptId);
+          if (attempt.attemptId !== job.currentAttemptId && paused && successorId !== undefined) {
+            if (this.supersedeAttempt(state, job, attempt, successorId, timestamp, 'historical_superseded_reconcile')) {
+              healedAttemptIds.push(attempt.attemptId);
+              touched = true;
+            }
+            continue;
+          }
+          if (cancellationActive) continue;
+          if (job.executionStatus === 'canceled' && !options.activeWrapperAttemptIds?.has(attempt.attemptId)) {
+            if (this.settleOrphanedAttemptOnTerminalJob(state, job, attempt, timestamp, 'orphaned_on_canceled_job')) {
+              healedAttemptIds.push(attempt.attemptId);
+              touched = true;
+            }
+          } else if (terminal.has(job.executionStatus) && paused) {
+            if (this.settleOrphanedAttemptOnTerminalJob(state, job, attempt, timestamp, 'paused_on_terminal_job')) {
+              healedAttemptIds.push(attempt.attemptId);
+              touched = true;
+            }
+          }
+        }
+        const expected = attempts.filter(inFlight).map(attempt => attempt.attemptId);
+        const drifted = expected.length !== job.inFlightAttemptIds.length
+          || expected.some((id, index) => job.inFlightAttemptIds[index] !== id);
+        if (touched || drifted) {
+          this.refresh(state, job);
+          healedJobIds.add(job.jobId);
+        }
+      }
+      return { healed: healedAttemptIds.length, attemptIds: healedAttemptIds, jobIds: [...healedJobIds] };
     });
   }
   /**
@@ -3243,7 +3352,55 @@ export class JobLedger {
     return { job: clone(job), attempt: clone(match), idempotent: true };
   }
 
-  prepare(input: LedgerPrepareInput): { job: LedgerJob; attempt: LedgerAttempt; idempotent: boolean } {
+  private supersedeAttempt(
+    state: LedgerState,
+    job: LedgerJob,
+    attempt: LedgerAttempt,
+    supersededByAttemptId: string,
+    timestamp: string,
+    reason: string,
+  ): boolean {
+    if (terminal.has(attempt.executionStatus) || !['prepared', 'dispatching', 'accepted'].includes(attempt.submissionStatus)) {
+      return false;
+    }
+    const previousExecutionStatus = attempt.executionStatus;
+    const previousSubmissionStatus = attempt.submissionStatus;
+    if (attempt.submissionStatus === 'prepared') attempt.submissionStatus = 'known_not_submitted';
+    attempt.executionStatus = 'canceled';
+    attempt.supersededByAttemptId = supersededByAttemptId;
+    if (!attempt.diagnostic) attempt.diagnostic = `Superseded by attempt ${supersededByAttemptId} (${reason})`;
+    attempt.updatedAt = timestamp;
+    stampAttemptTiming(attempt, { terminalAt: timestamp });
+    this.appendEvent(state, job, attempt.attemptId, 'attempt.superseded', {
+      previousExecutionStatus, previousSubmissionStatus, supersededByAttemptId, reason,
+    }, timestamp);
+    return true;
+  }
+
+  private settleOrphanedAttemptOnTerminalJob(
+    state: LedgerState,
+    job: LedgerJob,
+    attempt: LedgerAttempt,
+    timestamp: string,
+    reason: string,
+  ): boolean {
+    if (terminal.has(attempt.executionStatus) || !['prepared', 'dispatching', 'accepted'].includes(attempt.submissionStatus)) {
+      return false;
+    }
+    const previousExecutionStatus = attempt.executionStatus;
+    const previousSubmissionStatus = attempt.submissionStatus;
+    if (attempt.submissionStatus === 'prepared') attempt.submissionStatus = 'known_not_submitted';
+    attempt.executionStatus = 'canceled';
+    if (!attempt.diagnostic) attempt.diagnostic = `Reconciled stale in-flight attempt on ${job.executionStatus} job (${reason})`;
+    attempt.updatedAt = timestamp;
+    stampAttemptTiming(attempt, { terminalAt: timestamp });
+    this.appendEvent(state, job, attempt.attemptId, 'attempt.stale_in_flight_reconciled', {
+      previousExecutionStatus, previousSubmissionStatus, jobExecutionStatus: job.executionStatus, reason,
+    }, timestamp);
+    return true;
+  }
+
+  prepare(input: LedgerPrepareInput): { job: LedgerJob; attempt: LedgerAttempt; idempotent: boolean; supersededAttemptIds?: string[] } {
     safeSnapshot(input.targetSnapshot);
     let autoCase: CaseRecord | undefined;
     if (input.autoCase) {
@@ -3427,6 +3584,23 @@ export class JobLedger {
         // PR-T1: the first anchor of the immutable six-segment clock. Later transitions only fill in
         // the segments they actually observe (write-once `??=`), never rewrite this one.
         timing: { preparedAt: timestamp } };
+      const previousAttemptId = job.currentAttemptId;
+      const supersededAttemptIds: string[] = [];
+      if (input.jobId) {
+        const existingAttempts = this.attemptsOf(state, job.jobId);
+        for (const prior of existingAttempts) {
+          if (!['prepared', 'dispatching', 'accepted'].includes(prior.submissionStatus) || terminal.has(prior.executionStatus)) continue;
+          if (prior.executionStatus === 'input_required' || prior.executionStatus === 'auth_required') {
+            if (this.supersedeAttempt(state, job, prior, attempt.attemptId, timestamp, prior.executionStatus)) {
+              supersededAttemptIds.push(prior.attemptId);
+            }
+          } else if (input.supersedePreviousAttempt === true && prior.attemptId === previousAttemptId) {
+            if (this.supersedeAttempt(state, job, prior, attempt.attemptId, timestamp, 'awaiting_options_continue')) {
+              supersededAttemptIds.push(prior.attemptId);
+            }
+          }
+        }
+      }
       state.attempts[attempt.attemptId] = attempt; job.currentAttemptId = attempt.attemptId;
       if (requestKey) state.requests[requestKey] = { digest, jobId: job.jobId, attemptId: attempt.attemptId };
       if (queuePlan) {
@@ -3466,7 +3640,7 @@ export class JobLedger {
       this.event(state, job, attempt.attemptId, input.jobId ? 'attempt.prepared' : 'job.created', { operation, ...(input.initiatedBy ? { initiatedBy: input.initiatedBy } : {}) });
       // Keep the audit chain consistent with initializeJobSteps: a seeded first step starts running/unlocked.
       if (seededSteps) this.event(state, job, attempt.attemptId, 'step.unlocked', { stepId: job.currentStepId, index: 0 });
-      return { job, attempt, idempotent: false };
+      return { job, attempt, idempotent: false, ...(supersededAttemptIds.length ? { supersededAttemptIds } : {}) };
     });
   }
   markDispatching(attemptId: string): LedgerAttempt {
