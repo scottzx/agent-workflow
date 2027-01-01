@@ -520,6 +520,9 @@ test('a2a sidebar visibility never aborts a slow round, skips an overlapping ref
         if (String(url) === '/workbench/ui/api/dsh/sessions') {
           return { ok: true, status: 200, json: async () => ({ available: false, sessionIds: [], runningSessionIds: [] }) };
         }
+        if (String(url).startsWith('/workbench/ui/api/logical-sessions')) {
+          return { ok: false, status: 404, json: async () => ({}) };
+        }
         call += 1;
         if (call === 1) {
           return new Promise(resolve => { resolveFirst = resolve; });

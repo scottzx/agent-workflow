@@ -22,7 +22,15 @@ import { attachMethodReturns, CASE_RETURNS, STEP_RETURNS } from './method-return
 import { A2ADispatchRejectedError, type A2AAcpOptions, type A2AOptionCatalog, type A2AOptionMode, type A2ASelectedOptions } from './types.js';
 import { A2AAutomation, automationConfigSchema, createAutomationServer } from './automation.js';
 import { sessionHostSchema } from './session-hosts.js';
-import { formatSessionMessageMetadata, messagePreview, isReservedMessageId, RESERVED_MESSAGE_ID_PREFIXES, SessionDelivery, sessionBindSchema, sessionCapabilityDeclareSchema, sessionCapabilityGetSchema, sessionOriginSchema, sessionSendSchema, sessionMessageSchema, sessionResolveSchema, sessionHostMigrateSchema } from './session-delivery.js';
+import { formatSessionMessageMetadata, messagePreview, isReservedMessageId, RESERVED_MESSAGE_ID_PREFIXES, SessionDelivery, sessionBindSchema, sessionCapabilityDeclareSchema, sessionCapabilityGetSchema, sessionCapabilityRoleKindSchema, sessionOriginSchema, sessionSendSchema, sessionMessageSchema, sessionResolveSchema, sessionHostMigrateSchema, type SessionCapabilityRoleKind } from './session-delivery.js';
+import {
+  LOGICAL_SESSION_KINDS, LogicalSessionError, backfillLogicalSessions, ensureBoundLogicalSession, listLogicalSessions,
+  logicalRecordFor, logicalSessionSchema, rebuildShellIndex, registerLogicalSession, resolveLogicalSession, retiredShell,
+  sessionLogicalGetSchema, sessionLogicalListSchema, sessionLogicalRegisterSchema, sessionLogicalResolveSchema,
+  switchLogicalShellOnRotate, validateRotateLogicalShell,
+  type LogicalBackfillBinding, type LogicalBackfillRotation, type LogicalSessionKind, type LogicalSessionProjection,
+  type LogicalSessionRecord,
+} from './logical-session.js';
 import { messageCorrelationSchema, normalizeCorrelation, SESSION_DELIVERY_MODES, type MessageCorrelation } from './session-hosts.js';
 import { artifactLinks, attemptFailureNoticeResult, buildAttemptFailureContext, formatNotice, formatNoticeSummary, formatProcessRequestNotice, formatProcessRequestSummary, formatSubscriberNotice, formatSubscriberNoticeSummary, formatTodoSnapshotBlock, type RemoteAgentNotice, type SubscriberNotice } from './notices.js';
 import { generateResultBrief } from '../execution/result-brief.js';
@@ -1313,6 +1321,10 @@ interface State { version: 1 | 2; jobs: Job[]; notices: NoticeRecord[]; ledger?:
   sessionAliases?: Record<string, SessionAliasRecord>;
   /** Acyclic PM session rotation records keyed by retired `fromOriginSessionId`. Private gateway state, never /manifest. */
   sessionRotations?: Record<string, SessionRotationRecord>;
+  /** Unified logical-session records keyed by `logicalSessionId`. Private gateway state, never /manifest. */
+  logicalSessions?: Record<string, LogicalSessionRecord>;
+  /** Reverse index mapping logical/physical shell IDs to `logicalSessionId`. Private gateway state, never /manifest. */
+  sessionShellIndex?: Record<string, string>;
   /** Per-origin-session saved option preferences for unified two-step optionMode="last". */
   sessionOptionPreferences?: Record<string, SessionOptionPreference>;
 }
@@ -1861,6 +1873,7 @@ export class RemoteAgentGateway {
         }
       }
       this.reconcileStaleInFlightAttempts();
+      this.backfillLogicalSessions(false);
       this.save();
       this.flush();
       const startupLedger = this.ledger.readonlyState();
@@ -2075,6 +2088,18 @@ export class RemoteAgentGateway {
     }
     if (state.sessionRotations !== undefined) {
       state.sessionRotations = z.record(z.string(), sessionRotationRecordSchema).parse(state.sessionRotations);
+    }
+    if (state.logicalSessions !== undefined) {
+      state.logicalSessions = z.record(z.string(), logicalSessionSchema).parse(state.logicalSessions);
+    }
+    if (state.sessionShellIndex !== undefined) {
+      state.sessionShellIndex = z.record(z.string(), z.string()).parse(state.sessionShellIndex);
+    }
+    if (state.logicalSessions !== undefined && Object.keys(state.logicalSessions).length > 0) {
+      state.sessionShellIndex = {
+        ...rebuildShellIndex(state.logicalSessions),
+        ...(state.sessionShellIndex ?? {}),
+      };
     }
     if (state.taskHealth !== undefined) {
       state.taskHealth = z.object({
@@ -8774,14 +8799,17 @@ export class RemoteAgentGateway {
     if (isReservedMessageId(messageId)) {
       throw new Error(`The ${RESERVED_MESSAGE_ID_PREFIXES.join(', ')} message ID namespaces are reserved for task notifications`);
     }
+    const routed = this.resolveLogicalRoutingTarget(toSessionId, input.toHost);
+    toSessionId = routed.sessionId;
     const hosts = this.sessions.hostNames();
     const boundHosts = this.sessions.hostsForSession(toSessionId);
     // An ambiguous target must not silently pick one of its hosts: that would misroute the message.
-    if (!input.toHost && boundHosts.length > 1) {
+    if (!routed.host && boundHosts.length > 1) {
       throw new Error('toSessionId is bound to multiple session hosts; pass toHost explicitly');
     }
-    const toHost = input.toHost
+    const toHost = routed.host
       ?? boundHosts[0]
+      ?? routed.fallbackHost
       ?? (hosts.includes('dsh-local') ? 'dsh-local' : hosts.length === 1 ? hosts[0] : undefined);
     if (!toHost) throw new Error('Cannot resolve a unique session host for toSessionId; pass toHost');
     // An explicit host must exist and a Codex target must be a thread UUID. A DSH host takes the
@@ -9009,7 +9037,7 @@ export class RemoteAgentGateway {
       if (this.dirty) { try { this.flush(); } catch { /* keep pending; the coalescing timer retries */ } }
     }
   }
-  private resolveOriginSessionId(sessionId: string): string {
+  private resolveAliasOrigin(sessionId: string): string {
     const aliases = this.state.sessionAliases;
     if (!aliases) return sessionId;
     let current = sessionId;
@@ -9021,6 +9049,112 @@ export class RemoteAgentGateway {
       current = next;
     }
     return current;
+  }
+
+  private resolveOriginSessionId(sessionId: string): string {
+    const current = this.resolveAliasOrigin(sessionId);
+    const record = logicalRecordFor(this.state, current);
+    // Only remap an active logical ID that is NOT itself a direct session binding key and NOT a
+    // retired physical shell, so legacy `{ originSessionId: 'coach-1', sessionId: 'existing-session' }`
+    // bindings keep their own key and retired shells still hit `assertNotRotatedOut` (409).
+    if (record && current === record.logicalSessionId && current !== record.currentShell.sessionId
+      && !retiredShell(this.state, current)) {
+      try {
+        if (!this.sessions.getBindingStatus(current).bound) return record.currentShell.sessionId;
+      } catch { /* leave unremapped if session store is unavailable */ }
+    }
+    return current;
+  }
+
+  private resolveLogicalRoutingTarget(
+    toSessionId: string,
+    explicitToHost?: string,
+  ): { sessionId: string; host?: string; fallbackHost?: string } {
+    const aliasResolved = this.resolveAliasOrigin(toSessionId);
+    const record = logicalRecordFor(this.state, aliasResolved);
+    if (record && record.status === 'active') {
+      if (explicitToHost) {
+        return { sessionId: record.currentShell.sessionId, host: explicitToHost };
+      }
+      if (aliasResolved !== record.currentShell.sessionId) {
+        return { sessionId: record.currentShell.sessionId, host: record.currentShell.host };
+      }
+      return { sessionId: record.currentShell.sessionId, fallbackHost: record.currentShell.host };
+    }
+    return { sessionId: aliasResolved, ...(explicitToHost ? { host: explicitToHost } : {}) };
+  }
+
+  private backfillLogicalSessions(flushIfChanged: boolean): number {
+    let bindings: LogicalBackfillBinding[] = [];
+    try {
+      bindings = this.sessions.listBindings().map(item => ({
+        originSessionId: item.originSessionId,
+        host: item.host,
+        sessionId: item.sessionId,
+        createdAt: item.createdAt,
+        ...(item.capabilities ? { capabilities: item.capabilities } : {}),
+      }));
+    } catch {
+      return 0;
+    }
+    const rotations: LogicalBackfillRotation[] = Object.values(this.state.sessionRotations ?? {}).map(item => ({
+      fromOriginSessionId: item.fromOriginSessionId,
+      toOriginSessionId: item.toOriginSessionId,
+      host: item.host,
+      rotatedAt: item.rotatedAt,
+      ...(item.reason !== undefined ? { reason: item.reason } : {}),
+    }));
+    if (bindings.length === 0 && rotations.length === 0) return 0;
+    const created = backfillLogicalSessions(this.state, bindings, rotations, new Date(this.now()).toISOString());
+    if (created > 0) {
+      this.save();
+      if (flushIfChanged) this.flush();
+    }
+    return created;
+  }
+
+  private registerLogicalSessionRpc(input: z.output<typeof sessionLogicalRegisterSchema>): LogicalSessionProjection & { created: boolean } {
+    if (!this.sessions.hostNames().includes(input.host)) {
+      throw new LogicalSessionError(400, 'INVALID_PARAMS', `INVALID_PARAMS: Unknown session host: ${input.host}`);
+    }
+    const sessionId = this.sessions.normalizeSessionId(input.host, input.sessionId);
+    const result = registerLogicalSession(
+      this.state,
+      { ...input, sessionId },
+      new Date(this.now()).toISOString(),
+    );
+    if (result.changed) {
+      this.save();
+      this.flush();
+    }
+    return { ...result.projection, created: result.created };
+  }
+
+  private countLogicalSessions(filter: {
+    kind?: LogicalSessionKind;
+    resident?: boolean;
+    roleKind?: SessionCapabilityRoleKind;
+    status?: 'active' | 'retired';
+  }): number {
+    return Object.values(this.state.logicalSessions ?? {})
+      .filter(record => !filter.kind || record.kind === filter.kind)
+      .filter(record => filter.resident === undefined || (record.capabilities?.resident === true) === filter.resident)
+      .filter(record => !filter.roleKind || record.capabilities?.roleKind === filter.roleKind)
+      .filter(record => !filter.status || record.status === filter.status)
+      .length;
+  }
+
+  /** Read-only logical-session projection for `/workbench/logical-sessions`. Never writes or flushes. */
+  workbenchLogicalSessions(query: {
+    kind?: LogicalSessionKind;
+    resident?: boolean;
+    roleKind?: SessionCapabilityRoleKind;
+    status?: 'active' | 'retired';
+    limit?: number;
+  } = {}): { sessions: LogicalSessionProjection[]; total: number } {
+    const sessions = listLogicalSessions(this.state, query);
+    const total = this.countLogicalSessions(query);
+    return { sessions, total };
   }
 
   private registerSessionAliases(input: z.output<typeof sessionAliasRegisterSchema>): {
@@ -9060,10 +9194,13 @@ export class RemoteAgentGateway {
   }
 
   private canonicalizeSessionParams(method: string, params: unknown): unknown {
-    if (method === 'session_alias_register' || method === 'session_alias_resolve') return params;
+    if (method === 'session_alias_register' || method === 'session_alias_resolve'
+      || method === 'session_logical_register' || method === 'session_logical_get'
+      || method === 'session_logical_resolve' || method === 'session_logical_list') return params;
     if (!params || typeof params !== 'object' || Array.isArray(params)) return params;
-    const aliases = this.state.sessionAliases;
-    if (!aliases || Object.keys(aliases).length === 0) return params;
+    const hasAliases = Boolean(this.state.sessionAliases && Object.keys(this.state.sessionAliases).length > 0);
+    const hasLogical = Boolean(this.state.logicalSessions && Object.keys(this.state.logicalSessions).length > 0);
+    if (!hasAliases && !hasLogical) return params;
     const record = params as Record<string, unknown>;
     let next: Record<string, unknown> | undefined;
     if (typeof record.originSessionId === 'string') {
@@ -9090,25 +9227,36 @@ export class RemoteAgentGateway {
     return next ?? params;
   }
 
-  /** Immediate-first predecessor origins reachable along `sessionRotations`, bounded and cycle-safe. */
+  /** Immediate-first predecessor origins reachable along `sessionRotations` and logical shell history. */
   private predecessorOriginsOf(originSessionId: string): string[] {
-    const rotations = this.state.sessionRotations;
-    if (!rotations) return [];
     const predecessors: string[] = [];
     const visited = new Set<string>([originSessionId]);
-    let frontier = [originSessionId];
-    while (frontier.length > 0 && predecessors.length < MAX_SESSION_ROTATION_DEPTH) {
-      const nextFrontier: string[] = [];
-      for (const target of frontier) {
-        for (const record of Object.values(rotations)) {
-          if (record.toOriginSessionId !== target || visited.has(record.fromOriginSessionId)) continue;
-          visited.add(record.fromOriginSessionId);
-          predecessors.push(record.fromOriginSessionId);
-          nextFrontier.push(record.fromOriginSessionId);
-          if (predecessors.length >= MAX_SESSION_ROTATION_DEPTH) return predecessors;
+    const rotations = this.state.sessionRotations;
+    if (rotations) {
+      let frontier = [originSessionId];
+      while (frontier.length > 0 && predecessors.length < MAX_SESSION_ROTATION_DEPTH) {
+        const nextFrontier: string[] = [];
+        for (const target of frontier) {
+          for (const record of Object.values(rotations)) {
+            if (record.toOriginSessionId !== target || visited.has(record.fromOriginSessionId)) continue;
+            visited.add(record.fromOriginSessionId);
+            predecessors.push(record.fromOriginSessionId);
+            nextFrontier.push(record.fromOriginSessionId);
+            if (predecessors.length >= MAX_SESSION_ROTATION_DEPTH) return predecessors;
+          }
         }
+        frontier = nextFrontier;
       }
-      frontier = nextFrontier;
+    }
+    const logical = logicalRecordFor(this.state, originSessionId);
+    if (logical && predecessors.length < MAX_SESSION_ROTATION_DEPTH) {
+      for (let i = logical.shells.length - 1; i >= 0; i -= 1) {
+        const shell = logical.shells[i]!;
+        if (!shell.retiredAt || visited.has(shell.sessionId)) continue;
+        visited.add(shell.sessionId);
+        predecessors.push(shell.sessionId);
+        if (predecessors.length >= MAX_SESSION_ROTATION_DEPTH) break;
+      }
     }
     return predecessors;
   }
@@ -9130,6 +9278,16 @@ export class RemoteAgentGateway {
         'conflict',
         'SESSION_ROTATED_OUT',
         `Session ${originSessionId} was rotated out to ${record.toOriginSessionId}; ${method} is rejected on the retired shell`,
+      );
+    }
+    const retired = retiredShell(this.state, originSessionId);
+    if (retired) {
+      const logical = logicalRecordFor(this.state, originSessionId);
+      const target = retired.rotatedOutTo ?? logical?.currentShell.sessionId ?? 'a newer shell';
+      throw new SessionRotationError(
+        'conflict',
+        'SESSION_ROTATED_OUT',
+        `Session ${originSessionId} was rotated out to ${target}; ${method} is rejected on the retired shell`,
       );
     }
   }
@@ -9182,6 +9340,7 @@ export class RemoteAgentGateway {
     if (targetHasJobs) {
       throw new SessionRotationError('conflict', 'TARGET_NOT_EMPTY', `Target session ${to} must not own existing jobs, todos, or unacknowledged notices`);
     }
+    validateRotateLogicalShell(this.state, from, to);
 
     const extraUnsettledJobIds = new Set<string>();
     for (const req of this.state.processRequests ?? []) {
@@ -9292,6 +9451,22 @@ export class RemoteAgentGateway {
       ...(input.reason !== undefined ? { reason: input.reason } : {}),
       receipt,
     };
+    let fromBinding: LogicalBackfillBinding | undefined;
+    let toBinding: LogicalBackfillBinding | undefined;
+    try {
+      const bindings = this.sessions.listBindings();
+      fromBinding = bindings.find(item => item.originSessionId === from);
+      toBinding = bindings.find(item => item.originSessionId === to);
+    } catch { /* fallback to origin ids */ }
+    switchLogicalShellOnRotate(this.state, {
+      fromOriginSessionId: from,
+      toOriginSessionId: to,
+      host: input.host,
+      rotatedAt,
+      ...(input.reason !== undefined ? { reason: input.reason } : {}),
+      ...(fromBinding ? { fromBinding } : {}),
+      ...(toBinding ? { toBinding } : {}),
+    });
     this.save();
     this.flush();
     return structuredClone(receipt);
@@ -10028,9 +10203,55 @@ export class RemoteAgentGateway {
       const { remote } = modelCatalogQuerySchema.parse(params);
       return this.modelCatalog(remote);
     }
-    if (method === 'session_bind') return this.sessions.bind(sessionBindSchema.parse(params));
+    if (method === 'session_bind') {
+      const binding = this.sessions.bind(sessionBindSchema.parse(params));
+      if (ensureBoundLogicalSession(this.state, binding, new Date(this.now()).toISOString()).changed) {
+        this.save();
+        this.flush();
+      }
+      return binding;
+    }
     // Private SuperAgent capability channel: intentionally absent from REMOTE_AGENT_METHODS / manifest.
-    if (method === 'session_capability_declare') return this.sessions.declareCapabilities(sessionCapabilityDeclareSchema.parse(params));
+    if (method === 'session_capability_declare') {
+      const parsed = sessionCapabilityDeclareSchema.parse(params);
+      const declared = this.sessions.declareCapabilities(parsed);
+      const binding = this.sessions.getBindingStatus(parsed.originSessionId).binding;
+      const synced = ensureBoundLogicalSession(this.state, {
+        originSessionId: declared.originSessionId,
+        host: binding?.host ?? parsed.host,
+        sessionId: binding?.sessionId ?? parsed.sessionId,
+        createdAt: binding?.createdAt ?? new Date(this.now()).toISOString(),
+        capabilities: declared.capabilities,
+      }, new Date(this.now()).toISOString());
+      if (synced.changed) {
+        this.save();
+        this.flush();
+      }
+      return declared;
+    }
+    // Private unified logical-session RPCs: intentionally absent from REMOTE_AGENT_METHODS / manifest.
+    if (method === 'session_logical_register') {
+      return this.registerLogicalSessionRpc(sessionLogicalRegisterSchema.parse(params));
+    }
+    if (method === 'session_logical_get') {
+      const { logicalSessionId } = sessionLogicalGetSchema.parse(params);
+      const record = this.state.logicalSessions && Object.hasOwn(this.state.logicalSessions, logicalSessionId)
+        ? this.state.logicalSessions[logicalSessionId] : undefined;
+      if (!record) return { found: false, session: null };
+      const projection = listLogicalSessions({ logicalSessions: { [logicalSessionId]: record } }, { limit: 1 })[0]!;
+      return { found: true, session: projection };
+    }
+    if (method === 'session_logical_resolve') {
+      const { sessionId } = sessionLogicalResolveSchema.parse(params);
+      const aliasResolved = this.resolveAliasOrigin(sessionId);
+      const resolved = resolveLogicalSession(this.state, sessionId, aliasResolved);
+      if (!resolved) return { found: false, sessionId, session: null };
+      return { found: true, ...resolved };
+    }
+    if (method === 'session_logical_list') {
+      const filter = sessionLogicalListSchema.parse(params);
+      return this.workbenchLogicalSessions(filter);
+    }
     // Private SuperAgent rotation RPC: intentionally absent from REMOTE_AGENT_METHODS / manifest.
     if (method === 'session_rotate') {
       const result = this.rotateSession(sessionRotateSchema.parse(params));
@@ -10064,7 +10285,11 @@ export class RemoteAgentGateway {
     }
     if (method === 'session_capability_get') {
       const { originSessionId } = sessionCapabilityGetSchema.parse(params);
-      return { originSessionId, capabilities: this.sessions.capabilitiesOf(originSessionId) ?? null };
+      const direct = this.sessions.capabilitiesOf(originSessionId);
+      if (direct) return { originSessionId, capabilities: direct };
+      const resolved = resolveLogicalSession(this.state, originSessionId, this.resolveAliasOrigin(originSessionId));
+      const fallback = resolved ? (this.sessions.capabilitiesOf(resolved.currentShell.sessionId) ?? resolved.capabilities ?? null) : null;
+      return { originSessionId, capabilities: fallback };
     }
     if (method === 'session_send') {
       const input = sessionSendSchema.parse(params);
@@ -10089,7 +10314,16 @@ export class RemoteAgentGateway {
       void this.reconcile().catch(() => {});
       return result;
     }
-    if (method === 'session_binding_get') return this.sessions.getBindingStatus(sessionOriginSchema.parse(params).originSessionId);
+    if (method === 'session_binding_get') {
+      const { originSessionId } = sessionOriginSchema.parse(params);
+      const direct = this.sessions.getBindingStatus(originSessionId);
+      if (direct.bound) return direct;
+      const record = logicalRecordFor(this.state, originSessionId);
+      if (record && originSessionId === record.logicalSessionId && record.currentShell.sessionId !== originSessionId) {
+        return this.sessions.getBindingStatus(record.currentShell.sessionId);
+      }
+      return direct;
+    }
     if (method === 'session_alias_register') return this.registerSessionAliases(sessionAliasRegisterSchema.parse(params));
     if (method === 'session_alias_resolve') {
       const { sessionId } = sessionAliasResolveSchema.parse(params);
@@ -14319,6 +14553,23 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
         // ledger write, no telemetry append, no flush and no storage-health change. The projection is
         // `projectTraceTopology`, the same function the in-process API returns.
         // ---------------------------------------------------------------------------------------
+        if (pathname === '/workbench/logical-sessions') {
+          if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' });
+          const query = z.object({
+            kind: z.enum(LOGICAL_SESSION_KINDS).optional(),
+            resident: z.enum(['0', '1', 'true', 'false']).optional(),
+            roleKind: sessionCapabilityRoleKindSchema.optional(),
+            status: z.enum(['active', 'retired']).optional(),
+            limit: z.coerce.number().int().min(1).max(200).optional(),
+          }).strict().parse(Object.fromEntries(url.searchParams));
+          return reply(200, gateway.workbenchLogicalSessions({
+            ...(query.kind !== undefined ? { kind: query.kind } : {}),
+            ...(query.resident !== undefined ? { resident: query.resident === '1' || query.resident === 'true' } : {}),
+            ...(query.roleKind !== undefined ? { roleKind: query.roleKind } : {}),
+            ...(query.status !== undefined ? { status: query.status } : {}),
+            ...(query.limit !== undefined ? { limit: query.limit } : {}),
+          }));
+        }
         if (pathname === '/workbench/telemetry/traces' || pathname.startsWith('/workbench/telemetry/traces/')
           || pathname === '/workbench/telemetry/sessions') {
           if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' });
@@ -14735,7 +14986,15 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
       if (req.headers.origin) return json(res, 403, { error: 'Browser-origin invocation is not allowed' });
       const request = z.object({ method: string.optional(), capability: string.optional(), params: z.unknown() }).parse(await body(req));
       rejectedMethod = request.method ?? request.capability;
-      if (rejectedMethod === 'session_capability_declare' || rejectedMethod === 'session_rotate' || (rejectedMethod !== undefined && PM_SCOPE_METHODS.has(rejectedMethod))) {
+      const requiresSuperAgentToken = rejectedMethod === 'session_capability_declare'
+        || rejectedMethod === 'session_rotate'
+        || (rejectedMethod !== undefined && PM_SCOPE_METHODS.has(rejectedMethod))
+        || (rejectedMethod === 'session_logical_register'
+          && request.params !== null && typeof request.params === 'object' && !Array.isArray(request.params)
+          && ((request.params as { kind?: unknown }).kind === 'resident'
+            || ((request.params as { capabilities?: unknown }).capabilities !== undefined
+              && (request.params as { capabilities?: unknown }).capabilities !== null)));
+      if (requiresSuperAgentToken) {
         const expected = Buffer.from(process.env[gateway.config.superagentCapabilityTokenEnv] ?? '');
         const supplied = Buffer.from(String(req.headers['x-1agents-superagent-token'] ?? ''));
         if (expected.length === 0 || supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
@@ -14771,6 +15030,9 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
       if (error instanceof SessionRotationError) {
         const status = error.code === 'forbidden' ? 403 : error.code === 'not_found' ? 404 : error.code === 'conflict' ? 409 : 400;
         return json(res, status, { error: error.reasonCode, message: error.message });
+      }
+      if (error instanceof LogicalSessionError) {
+        return json(res, error.status, { error: error.code, message: error.message });
       }
       if (error instanceof CaseError) return json(res, error.code === 'not_found' ? 404 : error.code === 'conflict' ? 409 : 400,
         { error: error.code, message: error.message });
