@@ -225,7 +225,7 @@ test('a2a.disabled keeps conversation MCP and gateway tools without mounting inb
   // their per-session visibility is decided by the SuperAgent tools.restrict allowlist.
   assert.deepEqual([...f.tools.keys()].sort(), [
     'approval', 'conversation_inbox', 'conversation_reply', 'conversation_send', 'discover',
-    'observe', 'room_create', 'room_history', 'room_members', 'room_post',
+    'issue', 'observe', 'pr', 'room_create', 'room_history', 'room_members', 'room_post',
     'session_bind', 'task', 'todo',
   ]);
 
@@ -235,8 +235,8 @@ test('a2a.disabled keeps conversation MCP and gateway tools without mounting inb
   const listed = await rpc(server, 'tools/list');
   assert.deepEqual(listed.result.tools.map(tool => tool.name), [
     'session_identity', 'session_bind', 'conversation_send', 'conversation_reply', 'conversation_inbox', 'role_rules_get',
-    'room_create', 'room_members', 'room_post', 'room_history',
-  ], 'non-PM sessions must not see Layer B coordinator tools');
+    'room_create', 'room_members', 'room_post', 'room_history', 'issue', 'pr',
+  ], 'non-PM sessions must not see Layer B coordinator tools, while still seeing PM tools');
 
   const identity = await call(server, 'session_identity');
   assert.deepEqual(JSON.parse(text(identity)), {
@@ -254,8 +254,8 @@ test('a2a.disabled keeps conversation MCP and gateway tools without mounting inb
   const forged = await call(server, 'conversation_send', { toSessionId: 'target-session', text: 'forged', fromSessionId: 'victim' });
   assert.equal(forged.isError, true);
   assert.match(forged.content[0].text, /fromSessionId is not accepted/);
-  assert.equal(f.gatewayCalls.length, 3, 'forged sender must not reach the gateway');
-  assert.deepEqual(f.gatewayCalls.map(entry => entry.body.method), ['session_capability_get', 'session_bind', 'session_message_send']);
+  assert.equal(f.gatewayCalls.length, 4, 'forged sender must not reach the gateway');
+  assert.deepEqual(f.gatewayCalls.map(entry => entry.body.method), ['session_capability_get', 'session_capability_get', 'session_bind', 'session_message_send']);
   assert.ok(f.gatewayCalls.every(entry => typeof entry.authorization === 'string' && entry.authorization.startsWith('Bearer ')));
 
   for (const [name, args] of [
@@ -266,7 +266,7 @@ test('a2a.disabled keeps conversation MCP and gateway tools without mounting inb
     const rejected = await call(server, name, args);
     assert.equal(rejected.isError, true, `${name} must be rejected when A2A is disabled`);
   }
-  assert.equal(f.gatewayCalls.length, 3, 'A2A-only tools must never reach the gateway');
+  assert.equal(f.gatewayCalls.length, 4, 'A2A-only tools must never reach the gateway');
 
   const room = await call(server, 'room_create', { title: 'native room' });
   assert.equal(room.isError, undefined);
@@ -296,7 +296,7 @@ test('a declared PM sees and executes Layer B coordinator tools', async t => {
   assert.equal(listed.result.tools.some(tool => tool.name === 'observe'), true);
   const allowed = await call(server, 'task', { action: 'query', jobId: 'job-pm' });
   assert.equal(allowed.isError, undefined);
-  assert.deepEqual(f.gatewayCalls.map(entry => entry.body.method), ['session_capability_get', 'session_capability_get', 'execution_get']);
+  assert.deepEqual(f.gatewayCalls.map(entry => entry.body.method), ['session_capability_get', 'session_capability_get', 'session_capability_get', 'execution_get']);
   assert.equal(f.gatewayCalls.at(-1).body.params.originSessionId, 'agy2-session');
 });
 
@@ -453,6 +453,7 @@ test('DSH 0.3 webServer routes mark self-authenticated A2A/HMAC and loopback del
     '/1agents-acp/review-submit',
     '/1agents-acp/rooms',
     '/1agents-acp/coordinator',
+    '/1agents-acp/pm',
     '/1agents-acp/ticket',
     '/1agents-acp/task-submit',
     '/1agents-acp/handoff',

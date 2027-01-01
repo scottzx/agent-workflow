@@ -58,7 +58,7 @@ jobs:
                   examples/flows/*)
                     run_runtime=true
                     ;;
-                  packages/service/*|packages/file-preview/*|packages/chat-view/*)
+                  packages/service/*|packages/file-preview/*|packages/chat-view/*|packages/pm/*)
                     run_service=true
                     run_dsh=true
                     ;;
@@ -162,12 +162,17 @@ jobs:
       - run: pnpm --filter @1agents/file-preview test
       - run: pnpm --filter @1agents/chat-view build
       - run: pnpm --filter @1agents/chat-view test
+      - run: pnpm --filter @1agents/acp-pm build
+      - run: pnpm --filter @1agents/acp-pm typecheck
+      - run: pnpm --filter @1agents/acp-pm test
       - run: pnpm --filter @1agents/acp-service build
       - run: pnpm --filter @1agents/acp-service typecheck
       - name: Archive service build with executable permissions
         run: tar -czf service-build.tgz -C packages/service dist vendor
       - name: Archive runtime dist for downstream packaging
         run: tar -czf runtime-dist.tgz -C packages/runtime dist
+      - name: Archive pm dist for downstream packaging
+        run: tar -czf pm-dist.tgz -C packages/pm dist
       - uses: actions/upload-artifact@v4
         with:
           name: service-build
@@ -177,6 +182,11 @@ jobs:
         with:
           name: runtime-dist
           path: runtime-dist.tgz
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pm-dist
+          path: pm-dist.tgz
           retention-days: 7
 
   service-test:
@@ -315,6 +325,13 @@ jobs:
         run: |
           tar -xzf runtime-dist.tgz -C packages/runtime
           test -f packages/runtime/dist/cli.js
+      - uses: actions/download-artifact@v4
+        with:
+          name: pm-dist
+      - name: Restore pm dist for embed verification
+        run: |
+          tar -xzf pm-dist.tgz -C packages/pm
+          test -f packages/pm/dist/index.js
       - run: node scripts/embed-dsh.mjs
       - run: node scripts/release-artifacts.mjs
       - run: node scripts/smoke-service-package.mjs release/*.tgz "$GITHUB_WORKSPACE/.dsh-checkout"

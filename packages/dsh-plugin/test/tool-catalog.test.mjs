@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  PM_TOOL_NAMES,
   TOOL_CATALOG_SERVICE_NAME,
   buildDefaultToolCatalog,
   createToolCatalogService,
   resolveCoordinatorToolsForSession,
+  resolvePmToolsForSession,
   resolveSessionCapabilityRole,
   resolveToolsForCapabilityRole,
 } from '../dist/tool-catalog.js';
@@ -15,7 +17,7 @@ test('buildDefaultToolCatalog matches locked Phase A CapabilityPack[] contract a
   assert.equal(TOOL_CATALOG_SERVICE_NAME, 'oneagentsToolCatalog');
   const catalog = buildDefaultToolCatalog({ hasGateway: true });
   assert.equal(catalog.version, 1);
-  assert.deepEqual(catalog.packs.map(p => p.id), ['communication', 'planning', 'delegation', 'observability']);
+  assert.deepEqual(catalog.packs.map(p => p.id), ['communication', 'planning', 'delegation', 'observability', 'pm']);
 
   const byId = Object.fromEntries(catalog.packs.map(p => [p.id, p]));
   assert.deepEqual(byId.communication.tools, [
@@ -38,6 +40,11 @@ test('buildDefaultToolCatalog matches locked Phase A CapabilityPack[] contract a
 
   assert.deepEqual(byId.observability.tools, ['observe', 'discover']);
   assert.deepEqual(byId.observability.defaultFor, ['pm', 'companion']);
+
+  assert.deepEqual(byId.pm.tools, [...PM_TOOL_NAMES]);
+  assert.deepEqual(byId.pm.tools, ['issue', 'pr']);
+  assert.deepEqual(byId.pm.defaultFor, ['pm', 'specialist', 'org-builder', 'worker', 'short-lived']);
+  assert.equal(byId.pm.defaultFor.includes('all'), false);
 
   // Every single coordinator tool must be covered by planning + delegation + observability.
   const covered = new Set([
@@ -144,4 +151,58 @@ test('CapabilityPack role resolution bridges planning + delegation to external A
     [...resolveCoordinatorToolsForSession(catalog, { isA2AWorker: false, pm: true })].sort(),
     ['approval', 'discover', 'observe', 'task', 'todo'],
   );
+});
+
+test('roleKind mapping and resolvePmToolsForSession grant pm tools to every role including Workers without opening delegation', () => {
+  const catalog = buildDefaultToolCatalog({ hasGateway: true });
+
+  // roleKind explicit mapping and Worker precedence.
+  assert.equal(resolveSessionCapabilityRole({ isA2AWorker: true, roleKind: 'alice', pm: true }), 'worker');
+  assert.equal(resolveSessionCapabilityRole({ isA2AWorker: true, roleKind: 'pm', pm: true }), 'worker');
+  assert.equal(resolveSessionCapabilityRole({ isA2AWorker: true, roleKind: 'bob', pm: false }), 'worker');
+  assert.equal(resolveSessionCapabilityRole({ isA2AWorker: true, roleKind: 'specialist', pm: false }), 'worker');
+  assert.equal(resolveSessionCapabilityRole({ isA2AWorker: false, roleKind: 'alice', pm: true }), 'pm');
+  assert.equal(resolveSessionCapabilityRole({ isA2AWorker: false, roleKind: 'pm', pm: false }), 'pm');
+  assert.equal(resolveSessionCapabilityRole({ isA2AWorker: false, roleKind: 'bob', pm: true }), 'org-builder');
+  assert.equal(resolveSessionCapabilityRole({ isA2AWorker: false, roleKind: 'bob', pm: false }), 'org-builder');
+  assert.equal(resolveSessionCapabilityRole({ isA2AWorker: false, roleKind: 'specialist', pm: true }), 'specialist');
+  assert.equal(resolveSessionCapabilityRole({ isA2AWorker: false, roleKind: 'specialist', pm: false }), 'specialist');
+
+  // Backward compatibility when roleKind is omitted.
+  assert.equal(resolveSessionCapabilityRole({ isA2AWorker: false, pm: true }), 'pm');
+  assert.equal(resolveSessionCapabilityRole({ isA2AWorker: false, pm: false }), 'specialist');
+  assert.equal(resolveSessionCapabilityRole({ isA2AWorker: false, pm: null }), 'short-lived');
+  assert.equal(resolveSessionCapabilityRole({ isA2AWorker: false }), 'short-lived');
+
+  // Every role combination gets ['issue', 'pr'] via resolvePmToolsForSession,
+  // while Worker coordinator tools stay strictly empty (no delegation leak!).
+  const matrix = [
+    { options: { isA2AWorker: true, pm: true }, expectedCoord: [] },
+    { options: { isA2AWorker: true, pm: false, roleKind: 'specialist' }, expectedCoord: [] },
+    { options: { isA2AWorker: true, pm: null }, expectedCoord: [] },
+    { options: { isA2AWorker: true, roleKind: 'alice', pm: true }, expectedCoord: [] },
+    { options: { isA2AWorker: false, roleKind: 'alice', pm: true }, expectedCoord: ['approval', 'discover', 'observe', 'task', 'todo'] },
+    { options: { isA2AWorker: false, roleKind: 'pm', pm: true }, expectedCoord: ['approval', 'discover', 'observe', 'task', 'todo'] },
+    { options: { isA2AWorker: false, roleKind: 'bob', pm: false }, expectedCoord: [] },
+    { options: { isA2AWorker: false, roleKind: 'specialist', pm: false }, expectedCoord: [] },
+    { options: { isA2AWorker: false, pm: null }, expectedCoord: ['approval', 'discover', 'task', 'todo'] },
+    { options: { isA2AWorker: false }, expectedCoord: ['approval', 'discover', 'task', 'todo'] },
+  ];
+  for (const { options, expectedCoord } of matrix) {
+    assert.deepEqual(
+      [...resolvePmToolsForSession(catalog, options)].sort(),
+      ['issue', 'pr'],
+      `resolvePmToolsForSession must return ['issue', 'pr'] for ${JSON.stringify(options)}`,
+    );
+    assert.deepEqual(
+      [...resolveCoordinatorToolsForSession(catalog, options)].sort(),
+      expectedCoord,
+      `resolveCoordinatorToolsForSession mismatch for ${JSON.stringify(options)}`,
+    );
+  }
+
+  // No gateway -> empty catalog -> empty PM tools.
+  const empty = buildDefaultToolCatalog({ hasGateway: false });
+  assert.deepEqual([...resolvePmToolsForSession(empty, { isA2AWorker: true })], []);
+  assert.deepEqual([...resolvePmToolsForSession(empty, { isA2AWorker: false, roleKind: 'pm' })], []);
 });

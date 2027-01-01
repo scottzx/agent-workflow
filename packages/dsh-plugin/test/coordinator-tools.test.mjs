@@ -130,6 +130,36 @@ test('todo(list/update) speaks private RPCs and enforces delete-only shape', asy
   assert.equal(listed.todos[0].todoId, 'todo-1');
   assert.equal(gw.calls[0].params.originSessionId, 'coach-session');
 
+  assert.equal(validateCoordinatorArguments('todo', { action: 'list', includePrs: true }).ok, true);
+  assert.equal(validateCoordinatorArguments('todo', { action: 'list', includePrs: false }).ok, true);
+  assert.equal(validateCoordinatorArguments('todo', { action: 'list', includePrs: 'true' }).ok, false);
+  assert.equal(validateCoordinatorArguments('todo', {
+    action: 'update', items: [{ title: 'Linked', goal: '为待办条目关联跨会话 Issue 标识并验证透传', issueId: 'iss_01j9pm0001' }],
+  }).ok, true);
+
+  // todo(list) forwards includePrs and preserves optional issueId / prs only when returned by gateway.
+  const prSummary = {
+    prId: 'pr_01j9pm0010', shortRef: '!1', scopeRoot: '/workspace/project', revision: 1,
+    kind: 'code', state: 'open', summary: '前置契约', filePath: '/workspace/project/.1agents/pm/prs/0001/PR.md',
+    updatedAt: '2026-12-25T15:00:00.000Z',
+  };
+  const gwPrs = fakeGateway({
+    async_todo_list: () => ({
+      boardRevision: 5, total: 2, offset: 0, limit: 20,
+      items: [
+        { todoId: 'todo-a', title: 'A', lifecycle: 'active', advancePolicy: 'coordinator', submitMode: 'turn_end', issueId: 'iss_01j9pm0001', prs: [prSummary], dependsOn: [], order: 0, todoRevision: 1, jobs: [], reviews: [] },
+        { todoId: 'todo-b', title: 'B', lifecycle: 'active', advancePolicy: 'coordinator', submitMode: 'turn_end', dependsOn: [], order: 1, todoRevision: 1, jobs: [], reviews: [] },
+      ],
+    }),
+  });
+  const listedWithPrs = await run(gwPrs, 'todo', { action: 'list', includePrs: false });
+  assert.equal(gwPrs.calls[0].params.includePrs, false);
+  assert.equal(listedWithPrs.todos[0].issueId, 'iss_01j9pm0001');
+  assert.deepEqual(listedWithPrs.todos[0].prs, [prSummary]);
+  assert.equal('issueId' in listedWithPrs.todos[1], false);
+  assert.equal('prs' in listedWithPrs.todos[1], false);
+  assert.equal('prs' in listed.todos[0], false);
+
   const updated = await run(gw, 'todo', { items: [{ title: 'B', goal: '实现统一的五工具协调者接口并跑通单测' }, { todoId: 'todo-1', delete: true }] });
   assert.equal(updated.boardRevision, 3);
   assert.deepEqual(gw.calls[1].params.items[1], { todoId: 'todo-1', delete: true });

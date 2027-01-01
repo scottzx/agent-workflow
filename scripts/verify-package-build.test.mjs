@@ -4,6 +4,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { embedRuntime } from './embed-runtime.mjs';
+import { embedPm } from './embed-pm.mjs';
 import { stageDsh } from './embed-dsh.mjs';
 import { assertPluginDepsDeclared, rewriteRuntimeSource } from './package-embed.mjs';
 import { verifyPackageBuild } from './verify-package-build.mjs';
@@ -18,6 +19,7 @@ function consistent(t) {
     name: '@1agents/acp-service', version: '0.0.0',
     exports: {
       './client': './vendor/dsh/client.js',
+      './pm': { types: './vendor/pm/dist/index.d.ts', import: './vendor/pm/dist/index.js' },
       './dsh-a2a': './vendor/dsh-a2a/index.js',
       './path-fence': { types: './vendor/dsh-path-fence/index.d.ts', import: './vendor/dsh-path-fence/index.js' },
       './path-fence/sandbox': { types: './vendor/dsh-path-fence/sandbox-provider.d.ts', import: './vendor/dsh-path-fence/sandbox-provider.js' },
@@ -29,6 +31,7 @@ function consistent(t) {
       'left-pad': '1.0.0',
       'ws': '^8.18.0',
       '@a2a-js/sdk': '1.3.0',
+      'zod': '^4.6.7',
     },
   };
   save(join(root, 'packages/service/package.json'), JSON.stringify(service));
@@ -44,6 +47,13 @@ function consistent(t) {
   save(join(root, 'packages/runtime/skills/use.md'), 'skill\n');
   save(join(root, 'packages/runtime/LICENSE'), 'MIT\n');
   save(join(root, 'packages/runtime/README.md'), 'runtime\n');
+  save(join(root, 'packages/pm/package.json'), JSON.stringify({
+    name: '@1agents/acp-pm', version: '0.1.0', private: true,
+    dependencies: { zod: '^4.6.7' },
+  }));
+  save(join(root, 'packages/pm/dist/index.js'), 'export const pm = 1;\n');
+  save(join(root, 'packages/pm/dist/index.d.ts'), 'export declare const pm: number;\n');
+  save(join(root, 'packages/pm/README.md'), 'pm\n');
   save(join(root, 'packages/dsh-plugin/package.json'), JSON.stringify({
     name: '@1agents/dsh-acp', private: true,
     dependencies: { '@1agents/acp-service': 'workspace:^', ws: '^8.18.0' },
@@ -78,6 +88,7 @@ function consistent(t) {
   save(join(root, 'packages/dsh-path-fence/dist/sandbox-provider.d.ts'), 'export declare class PathFenceSandboxProvider {}\n');
   save(join(root, 'packages/dsh-path-fence/README.md'), 'path-fence\n');
   embedRuntime(root);
+  embedPm(root);
   stageDsh(root);
   return root;
 }
@@ -101,6 +112,12 @@ test('verify accepts an embed and rejects a stale byte, an unrewritten runtime, 
   writeFileSync(worker, original.replace('1', '2'));
   assert.throws(() => verifyPackageBuild(root), /vendor\/dsh content mismatch: service-worker\.js/);
   writeFileSync(worker, original);
+
+  const pmIndex = join(root, 'packages/service/vendor/pm/dist/index.js');
+  const originalPm = readFileSync(pmIndex, 'utf8');
+  writeFileSync(pmIndex, originalPm + '// drift\n');
+  assert.throws(() => verifyPackageBuild(root), /vendor\/pm content mismatch: dist\/index\.js/);
+  writeFileSync(pmIndex, originalPm);
 
   const dshA2AIndex = join(root, 'packages/service/vendor/dsh-a2a/index.js');
   const originalA2A = readFileSync(dshA2AIndex, 'utf8');

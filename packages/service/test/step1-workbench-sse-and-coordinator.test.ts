@@ -461,15 +461,16 @@ function fetchRecorder(responses: Record<string, unknown>) {
 }
 
 const LAYER_B_NAMES = ['todo', 'task', 'approval', 'discover', 'observe'];
+const PM_TOOL_NAMES = ['issue', 'pr'];
 
-test('the unified coordinator MCP exposes exactly 8 Layer A + 5 Layer B tools (legacy full profile removed)', async () => {
+test('the unified coordinator MCP exposes exactly 8 Layer A + 5 Layer B + 2 PM tools (legacy full profile removed)', async () => {
   const handler = createA2AApprovalMcpHandler({ gatewayUrl: 'http://gateway.test',
     defaultOriginSessionId: 'coach-x', defaultSessionHost: 'dsh-local', defaultHostSessionId: 'sess-x',
     fetch: (async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ capabilities: { pm: true, resident: true, homeCwd: '/workspace' } }) })) as unknown as typeof fetch });
   const listed = await handler.handleJsonRpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) as { result: { tools: { name: string }[] } };
   const names = listed.result.tools.map(tool => tool.name);
   assert.deepEqual(names, ['session_identity', 'session_bind', 'conversation_send', 'conversation_inbox',
-    'room_create', 'room_members', 'room_post', 'room_history', ...LAYER_B_NAMES]);
+    'room_create', 'room_members', 'room_post', 'room_history', ...LAYER_B_NAMES, ...PM_TOOL_NAMES]);
   assert.equal(names.includes('a2a_task_dispatch'), false);
   assert.equal(names.includes('task_dispatch'), false);
 });

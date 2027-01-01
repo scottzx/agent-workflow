@@ -318,6 +318,73 @@ export class SqliteLedgerBackend implements LedgerBackend {
     });
   }
 
+  findAttemptsByBackendSession(sessionIds: readonly string[]): Array<{ job: LedgerJob; attempt: LedgerAttempt }> {
+    return runStorage(() => {
+      const wanted = new Set(sessionIds.map(s => s.trim()).filter(Boolean));
+      if (wanted.size === 0) return [];
+      const escapeLike = (value: string): string => value.replace(/[\\%_]/g, '\\$&');
+      const attemptSpec = gatewayTable('ledger_attempts');
+      const jobSpec = gatewayTable('ledger_jobs');
+      const seenAttemptIds = new Set<string>();
+      const jobCache = new Map<string, LedgerJob | undefined>();
+      const getJob = (jobId: string): LedgerJob | undefined => {
+        if (!jobCache.has(jobId)) jobCache.set(jobId, this.findJob(jobId));
+        return jobCache.get(jobId);
+      };
+      const out: Array<{ job: LedgerJob; attempt: LedgerAttempt }> = [];
+
+      // 1) Direct matches on `attempt.backendRunRef.sessionId` across hot and cold partitions.
+      for (const sid of wanted) {
+        const needle = `%"sessionId":${escapeLike(JSON.stringify(sid))}%`;
+        const rows = this.db.all(
+          "SELECT * FROM ledger_attempts WHERE backend_run_ref_json LIKE ? ESCAPE '\\' ORDER BY CASE WHEN partition = 'hot' THEN 0 ELSE 1 END, ord",
+          needle,
+        );
+        for (const row of rows) {
+          const attempt = rowToRecord(attemptSpec, row) as unknown as LedgerAttempt;
+          if (!attempt.backendRunRef?.sessionId || !wanted.has(attempt.backendRunRef.sessionId)) continue;
+          if (seenAttemptIds.has(attempt.attemptId)) continue;
+          const job = getJob(attempt.jobId);
+          if (!job) continue;
+          seenAttemptIds.add(attempt.attemptId);
+          out.push({ job, attempt });
+        }
+      }
+
+      // 2) Fallback matches on `job.sessions[role].sessionId` across hot and cold partitions.
+      for (const sid of wanted) {
+        const needle = `%${escapeLike(JSON.stringify(sid))}%`;
+        const jobRows = this.db.all(
+          "SELECT * FROM ledger_jobs WHERE extra_json LIKE ? ESCAPE '\\' ORDER BY CASE WHEN partition = 'hot' THEN 0 ELSE 1 END, ord",
+          needle,
+        );
+        for (const jobRow of jobRows) {
+          const job = rowToRecord(jobSpec, jobRow) as unknown as LedgerJob;
+          if (!job.sessions) continue;
+          const matchesAnyRole = Object.values(job.sessions).some(
+            session => session?.sessionId !== undefined && wanted.has(session.sessionId),
+          );
+          if (!matchesAnyRole) continue;
+          jobCache.set(job.jobId, job);
+          for (const attempt of this.findAttemptsByJob(job.jobId)) {
+            if (seenAttemptIds.has(attempt.attemptId)) continue;
+            const roleSession = job.sessions[attempt.sessionRole ?? 'executor']?.sessionId
+              ?? job.sessions.executor?.sessionId;
+            if (attempt.backendRunRef?.sessionId !== undefined) {
+              if (!wanted.has(attempt.backendRunRef.sessionId)) continue;
+            } else if (!roleSession || !wanted.has(roleSession)) {
+              continue;
+            }
+            seenAttemptIds.add(attempt.attemptId);
+            out.push({ job, attempt });
+          }
+        }
+      }
+
+      return out;
+    });
+  }
+
   rehydrateJob(jobId: string): { job: LedgerJob; attempts: LedgerAttempt[]; events: LedgerEvent[] } | undefined {
     return runStorage(() => {
     const db = this.db;

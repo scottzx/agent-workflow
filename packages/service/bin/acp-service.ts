@@ -81,6 +81,7 @@ function printUnifiedHelp(binName: string) {
   dsh archive --days <n> [--dry-run]     Archive DSH sessions that have been silent for n days (manual; no timer)
   skill status|install|uninstall          Sync the bundled acp-service skill to every agent's global skills dir
   task schema|validate                    Offline authoritative task.json/receipt schema and task-package validation
+  pm scope|reindex|issue|pr ...           Manage hierarchical PM scopes, Issues, and generalized PRs
   serve [options]                         Start DreamMate Network ACP runtime daemon (HTTP + WS)`;
 
   help = help.replace(/^Commands:/m, serverCommands);
@@ -288,6 +289,12 @@ async function main() {
   if (rawArgs[0] === 'task') {
     const { runTaskCli } = await import('./task.js');
     await runTaskCli(rawArgs.slice(1));
+    return;
+  }
+  // `acp-service pm …` — standalone hierarchical PM CLI (`acp-pm/v1`).
+  if (rawArgs[0] === 'pm') {
+    const { runPmCli } = await import('./pm.js');
+    await runPmCli(rawArgs.slice(1));
     return;
   }
   const isServe = rawArgs[0] === 'serve' || rawArgs[0] === 'run';
