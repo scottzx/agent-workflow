@@ -13851,7 +13851,8 @@ const PAGE_ONLY_ROUTES = [/^\/workbench\/agents\/[^/]+\/publish$/, /^\/workbench
   /^\/workbench\/tasks\/[^/]+\/ticket\/proposals\/[^/]+$/,
   /^\/workbench\/tasks\/[^/]+\/steps\/[^/]+\/decide$/, /^\/workbench\/tasks\/[^/]+\/steps\/[^/]+\/recover$/, /^\/workbench\/tasks\/[^/]+\/steps\/[^/]+\/rollback$/,
   /^\/workbench\/workflows\/[^/]+\/versions\/promote$/, /^\/workbench\/workflows\/[^/]+\/versions\/rollback$/,
-  /^\/workbench\/rooms\/[^/]+\/posts$/, /^\/workbench\/activity\/decisions\/[^/]+$/];
+  /^\/workbench\/rooms\/[^/]+\/posts$/, /^\/workbench\/activity\/decisions\/[^/]+$/,
+  /^\/workbench\/pm\//];
 
 /**
  * PR-T3 read-only telemetry routes: how many traces one request may project, and the default.
@@ -14499,6 +14500,168 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
               const status = error.code === 'not_found' ? 404 : error.code === 'forbidden' ? 403 : error.code === 'conflict' || error.code === 'full' ? 409 : 400;
               return json(res, status, { error: error.code, message: error.message });
             }
+            if (error instanceof z.ZodError) return json(res, 400, { error: 'Invalid workbench parameters' });
+            throw error;
+          }
+        }
+        // ---------------------------------------------------------------------------------------
+        // PM Issue & PR Workbench routes (acp-pm/v1 MVP UI). GET is available to both authenticated
+        // page and bearer API; POST writes are protected by PAGE_ONLY_ROUTES so only a human on the
+        // workbench page can author person-attributed Issue/PR actions.
+        // ---------------------------------------------------------------------------------------
+        if (pathname.startsWith('/workbench/pm/')) {
+          try {
+            if (pathname === '/workbench/pm/scopes') {
+              if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' });
+              const query = z.object({
+                includeArchived: z.enum(['0', '1']).optional(),
+                rootScope: z.string().min(1).max(4096).optional(),
+              }).strict().parse(Object.fromEntries(url.searchParams));
+              return reply(200, await gateway.pm.workbenchScopes({
+                includeArchived: query.includeArchived === '1',
+                ...(query.rootScope ? { rootScope: query.rootScope } : {}),
+              }));
+            }
+            if (pathname === '/workbench/pm/issues') {
+              if (req.method === 'GET') {
+                const query = z.object({
+                  scopeRoot: z.string().min(1).max(4096).optional(),
+                  scopeMode: z.enum(['self', 'children', 'subtree']).optional(),
+                  state: z.enum(['open', 'closed', 'all']).optional(),
+                  kind: z.enum(['task', 'requirement', 'bug', 'discussion']).optional(),
+                  includeArchived: z.enum(['0', '1']).optional(),
+                  limit: z.coerce.number().int().min(1).max(100).optional(),
+                  offset: z.coerce.number().int().min(0).optional(),
+                }).strict().parse(Object.fromEntries(url.searchParams));
+                return reply(200, await gateway.pm.workbenchIssues({
+                  ...query,
+                  includeArchived: query.includeArchived === '1',
+                }));
+              }
+              if (req.method === 'POST') {
+                const input = z.object({
+                  scopeRoot: z.string().min(1).max(4096),
+                  title: z.string().min(1).max(200),
+                  kind: z.enum(['task', 'requirement', 'bug', 'discussion']).optional(),
+                  body: z.string().max(8192).optional(),
+                  labels: z.array(z.string().min(1).max(64)).max(20).optional(),
+                  acceptanceCriteria: z.array(z.string().min(1).max(500)).max(50).optional(),
+                  parentIssueId: z.string().min(1).max(128).nullable().optional(),
+                  idempotencyKey: z.string().min(1).max(128).optional(),
+                }).strict().parse(await body(req));
+                return reply(201, await gateway.pm.workbenchIssueCreate(input));
+              }
+              return json(res, 405, { error: 'Method not allowed' });
+            }
+            const issueDetail = /^\/workbench\/pm\/issues\/([^/]+)(\/comments|\/state)?$/.exec(pathname);
+            if (issueDetail) {
+              let issueId: string;
+              try { issueId = decodeURIComponent(issueDetail[1]!); }
+              catch { return json(res, 400, { error: 'invalid_issue_id', message: 'issueId is not valid percent-encoding' }); }
+              const sub = issueDetail[2] ?? '';
+              if (!sub) {
+                if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' });
+                const query = z.object({ scopeRoot: z.string().min(1).max(4096).optional() }).strict().parse(Object.fromEntries(url.searchParams));
+                return reply(200, await gateway.pm.workbenchIssueGet(issueId, query.scopeRoot));
+              }
+              if (req.method !== 'POST') return json(res, 405, { error: 'Method not allowed' });
+              if (sub === '/comments') {
+                const input = z.object({
+                  scopeRoot: z.string().min(1).max(4096).optional(),
+                  summary: z.string().min(1).max(1600),
+                  body: z.string().max(8192).optional(),
+                  refs: z.array(z.string().min(1).max(128)).max(20).optional(),
+                  idempotencyKey: z.string().min(1).max(128).optional(),
+                }).strict().parse(await body(req));
+                return reply(200, await gateway.pm.workbenchIssueComment(issueId, input));
+              }
+              if (sub === '/state') {
+                const input = z.object({
+                  action: z.enum(['close', 'reopen']),
+                  scopeRoot: z.string().min(1).max(4096).optional(),
+                  summary: z.string().min(1).max(1600).optional(),
+                  body: z.string().max(8192).optional(),
+                }).strict().parse(await body(req));
+                const { action, ...rest } = input;
+                return reply(200, await gateway.pm.workbenchIssueState(issueId, action, rest));
+              }
+            }
+            if (pathname === '/workbench/pm/prs') {
+              if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' });
+              const query = z.object({
+                scopeRoot: z.string().min(1).max(4096).optional(),
+                scopeMode: z.enum(['self', 'children', 'subtree']).optional(),
+                state: z.enum(['draft', 'open', 'changes_requested', 'approved', 'merged', 'closed', 'all']).optional(),
+                kind: z.enum(['code', 'artifacts', 'report']).optional(),
+                includeArchived: z.enum(['0', '1']).optional(),
+                limit: z.coerce.number().int().min(1).max(100).optional(),
+                offset: z.coerce.number().int().min(0).optional(),
+              }).strict().parse(Object.fromEntries(url.searchParams));
+              return reply(200, await gateway.pm.workbenchPrs({
+                ...query,
+                includeArchived: query.includeArchived === '1',
+              }));
+            }
+            const prDetail = /^\/workbench\/pm\/prs\/([^/]+)(\/comments|\/reviews|\/merge|\/close)?$/.exec(pathname);
+            if (prDetail) {
+              let prId: string;
+              try { prId = decodeURIComponent(prDetail[1]!); }
+              catch { return json(res, 400, { error: 'invalid_pr_id', message: 'prId is not valid percent-encoding' }); }
+              const sub = prDetail[2] ?? '';
+              if (!sub) {
+                if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' });
+                const query = z.object({ scopeRoot: z.string().min(1).max(4096).optional() }).strict().parse(Object.fromEntries(url.searchParams));
+                return reply(200, await gateway.pm.workbenchPrGet(prId, query.scopeRoot));
+              }
+              if (req.method !== 'POST') return json(res, 405, { error: 'Method not allowed' });
+              if (sub === '/comments') {
+                const input = z.object({
+                  scopeRoot: z.string().min(1).max(4096).optional(),
+                  summary: z.string().min(1).max(1600),
+                  body: z.string().max(8192).optional(),
+                  refs: z.array(z.string().min(1).max(128)).max(20).optional(),
+                  idempotencyKey: z.string().min(1).max(128).optional(),
+                }).strict().parse(await body(req));
+                return reply(200, await gateway.pm.workbenchPrComment(prId, input));
+              }
+              if (sub === '/reviews') {
+                const input = z.object({
+                  scopeRoot: z.string().min(1).max(4096).optional(),
+                  verdict: z.enum(['comment', 'request_changes', 'approve']),
+                  summary: z.string().min(1).max(1600),
+                  body: z.string().max(8192).optional(),
+                  expectedRevision: z.number().int().min(1),
+                  expectedDeliveryDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+                  idempotencyKey: z.string().min(1).max(128).optional(),
+                }).strict().parse(await body(req));
+                return reply(200, await gateway.pm.workbenchPrReview(prId, input));
+              }
+              if (sub === '/merge') {
+                const input = z.object({
+                  scopeRoot: z.string().min(1).max(4096).optional(),
+                  summary: z.string().min(1).max(1600).optional(),
+                  body: z.string().max(8192).optional(),
+                  expectedRevision: z.number().int().min(1),
+                  expectedDeliveryDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+                  autoCloseIssues: z.boolean().optional(),
+                  idempotencyKey: z.string().min(1).max(128).optional(),
+                }).strict().parse(await body(req));
+                return reply(200, await gateway.pm.workbenchPrMerge(prId, input));
+              }
+              if (sub === '/close') {
+                const input = z.object({
+                  scopeRoot: z.string().min(1).max(4096).optional(),
+                  summary: z.string().min(1).max(1600).optional(),
+                  body: z.string().max(8192).optional(),
+                  expectedRevision: z.number().int().min(1).optional(),
+                  idempotencyKey: z.string().min(1).max(128).optional(),
+                }).strict().parse(await body(req));
+                return reply(200, await gateway.pm.workbenchPrClose(prId, input));
+              }
+            }
+            return json(res, 404, { error: 'not_found', message: 'No PM workbench route' });
+          } catch (error) {
+            if (isPmError(error)) return json(res, pmErrorHttpStatus(error.code), error.toJSON());
             if (error instanceof z.ZodError) return json(res, 400, { error: 'Invalid workbench parameters' });
             throw error;
           }

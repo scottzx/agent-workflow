@@ -210,7 +210,7 @@ test('workflows is a top-level module with its own hash, including a deep link t
     assert.ok(modules.includes('workflows'));
     // PR-T3 adds `telemetry` as a sibling top-level module; PR-D adds `todos` right after the approval
     // queue, because both answer "what is waiting for me now". The array IS the tab order.
-    assert.deepEqual([...modules], ['approvals', 'todos', 'cases', 'tasks', 'workflows', 'agents', 'telemetry']);
+    assert.deepEqual([...modules], ['approvals', 'todos', 'pm', 'cases', 'tasks', 'workflows', 'agents', 'telemetry']);
     assert.equal(moduleFromHash('#acp/workflows'), 'workflows');
     assert.equal(moduleFromHash('#acp/workflows/pr-delivery'), 'workflows');
     // The workflow tab is a sibling of the others, not a detail of the task list.

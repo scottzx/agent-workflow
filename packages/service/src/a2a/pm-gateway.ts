@@ -23,9 +23,19 @@ import {
   PmError,
   PmService,
   resolveSubtreeScopes,
+  rowToIssueRecord,
+  rowToPrRecord,
+  type IssueKind,
+  type IssueRecord,
   type PmActor,
   type PmActorRoleKind,
   type PmErrorCode,
+  type PrKind,
+  type PrRecord,
+  type PrState,
+  type PrVerdict,
+  type ScopeMode,
+  type ScopeRecord,
   type WorktreeMapping,
 } from '@1agents/acp-service/pm';
 import type { TodoPrSummary } from '../execution/async-todo.js';
@@ -597,6 +607,386 @@ export class PmGateway {
     }
 
     return result;
+  }
+
+  private workbenchPersonActor(scopeRoot: string): PmActor {
+    return {
+      roleKind: 'interactive',
+      actorKind: 'person',
+      actorId: 'workbench-user',
+      cwd: scopeRoot,
+    };
+  }
+
+  private resolveIssueScopeRoot(service: PmService, issueId: string, scopeRoot?: string): string {
+    if (scopeRoot && scopeRoot.trim().length > 0) return this.translateCwd(scopeRoot.trim());
+    const row = service.db.get(`SELECT scope_root FROM pm_issues WHERE issue_id = ?1`, issueId);
+    if (!row) {
+      throw new PmError('PM_NOT_FOUND', `Issue "${issueId}" was not found.`, { issueId });
+    }
+    return String(row.scope_root);
+  }
+
+  private resolvePrScopeRoot(service: PmService, prId: string, scopeRoot?: string): string {
+    if (scopeRoot && scopeRoot.trim().length > 0) return this.translateCwd(scopeRoot.trim());
+    const row = service.db.get(`SELECT scope_root FROM pm_prs WHERE pr_id = ?1`, prId);
+    if (!row) {
+      throw new PmError('PM_NOT_FOUND', `PR "${prId}" was not found.`, { prId });
+    }
+    return String(row.scope_root);
+  }
+
+  /** Workbench: list registered PM scopes with per-scope Issue/PR counts (fail-open if DB not initialized). */
+  async workbenchScopes(options: { includeArchived?: boolean; rootScope?: string } = {}): Promise<{
+    scopes: ScopeRecord[];
+    countsByScope: Record<string, { issuesOpen: number; issuesClosed: number; prsOpen: number; prsMerged: number; prsTotal: number }>;
+    totals: { issuesOpen: number; issuesClosed: number; prsOpen: number; prsMerged: number; prsTotal: number };
+  }> {
+    const emptyTotals = { issuesOpen: 0, issuesClosed: 0, prsOpen: 0, prsMerged: 0, prsTotal: 0 };
+    if (!this.service && !existsSync(this.dbPath)) {
+      return { scopes: [], countsByScope: {}, totals: emptyTotals };
+    }
+    const service = await this.getService();
+    const scopes = service.scopeList({
+      includeArchived: Boolean(options.includeArchived),
+      ...(options.rootScope ? { rootScope: this.translateCwd(options.rootScope) } : {}),
+    });
+    const countsByScope: Record<string, { issuesOpen: number; issuesClosed: number; prsOpen: number; prsMerged: number; prsTotal: number }> = {};
+    const ensure = (root: string) => {
+      let entry = countsByScope[root];
+      if (!entry) {
+        entry = { issuesOpen: 0, issuesClosed: 0, prsOpen: 0, prsMerged: 0, prsTotal: 0 };
+        countsByScope[root] = entry;
+      }
+      return entry;
+    };
+    const scopeSet = new Set(scopes.map(s => s.scopeRoot));
+    for (const s of scopes) ensure(s.scopeRoot);
+
+    for (const row of service.db.all(`SELECT scope_root, state, COUNT(*) AS cnt FROM pm_issues GROUP BY scope_root, state`)) {
+      const root = String(row.scope_root);
+      if (!scopeSet.has(root)) continue;
+      const cnt = Number(row.cnt);
+      const entry = ensure(root);
+      if (row.state === 'open') entry.issuesOpen += cnt;
+      else entry.issuesClosed += cnt;
+    }
+    for (const row of service.db.all(`SELECT scope_root, state, COUNT(*) AS cnt FROM pm_prs GROUP BY scope_root, state`)) {
+      const root = String(row.scope_root);
+      if (!scopeSet.has(root)) continue;
+      const cnt = Number(row.cnt);
+      const entry = ensure(root);
+      entry.prsTotal += cnt;
+      if (row.state === 'merged') entry.prsMerged += cnt;
+      else if (row.state !== 'closed') entry.prsOpen += cnt;
+    }
+
+    const totals = { ...emptyTotals };
+    for (const entry of Object.values(countsByScope)) {
+      totals.issuesOpen += entry.issuesOpen;
+      totals.issuesClosed += entry.issuesClosed;
+      totals.prsOpen += entry.prsOpen;
+      totals.prsMerged += entry.prsMerged;
+      totals.prsTotal += entry.prsTotal;
+    }
+    return { scopes, countsByScope, totals };
+  }
+
+  /** Workbench: list PM issues for a specific scope (or all scopes when `scopeRoot` is omitted). */
+  async workbenchIssues(options: {
+    scopeRoot?: string;
+    scopeMode?: ScopeMode;
+    state?: 'open' | 'closed' | 'all';
+    kind?: IssueKind;
+    includeArchived?: boolean;
+    limit?: number;
+    offset?: number;
+  } = {}): Promise<unknown> {
+    const scopeMode = options.scopeMode ?? 'subtree';
+    const state = options.state ?? 'open';
+    const limit = Math.max(1, Math.min(100, options.limit ?? 50));
+    const offset = Math.max(0, options.offset ?? 0);
+    if (!this.service && !existsSync(this.dbPath)) {
+      return { viewerScope: options.scopeRoot ?? null, scopeMode, total: 0, items: [] };
+    }
+    const service = await this.getService();
+    if (options.scopeRoot) {
+      const targetScope = this.translateCwd(options.scopeRoot);
+      return service.executeIssue({
+        action: 'list',
+        cwd: targetScope,
+        scopeMode,
+        state,
+        ...(options.kind ? { kind: options.kind } : {}),
+        includeArchived: Boolean(options.includeArchived),
+        limit,
+        offset,
+      }, this.workbenchPersonActor(targetScope));
+    }
+    const conditions: string[] = [];
+    const params: Array<string | number> = [];
+    if (!options.includeArchived) {
+      conditions.push(`s.status = 'active'`);
+    }
+    if (state !== 'all') {
+      params.push(state);
+      conditions.push(`i.state = ?${params.length}`);
+    }
+    if (options.kind) {
+      params.push(options.kind);
+      conditions.push(`i.kind = ?${params.length}`);
+    }
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const countRow = service.db.get(
+      `SELECT COUNT(*) AS cnt FROM pm_issues i JOIN pm_scopes s ON s.scope_root = i.scope_root ${whereClause}`,
+      ...params,
+    );
+    const total = Number(countRow?.cnt ?? 0);
+    const rows = service.db.all(
+      `SELECT i.*, s.label AS scope_label
+       FROM pm_issues i
+       JOIN pm_scopes s ON s.scope_root = i.scope_root
+       ${whereClause}
+       ORDER BY i.updated_at DESC, i.issue_id DESC
+       LIMIT ?${params.length + 1} OFFSET ?${params.length + 2}`,
+      ...params,
+      limit,
+      offset,
+    );
+    const items: Array<IssueRecord & { shortRef: string }> = rows.map(row => {
+      const rec = rowToIssueRecord(row);
+      return { ...rec, shortRef: `#${rec.number}` };
+    });
+    return { viewerScope: null, scopeMode: 'subtree', total, items };
+  }
+
+  async workbenchIssueGet(issueId: string, scopeRoot?: string): Promise<unknown> {
+    const service = await this.getService();
+    const targetScope = this.resolveIssueScopeRoot(service, issueId, scopeRoot);
+    return service.executeIssue({ action: 'get', issueId, cwd: targetScope }, this.workbenchPersonActor(targetScope));
+  }
+
+  async workbenchIssueCreate(input: {
+    scopeRoot: string;
+    title: string;
+    kind?: IssueKind;
+    body?: string;
+    labels?: string[];
+    acceptanceCriteria?: string[];
+    parentIssueId?: string | null;
+    idempotencyKey?: string;
+  }): Promise<unknown> {
+    const service = await this.getService();
+    const targetScope = this.translateCwd(input.scopeRoot);
+    return service.executeIssue({
+      action: 'create',
+      cwd: targetScope,
+      title: input.title,
+      ...(input.kind ? { kind: input.kind } : {}),
+      ...(input.body !== undefined ? { body: input.body } : {}),
+      ...(input.labels ? { labels: input.labels } : {}),
+      ...(input.acceptanceCriteria ? { acceptanceCriteria: input.acceptanceCriteria } : {}),
+      ...(input.parentIssueId !== undefined ? { parentIssueId: input.parentIssueId } : {}),
+      ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
+    }, this.workbenchPersonActor(targetScope));
+  }
+
+  async workbenchIssueComment(issueId: string, input: {
+    scopeRoot?: string;
+    summary: string;
+    body?: string;
+    refs?: string[];
+    idempotencyKey?: string;
+  }): Promise<unknown> {
+    const service = await this.getService();
+    const targetScope = this.resolveIssueScopeRoot(service, issueId, input.scopeRoot);
+    return service.executeIssue({
+      action: 'comment',
+      issueId,
+      cwd: targetScope,
+      summary: input.summary,
+      ...(input.body !== undefined ? { body: input.body } : {}),
+      ...(input.refs ? { refs: input.refs } : {}),
+      ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
+    }, this.workbenchPersonActor(targetScope));
+  }
+
+  async workbenchIssueState(issueId: string, action: 'close' | 'reopen', input: {
+    scopeRoot?: string;
+    summary?: string;
+    body?: string;
+  } = {}): Promise<unknown> {
+    const service = await this.getService();
+    const targetScope = this.resolveIssueScopeRoot(service, issueId, input.scopeRoot);
+    return service.executeIssue({
+      action,
+      issueId,
+      cwd: targetScope,
+      ...(input.summary ? { summary: input.summary } : {}),
+      ...(input.body !== undefined ? { body: input.body } : {}),
+    }, this.workbenchPersonActor(targetScope));
+  }
+
+  /** Workbench: list PM PRs for a specific scope (or all scopes when `scopeRoot` is omitted). */
+  async workbenchPrs(options: {
+    scopeRoot?: string;
+    scopeMode?: ScopeMode;
+    state?: PrState | 'all';
+    kind?: PrKind;
+    includeArchived?: boolean;
+    limit?: number;
+    offset?: number;
+  } = {}): Promise<unknown> {
+    const scopeMode = options.scopeMode ?? 'subtree';
+    const state = options.state ?? 'all';
+    const limit = Math.max(1, Math.min(100, options.limit ?? 50));
+    const offset = Math.max(0, options.offset ?? 0);
+    if (!this.service && !existsSync(this.dbPath)) {
+      return { viewerScope: options.scopeRoot ?? null, scopeMode, total: 0, items: [] };
+    }
+    const service = await this.getService();
+    if (options.scopeRoot) {
+      const targetScope = this.translateCwd(options.scopeRoot);
+      return service.executePr({
+        action: 'list',
+        cwd: targetScope,
+        scopeMode,
+        state,
+        ...(options.kind ? { kind: options.kind } : {}),
+        includeArchived: Boolean(options.includeArchived),
+        limit,
+        offset,
+      }, this.workbenchPersonActor(targetScope));
+    }
+    const conditions: string[] = [];
+    const params: Array<string | number> = [];
+    if (!options.includeArchived) {
+      conditions.push(`s.status = 'active'`);
+    }
+    if (state !== 'all') {
+      params.push(state);
+      conditions.push(`p.state = ?${params.length}`);
+    }
+    if (options.kind) {
+      params.push(options.kind);
+      conditions.push(`p.kind = ?${params.length}`);
+    }
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const countRow = service.db.get(
+      `SELECT COUNT(*) AS cnt FROM pm_prs p JOIN pm_scopes s ON s.scope_root = p.scope_root ${whereClause}`,
+      ...params,
+    );
+    const total = Number(countRow?.cnt ?? 0);
+    const rows = service.db.all(
+      `SELECT p.*, s.label AS scope_label
+       FROM pm_prs p
+       JOIN pm_scopes s ON s.scope_root = p.scope_root
+       ${whereClause}
+       ORDER BY p.updated_at DESC, p.pr_id DESC
+       LIMIT ?${params.length + 1} OFFSET ?${params.length + 2}`,
+      ...params,
+      limit,
+      offset,
+    );
+    const items: Array<PrRecord & { shortRef: string }> = rows.map(row => {
+      const rec = rowToPrRecord(row);
+      return { ...rec, shortRef: `!${rec.number}` };
+    });
+    return { viewerScope: null, scopeMode: 'subtree', total, items };
+  }
+
+  async workbenchPrGet(prId: string, scopeRoot?: string): Promise<unknown> {
+    const service = await this.getService();
+    const targetScope = this.resolvePrScopeRoot(service, prId, scopeRoot);
+    return service.executePr({ action: 'get', prId, cwd: targetScope }, this.workbenchPersonActor(targetScope));
+  }
+
+  async workbenchPrComment(prId: string, input: {
+    scopeRoot?: string;
+    summary: string;
+    body?: string;
+    refs?: string[];
+    idempotencyKey?: string;
+  }): Promise<unknown> {
+    const service = await this.getService();
+    const targetScope = this.resolvePrScopeRoot(service, prId, input.scopeRoot);
+    return service.executePr({
+      action: 'comment',
+      prId,
+      cwd: targetScope,
+      summary: input.summary,
+      ...(input.body !== undefined ? { body: input.body } : {}),
+      ...(input.refs ? { refs: input.refs } : {}),
+      ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
+    }, this.workbenchPersonActor(targetScope));
+  }
+
+  async workbenchPrReview(prId: string, input: {
+    scopeRoot?: string;
+    verdict: PrVerdict;
+    summary: string;
+    body?: string;
+    expectedRevision: number;
+    expectedDeliveryDigest?: string;
+    idempotencyKey?: string;
+  }): Promise<unknown> {
+    const service = await this.getService();
+    const targetScope = this.resolvePrScopeRoot(service, prId, input.scopeRoot);
+    return service.executePr({
+      action: 'review',
+      prId,
+      cwd: targetScope,
+      verdict: input.verdict,
+      summary: input.summary,
+      ...(input.body !== undefined ? { body: input.body } : {}),
+      expectedRevision: input.expectedRevision,
+      ...(input.expectedDeliveryDigest ? { expectedDeliveryDigest: input.expectedDeliveryDigest } : {}),
+      ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
+    }, this.workbenchPersonActor(targetScope));
+  }
+
+  async workbenchPrMerge(prId: string, input: {
+    scopeRoot?: string;
+    summary?: string;
+    body?: string;
+    expectedRevision: number;
+    expectedDeliveryDigest?: string;
+    autoCloseIssues?: boolean;
+    idempotencyKey?: string;
+  }): Promise<unknown> {
+    const service = await this.getService();
+    const targetScope = this.resolvePrScopeRoot(service, prId, input.scopeRoot);
+    return service.executePr({
+      action: 'merge',
+      prId,
+      cwd: targetScope,
+      ...(input.summary ? { summary: input.summary } : {}),
+      ...(input.body !== undefined ? { body: input.body } : {}),
+      expectedRevision: input.expectedRevision,
+      ...(input.expectedDeliveryDigest ? { expectedDeliveryDigest: input.expectedDeliveryDigest } : {}),
+      autoCloseIssues: Boolean(input.autoCloseIssues),
+      ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
+    }, this.workbenchPersonActor(targetScope));
+  }
+
+  async workbenchPrClose(prId: string, input: {
+    scopeRoot?: string;
+    summary?: string;
+    body?: string;
+    expectedRevision?: number;
+    idempotencyKey?: string;
+  } = {}): Promise<unknown> {
+    const service = await this.getService();
+    const targetScope = this.resolvePrScopeRoot(service, prId, input.scopeRoot);
+    return service.executePr({
+      action: 'close',
+      prId,
+      cwd: targetScope,
+      ...(input.summary ? { summary: input.summary } : {}),
+      ...(input.body !== undefined ? { body: input.body } : {}),
+      ...(input.expectedRevision !== undefined ? { expectedRevision: input.expectedRevision } : {}),
+      ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
+    }, this.workbenchPersonActor(targetScope));
   }
 
   async close(): Promise<void> {

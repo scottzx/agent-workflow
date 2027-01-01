@@ -5,7 +5,7 @@ import { installDswHostThemeSync } from './dsw-theme-sync';
 import { countGovernanceApprovals, countUrgentApprovals } from './approvals-queue';
 import { countUnread, postApprovalsState } from './approvals-sync';
 import { LazyView, preloadProps, Skeleton } from './LazyView';
-import { LazyTodosModule, preloadTodos } from './lazy-panels';
+import { LazyPmModule, LazyTodosModule, preloadPm, preloadTodos } from './lazy-panels';
 import { executionLabels, navigateCase, navigateWorkflow, taskDepth } from './model';
 import { useChunkedList, useLoadMoreSentinel } from './paging';
 import {
@@ -59,11 +59,13 @@ const loadAgents = () => import('./AgentModule');
 const loadTelemetry = () => import('./TelemetryModule');
 const loadTaskDetail = () => import('./TaskDetail');
 
-function TabIcon({ name }: { name: 'approvals' | 'todos' | 'cases' | 'tasks' | 'workflows' | 'agents' | 'telemetry' }) {
+function TabIcon({ name }: { name: 'approvals' | 'todos' | 'pm' | 'cases' | 'tasks' | 'workflows' | 'agents' | 'telemetry' }) {
     const paths = {
         approvals: 'M9 11l3 3L22 4M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11',
         // A checklist: three rows, the first two ticked.
         todos: 'M4 6h4v4H4zM4 14h4v4H4zM11 8h9M11 16h9',
+        // Git pull-request / issue branches icon.
+        pm: 'M6 3v12M18 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM18 9a9 9 0 0 1-9 9',
         cases: 'M3 7h5l2 2h11v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z',
         tasks: 'M9 6h12M9 12h12M9 18h12M4 6h.01M4 12h.01M4 18h.01',
         workflows: 'M5 5h5v5H5zM14 14h5v5h-5zM10 7.5h2a2 2 0 0 1 2 2v4.5',
@@ -359,6 +361,13 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
                              <span class="acp-nav-label-short">{text('待办', 'Todos')}</span>
                           </button>
                         {!isTrajectoryEmbed && (
+                            <button type="button" aria-pressed={module === 'pm'} {...preloadProps('module:pm', preloadPm)} onClick={() => openModule('pm')}>
+                                <TabIcon name="pm" />
+                                <span class="acp-nav-label-full">{text('议题与PR', 'Issues & PR')}</span>
+                                <span class="acp-nav-label-short">{text('议题', 'PM')}</span>
+                            </button>
+                        )}
+                        {!isTrajectoryEmbed && (
                             <button
                                 type="button"
                                 aria-pressed={module === 'workflows'}
@@ -528,6 +537,15 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
                 </LazyView>
             ) : module === 'todos' ? (
                 <LazyTodosModule refreshKey={refreshKey} focusSessionId={focusSessionId || undefined} isEmbedTrajectory={isTrajectoryEmbed} />
+            ) : module === 'pm' ? (
+                <LazyPmModule
+                    refreshKey={refreshKey}
+                    onOpenTask={jobId => {
+                        landed.current = true;
+                        setModule('tasks');
+                        navigateAcpTask({ jobId, full: false });
+                    }}
+                />
             ) : hideGlobalTaskList && route.jobId ? (
                 <div class="acp-workbench-body">
                     <LazyView key={route.jobId} cacheKey="module:task-detail" load={loadTaskDetail} lines={8}>
