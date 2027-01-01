@@ -1563,3 +1563,143 @@ export interface AcpTodoList {
 export interface AcpTodoDetail extends AcpTodoRow {
     boardRevision: number;
 }
+
+// ---------------------------------------------------------------------------
+// PM Issue & PR Workbench types (acp-pm/v1 MVP UI)
+// ---------------------------------------------------------------------------
+
+export type AcpPmIssueKind = 'task' | 'requirement' | 'bug' | 'discussion';
+export type AcpPmIssueState = 'open' | 'closed';
+export type AcpPmPrKind = 'code' | 'artifacts' | 'report';
+export type AcpPmPrState = 'draft' | 'open' | 'changes_requested' | 'approved' | 'merged' | 'closed';
+export type AcpPmPrVerdict = 'comment' | 'request_changes' | 'approve';
+export type AcpPmScopeMode = 'self' | 'children' | 'subtree';
+
+export interface AcpPmScopeCounts {
+    issuesOpen: number;
+    issuesClosed: number;
+    prsOpen: number;
+    prsMerged: number;
+    prsTotal: number;
+}
+
+export interface AcpPmScope {
+    scopeRoot: string;
+    parentScopeRoot: string | null;
+    label: string;
+    roleId: string | null;
+    status: 'active' | 'archived';
+    linkedChildScopes: string[];
+    archiveReason: string | null;
+    nextIssueNumber: number;
+    nextPrNumber: number;
+    lastIndexedAt: string | null;
+    createdAt: string;
+    updatedAt: string;
+    archivedAt: string | null;
+    depth?: number;
+}
+
+export interface AcpPmScopeList {
+    scopes: AcpPmScope[];
+    countsByScope: Record<string, AcpPmScopeCounts>;
+    totals: AcpPmScopeCounts;
+}
+
+export interface AcpPmComment {
+    commentId: string;
+    targetType: 'issue' | 'pr';
+    targetId: string;
+    scopeRoot: string;
+    seq: number;
+    authorKind: 'person' | 'agent' | 'system';
+    authorId: string;
+    verdict: AcpPmPrVerdict | null;
+    summary: string;
+    refs: string[];
+    sourcePrId: string | null;
+    createdAt: string;
+    body: string;
+}
+
+export interface AcpPmIssueSummary {
+    issueId: string;
+    shortRef?: string;
+    scopeRoot: string;
+    scopeLabel?: string;
+    scopeDepth?: number;
+    number: number;
+    title: string;
+    kind: AcpPmIssueKind;
+    state: AcpPmIssueState;
+    labels: string[];
+    parentIssueId: string | null;
+    acceptanceCriteria: string[];
+    authorKind: 'person' | 'agent' | 'system';
+    authorId: string;
+    commentCount: number;
+    createdAt: string;
+    updatedAt: string;
+    closedAt: string | null;
+    closedByPrId: string | null;
+}
+
+export interface AcpPmIssueList {
+    viewerScope: string | null;
+    scopeMode: AcpPmScopeMode;
+    total: number;
+    items: AcpPmIssueSummary[];
+}
+
+export interface AcpPmIssueDetail {
+    viewerScope: string;
+    issue: AcpPmIssueSummary;
+    body: string;
+    comments: AcpPmComment[];
+    linkedPrs: Array<{ prId: string; shortRef: string; title: string; kind: AcpPmPrKind; state: AcpPmPrState; relation: string }>;
+    links: Array<{ toId: string; relation: string }>;
+}
+
+export interface AcpPmPrSummary {
+    prId: string;
+    shortRef?: string;
+    scopeRoot: string;
+    scopeLabel?: string;
+    scopeDepth?: number;
+    number: number;
+    revision: number;
+    title: string;
+    kind: AcpPmPrKind;
+    state: AcpPmPrState;
+    labels: string[];
+    todoId: string | null;
+    originSessionId: string | null;
+    jobId: string | null;
+    attemptId: string | null;
+    deliveryDigest: string | null;
+    payload: Record<string, unknown>;
+    summary: string;
+    latestVerdict: AcpPmPrVerdict | null;
+    authorKind: 'person' | 'agent' | 'system';
+    authorId: string;
+    commentCount: number;
+    createdAt: string;
+    updatedAt: string;
+    mergedAt: string | null;
+    mergedBy: string | null;
+}
+
+export interface AcpPmPrList {
+    viewerScope: string | null;
+    scopeMode: AcpPmScopeMode;
+    total: number;
+    items: AcpPmPrSummary[];
+}
+
+export interface AcpPmPrDetail {
+    viewerScope: string;
+    pr: AcpPmPrSummary;
+    body: string;
+    comments: AcpPmComment[];
+    linkedIssues: Array<{ issueId: string; shortRef: string; title: string; state: AcpPmIssueState; relation: string }>;
+}

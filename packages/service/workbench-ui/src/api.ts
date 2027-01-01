@@ -27,6 +27,16 @@ import type {
     AcpSessionTimeline,
     AcpTodoDetail,
     AcpTodoList,
+    AcpPmIssueDetail,
+    AcpPmIssueKind,
+    AcpPmIssueList,
+    AcpPmPrDetail,
+    AcpPmPrKind,
+    AcpPmPrList,
+    AcpPmPrState,
+    AcpPmPrVerdict,
+    AcpPmScopeList,
+    AcpPmScopeMode,
 } from './types.js';
 
 /** The page talks only to its own gateway. The login cookie never leaves this origin. */
@@ -233,6 +243,115 @@ export const acpTodoService = {
         if (originSessionId) params.set('originSessionId', originSessionId);
         const search = params.toString();
         return call(`/todos/${encodeURIComponent(todoId)}${search ? `?${search}` : ''}`);
+    },
+};
+
+export const acpPmService = {
+    scopes(options: { includeArchived?: boolean; rootScope?: string } = {}): Promise<AcpPmScopeList> {
+        const params = new URLSearchParams();
+        if (options.includeArchived) params.set('includeArchived', '1');
+        if (options.rootScope) params.set('rootScope', options.rootScope);
+        const search = params.toString();
+        return call(`/pm/scopes${search ? `?${search}` : ''}`);
+    },
+    issues(query: {
+        scopeRoot?: string;
+        scopeMode?: AcpPmScopeMode;
+        state?: 'open' | 'closed' | 'all';
+        kind?: AcpPmIssueKind;
+        includeArchived?: boolean;
+        limit?: number;
+        offset?: number;
+    } = {}): Promise<AcpPmIssueList> {
+        const params = new URLSearchParams();
+        if (query.scopeRoot) params.set('scopeRoot', query.scopeRoot);
+        if (query.scopeMode) params.set('scopeMode', query.scopeMode);
+        if (query.state) params.set('state', query.state);
+        if (query.kind) params.set('kind', query.kind);
+        if (query.includeArchived) params.set('includeArchived', '1');
+        if (query.limit !== undefined) params.set('limit', String(query.limit));
+        if (query.offset !== undefined) params.set('offset', String(query.offset));
+        const search = params.toString();
+        return call(`/pm/issues${search ? `?${search}` : ''}`);
+    },
+    issue(issueId: string, scopeRoot?: string): Promise<AcpPmIssueDetail> {
+        const params = new URLSearchParams();
+        if (scopeRoot) params.set('scopeRoot', scopeRoot);
+        const search = params.toString();
+        return call(`/pm/issues/${encodeURIComponent(issueId)}${search ? `?${search}` : ''}`);
+    },
+    createIssue(input: {
+        scopeRoot: string;
+        title: string;
+        kind?: AcpPmIssueKind;
+        body?: string;
+        labels?: string[];
+        acceptanceCriteria?: string[];
+    }): Promise<unknown> {
+        return post('/pm/issues', input);
+    },
+    commentIssue(issueId: string, input: { scopeRoot?: string; summary: string; body?: string }): Promise<unknown> {
+        return post(`/pm/issues/${encodeURIComponent(issueId)}/comments`, input);
+    },
+    setIssueState(issueId: string, action: 'close' | 'reopen', input: { scopeRoot?: string; summary?: string; body?: string } = {}): Promise<unknown> {
+        return post(`/pm/issues/${encodeURIComponent(issueId)}/state`, { action, ...input });
+    },
+    prs(query: {
+        scopeRoot?: string;
+        scopeMode?: AcpPmScopeMode;
+        state?: AcpPmPrState | 'all';
+        kind?: AcpPmPrKind;
+        includeArchived?: boolean;
+        limit?: number;
+        offset?: number;
+    } = {}): Promise<AcpPmPrList> {
+        const params = new URLSearchParams();
+        if (query.scopeRoot) params.set('scopeRoot', query.scopeRoot);
+        if (query.scopeMode) params.set('scopeMode', query.scopeMode);
+        if (query.state) params.set('state', query.state);
+        if (query.kind) params.set('kind', query.kind);
+        if (query.includeArchived) params.set('includeArchived', '1');
+        if (query.limit !== undefined) params.set('limit', String(query.limit));
+        if (query.offset !== undefined) params.set('offset', String(query.offset));
+        const search = params.toString();
+        return call(`/pm/prs${search ? `?${search}` : ''}`);
+    },
+    pr(prId: string, scopeRoot?: string): Promise<AcpPmPrDetail> {
+        const params = new URLSearchParams();
+        if (scopeRoot) params.set('scopeRoot', scopeRoot);
+        const search = params.toString();
+        return call(`/pm/prs/${encodeURIComponent(prId)}${search ? `?${search}` : ''}`);
+    },
+    commentPr(prId: string, input: { scopeRoot?: string; summary: string; body?: string }): Promise<unknown> {
+        return post(`/pm/prs/${encodeURIComponent(prId)}/comments`, input);
+    },
+    reviewPr(prId: string, input: {
+        scopeRoot?: string;
+        verdict: AcpPmPrVerdict;
+        summary: string;
+        body?: string;
+        expectedRevision: number;
+        expectedDeliveryDigest?: string;
+    }): Promise<unknown> {
+        return post(`/pm/prs/${encodeURIComponent(prId)}/reviews`, input);
+    },
+    mergePr(prId: string, input: {
+        scopeRoot?: string;
+        summary?: string;
+        body?: string;
+        expectedRevision: number;
+        expectedDeliveryDigest?: string;
+        autoCloseIssues?: boolean;
+    }): Promise<unknown> {
+        return post(`/pm/prs/${encodeURIComponent(prId)}/merge`, input);
+    },
+    closePr(prId: string, input: {
+        scopeRoot?: string;
+        summary?: string;
+        body?: string;
+        expectedRevision?: number;
+    } = {}): Promise<unknown> {
+        return post(`/pm/prs/${encodeURIComponent(prId)}/close`, input);
     },
 };
 

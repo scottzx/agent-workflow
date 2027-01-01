@@ -6,9 +6,11 @@ const loadPreview = () => import('./Preview');
 const loadTicket = () => import('./TicketPanel');
 /** PR-D: the read-only Async Todo tab. It is its own chunk, exactly like the other top-level modules. */
 const loadTodos = () => import('./TodosModule');
+const loadPm = () => import('./PmModule');
 
 export const preloadTodos = () => preload('module:todos', loadTodos);
 export const todosHover = preloadProps('module:todos', loadTodos);
+export const preloadPm = () => preload('module:pm', loadPm);
 
 export const preloadPreview = () => preload('preview', loadPreview);
 export const preloadTicket = () => preload('ticket-panel', loadTicket);
@@ -84,6 +86,14 @@ export function LazyTodosModule(props: { refreshKey?: number; focusSessionId?: s
     return (
         <LazyView cacheKey="module:todos" load={loadTodos} lines={8}>
             {mod => <mod.TodosModule refreshKey={props.refreshKey} focusSessionId={props.focusSessionId} isEmbedTrajectory={props.isEmbedTrajectory} />}
+        </LazyView>
+    );
+}
+
+export function LazyPmModule(props: { refreshKey?: number; onOpenTask?: (jobId: string) => void }) {
+    return (
+        <LazyView cacheKey="module:pm" load={loadPm} lines={8}>
+            {mod => <mod.PmModule refreshKey={props.refreshKey} onOpenTask={props.onOpenTask} />}
         </LazyView>
     );
 }
