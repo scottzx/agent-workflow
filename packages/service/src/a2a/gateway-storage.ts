@@ -133,6 +133,8 @@ export interface GatewayWrapperState {
   taskHealth?: unknown;
   sessionAliases?: Record<string, unknown>;
   sessionRotations?: Record<string, unknown>;
+  logicalSessions?: Record<string, unknown>;
+  sessionShellIndex?: Record<string, string>;
   /** Per-origin-session saved option preferences for unified two-step optionMode="last". */
   sessionOptionPreferences?: Record<string, unknown>;
   reviewerSessionBindings?: Record<string, unknown>;

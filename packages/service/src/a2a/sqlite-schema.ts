@@ -254,6 +254,21 @@ export const GATEWAY_TABLES: TableSpec[] = [
       { name: 'client_request_id', type: 'TEXT', field: 'clientRequestId', notNull: true },
     ],
   },
+  {
+    name: 'logical_sessions', kind: 'map', pk: ['logical_session_id'], mapKeyColumn: 'logical_session_id',
+    columns: [
+      { name: 'logical_session_id', type: 'TEXT', external: true, notNull: true },
+      { name: 'kind', type: 'TEXT', field: 'kind', notNull: true },
+      { name: 'status', type: 'TEXT', field: 'status', notNull: true },
+    ],
+  },
+  {
+    name: 'session_shell_index', kind: 'map', pk: ['shell_id'], mapKeyColumn: 'shell_id',
+    columns: [
+      { name: 'shell_id', type: 'TEXT', external: true, notNull: true },
+      { name: 'logical_session_id', type: 'TEXT', field: 'logicalSessionId', notNull: true },
+    ],
+  },
 
   // ----- session delivery (host-owned conversation queues) ---------------------------------------
   {
@@ -291,6 +306,27 @@ export const GATEWAY_TABLES: TableSpec[] = [
     ],
   },
 ];
+
+/** Encode `shellId -> logicalSessionId` into row records for the `session_shell_index` table. */
+export function shellIndexToRows(index: Record<string, string>): Record<string, { logicalSessionId: string }> {
+  const rows: Record<string, { logicalSessionId: string }> = {};
+  for (const [shellId, logicalSessionId] of Object.entries(index)) {
+    rows[shellId] = { logicalSessionId };
+  }
+  return rows;
+}
+
+/** Decode `session_shell_index` row records back into `shellId -> logicalSessionId`. */
+export function shellIndexFromRows(rows: Record<string, unknown>): Record<string, string> {
+  const index: Record<string, string> = {};
+  for (const [shellId, value] of Object.entries(rows)) {
+    if (typeof value === 'string') index[shellId] = value;
+    else if (value && typeof value === 'object' && typeof (value as { logicalSessionId?: unknown }).logicalSessionId === 'string') {
+      index[shellId] = (value as { logicalSessionId: string }).logicalSessionId;
+    }
+  }
+  return index;
+}
 
 /** A redundant column that lets read paths skip `Task.fromJSON` just to learn a job's state. */
 function taskStateOf(record: Record<string, unknown>): SqlValue {

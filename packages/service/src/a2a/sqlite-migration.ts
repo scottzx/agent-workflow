@@ -24,7 +24,8 @@ import { GATEWAY_SQLITE_FILENAME, openGatewaySqlite, type GatewaySqliteDatabase 
 import { parseSessionDeliveryState } from './session-delivery.js';
 import {
   GATEWAY_TABLES, SQLITE_SCHEMA_VERSION, applyGatewaySqliteSchema, asyncTodoBoardOf, asyncTodoBoardRow, buildRowValues,
-  gatewayTable, getMeta, insertSql, rowMapKey, rowToRecord, setMeta, type SqlValue, type TableSpec,
+  gatewayTable, getMeta, insertSql, rowMapKey, rowToRecord, setMeta, shellIndexFromRows, shellIndexToRows,
+  type SqlValue, type TableSpec,
 } from './sqlite-schema.js';
 import type { AsyncTodoBoard } from '../execution/async-todo.js';
 
@@ -183,7 +184,7 @@ interface SourceData {
 const GATEWAY_KNOWN_KEYS = new Set([
   'version', 'jobs', 'notices', 'ledger', 'executionNotices', 'executionCancellations',
   'pptDeliveries', 'reportReviews', 'processRequests', 'subscriptions', 'artifactSpaceRefusals',
-  'sessionAliases', 'sessionRotations',
+  'sessionAliases', 'sessionRotations', 'logicalSessions', 'sessionShellIndex',
 ]);
 
 /**
@@ -343,6 +344,8 @@ function importGateway(db: GatewaySqliteDatabase, gateway: Record<string, any>):
   if (gateway.taskHealth) insertMap(db, 'task_health', { state: gateway.taskHealth }, null);
   if (gateway.sessionAliases) insertMap(db, 'session_aliases', gateway.sessionAliases, null);
   if (gateway.sessionRotations) insertMap(db, 'session_rotations', gateway.sessionRotations, null);
+  if (gateway.logicalSessions) insertMap(db, 'logical_sessions', gateway.logicalSessions, null);
+  if (gateway.sessionShellIndex) insertMap(db, 'session_shell_index', shellIndexToRows(gateway.sessionShellIndex), null);
   if (gateway.ledger) importLedger(db, gateway.ledger, null, true);
 }
 
@@ -479,6 +482,8 @@ function expectedTableCounts(source: SourceData): Record<string, number> {
     task_health: source.gateway.taskHealth ? 1 : 0,
     session_aliases: keys(source.gateway.sessionAliases),
     session_rotations: keys(source.gateway.sessionRotations),
+    logical_sessions: keys(source.gateway.logicalSessions),
+    session_shell_index: keys(source.gateway.sessionShellIndex),
     session_bindings: len(source.session?.bindings),
     session_deliveries: len(source.session?.deliveries),
     session_target_deliveries: len(source.session?.targetDeliveries),
@@ -1056,7 +1061,9 @@ function buildGatewayJson(db: GatewaySqliteDatabase, requests: RequestBuckets, l
       ...(countRows(db, 'workspace_activity') > 0 ? ['workspaceActivity'] : []),
       ...(countRows(db, 'task_health') > 0 ? ['taskHealth'] : []),
       ...(countRows(db, 'session_aliases') > 0 ? ['sessionAliases'] : []),
-      ...(countRows(db, 'session_rotations') > 0 ? ['sessionRotations'] : [])]
+      ...(countRows(db, 'session_rotations') > 0 ? ['sessionRotations'] : []),
+      ...(countRows(db, 'logical_sessions') > 0 ? ['logicalSessions'] : []),
+      ...(countRows(db, 'session_shell_index') > 0 ? ['sessionShellIndex'] : [])]
     : parseMetaJson<string[]>(db, 'gateway_present_keys', ['version', 'jobs', 'notices']);
   const builders: Record<string, () => unknown> = {
     version: () => Number(getMeta(db, 'gateway_version') ?? 2),
@@ -1080,6 +1087,8 @@ function buildGatewayJson(db: GatewaySqliteDatabase, requests: RequestBuckets, l
     taskHealth: () => readMapRecords(db, 'task_health').state,
     sessionAliases: () => readMapRecords(db, 'session_aliases'),
     sessionRotations: () => readMapRecords(db, 'session_rotations'),
+    logicalSessions: () => readMapRecords(db, 'logical_sessions'),
+    sessionShellIndex: () => shellIndexFromRows(readMapRecords(db, 'session_shell_index')),
   };
   const gateway: Record<string, unknown> = {};
   for (const key of presentKeys) {

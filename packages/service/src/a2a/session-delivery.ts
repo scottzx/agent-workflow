@@ -78,7 +78,7 @@ export const sessionOriginSchema = z.object({ originSessionId: id }).strict();
 export const sessionBindSchema = sessionOriginSchema.extend({ host: id, sessionId: id }).strict();
 export const sessionCapabilityRoleKindSchema = z.enum(['alice', 'bob', 'pm', 'specialist']);
 export type SessionCapabilityRoleKind = z.infer<typeof sessionCapabilityRoleKindSchema>;
-function isRoleKindConsistentWithPm(pm: boolean, roleKind: SessionCapabilityRoleKind | undefined): boolean {
+export function isRoleKindConsistentWithPm(pm: boolean, roleKind: SessionCapabilityRoleKind | undefined): boolean {
   if (roleKind === undefined) return true;
   if (roleKind === 'alice' || roleKind === 'pm') return pm === true;
   return pm === false;
@@ -101,7 +101,7 @@ export const sessionCapabilitySchema = z.object({
 }).strict().superRefine((value, ctx) => {
   if (!isRoleKindConsistentWithPm(value.pm, value.roleKind)) {
     ctx.addIssue({
-      code: z.ZodIssueCode.custom,
+      code: 'custom',
       path: ['roleKind'],
       message: `roleKind "${value.roleKind}" conflicts with pm=${value.pm} (alice/pm require pm=true; bob/specialist require pm=false)`,
     });
@@ -885,10 +885,10 @@ export class SessionDelivery {
       }
       // Allow one-time additive backfill of roleKind/roleId (undefined -> valid); once set, both are frozen.
       if (prev.roleKind !== undefined && next.roleKind !== prev.roleKind) {
-        throw new Error(frozenError);
+        throw new Error('Session capabilities are frozen; roleKind cannot be changed once declared');
       }
       if (prev.roleId !== undefined && next.roleId !== prev.roleId) {
-        throw new Error(frozenError);
+        throw new Error('Session capabilities are frozen; roleId cannot be changed once declared');
       }
     }
     const binding: StoredBinding = previous
@@ -897,6 +897,12 @@ export class SessionDelivery {
         hostFingerprint: fingerprint(host), createdAt: new Date().toISOString(), capabilities: next };
     this.store.upsertBinding(binding);
     return { originSessionId: input.originSessionId, capabilities: { ...binding.capabilities! } };
+  }
+
+  /** Read-only snapshot of stored bindings without hostFingerprint, for logical-session backfill. */
+  listBindings(): Array<Omit<StoredBinding, 'hostFingerprint'>> {
+    this.requireWritable();
+    return this.store.loadBindings().map(({ hostFingerprint: _hostFingerprint, ...rest }) => structuredClone(rest));
   }
 
   /**

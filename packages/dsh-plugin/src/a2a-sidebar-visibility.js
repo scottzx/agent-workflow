@@ -14,6 +14,26 @@
 import { classifyTaskStatus } from './a2a-subagent-model.js';
 
 export const HIDE_A2A_STORAGE_KEY = '1agents.dsh.hideA2ASessions';
+export const HIDE_SUPERAGENT_STORAGE_KEY = '1agents.dsh.hideSuperAgentSessions';
+export const SUPERAGENT_AGENT_PRESETS = new Set([
+  'dsh-superagent-router',
+  'dsh-superagent-superagent',
+  'dsh-superagent-person',
+  'dsh-superagent-worker',
+]);
+export const SUPERAGENT_SESSION_PREFIXES = ['orchestrator-', 'person-', 'superagent-', 'worker-'];
+
+/**
+ * Determine whether a sidebar session belongs to SuperAgent (active resident, retired shell,
+ * native `dsh-superagent-*` preset, or reserved legacy prefix). Never depends on session title.
+ */
+export function isSuperAgentSession(sessionId, entry, residentShellIds) {
+  if (typeof sessionId !== 'string' || !sessionId) return false;
+  if (residentShellIds && typeof residentShellIds.has === 'function' && residentShellIds.has(sessionId)) return true;
+  const preset = typeof entry?.agentPreset === 'string' ? entry.agentPreset.trim() : '';
+  if (preset && SUPERAGENT_AGENT_PRESETS.has(preset)) return true;
+  return SUPERAGENT_SESSION_PREFIXES.some(prefix => sessionId.startsWith(prefix));
+}
 
 const ACTIVE_POLL_MS = 6_000;
 const IDLE_POLL_MS = 15_000;
@@ -24,18 +44,18 @@ const TASKS_PAGE_SIZE = 200;
  */
 const FETCH_WINDOW_MS = 8_000;
 
-function readInitialEnabled(storage) {
+function readInitialFlag(storage, key) {
   try {
-    const raw = storage?.getItem?.(HIDE_A2A_STORAGE_KEY);
+    const raw = storage?.getItem?.(key);
     if (raw === 'false' || raw === '0') return false;
     if (raw === 'true' || raw === '1') return true;
   } catch { /* Storage can be unavailable in private or sandboxed contexts. */ }
   return true;
 }
 
-function writeEnabled(storage, enabled) {
+function writeFlag(storage, key, enabled) {
   try {
-    storage?.setItem?.(HIDE_A2A_STORAGE_KEY, enabled ? 'true' : 'false');
+    storage?.setItem?.(key, enabled ? 'true' : 'false');
   } catch { /* Ignore storage quota or sandbox errors. */ }
 }
 
@@ -102,7 +122,9 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
     ? Number(options.fetchWindowMs)
     : FETCH_WINDOW_MS;
 
-  let enabled = readInitialEnabled(storage);
+  let enabled = readInitialFlag(storage, HIDE_A2A_STORAGE_KEY);
+  let superAgentEnabled = readInitialFlag(storage, HIDE_SUPERAGENT_STORAGE_KEY);
+  let residentShellIds = new Set();
   let dshSessionIds = new Set();
   let dshRunningIds = new Set();
   let sessionIds = new Set();
@@ -152,6 +174,7 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
   let cachedVersion = -1;
   let cachedResult;
   let lastHiddenCount = 0;
+  let lastSuperAgentHiddenCount = 0;
 
   const readStoreSnapshot = () => {
     if (origGetSnapshot && patchedList) {
@@ -160,81 +183,104 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
     try { return ctx?.sessions?.list?.getSnapshot?.(); } catch { return undefined; }
   };
 
+  const restoreEntryFields = (entry, orig) => {
+    const restored = { ...entry };
+    if (orig.hadOrigin) restored.origin = orig.origin; else delete restored.origin;
+    if (orig.hadParentId) restored.parentId = orig.parentId; else delete restored.parentId;
+    if (orig.hadBlank) restored.blank = orig.blank; else delete restored.blank;
+    return restored;
+  };
+
   /**
    * Build the next immutable `SessionListState` for direct store sync (`origUpdate` / `origSet`).
-   * Only touches ordinary sessions in `sessionIds` (never overwrites real native subagents),
-   * and restores every entry in `markedByUs` when hiding is turned off or disposed.
+   * Unifies both orthogonal sidebar filters ("Hide A2A child sessions" and "Hide SuperAgent
+   * sessions") over one `markedByUs` restore map so toggling either switch restores cleanly and
+   * never overwrites real native subagents.
    */
   const applyProjectionToState = state => {
     if (!state || typeof state !== 'object' || !state.byId || typeof state.byId !== 'object') {
-      return { state, changed: false, hiddenCount: 0 };
+      return { state, changed: false, hiddenCount: 0, superAgentHiddenCount: 0 };
     }
     const byId = state.byId;
+    const hideA2AActive = active && enabled && sessionIds.size > 0;
+    const hideSAActive = active && superAgentEnabled;
     let nextById;
     let hiddenCount = 0;
+    let superAgentHiddenCount = 0;
 
-    if (active && enabled && sessionIds.size > 0) {
-      for (const [id, orig] of [...markedByUs.entries()]) {
-        if (sessionIds.has(id)) continue;
-        markedByUs.delete(id);
-        const entry = byId[id];
-        if (!entry) continue;
-        if (!nextById) nextById = { ...byId };
-        const restored = { ...entry };
-        if (orig.hadOrigin) restored.origin = orig.origin; else delete restored.origin;
-        if (orig.hadParentId) restored.parentId = orig.parentId; else delete restored.parentId;
-        if (orig.hadBlank) restored.blank = orig.blank; else delete restored.blank;
-        nextById[id] = restored;
-      }
-      for (const id of sessionIds) {
-        const entry = byId[id];
-        if (!entry) continue;
-        const alreadyMarked = markedByUs.has(id);
-        if (!alreadyMarked && entry.origin === 'subagent') continue;
-        if (!alreadyMarked) {
-          markedByUs.set(id, {
-            hadOrigin: Object.prototype.hasOwnProperty.call(entry, 'origin'),
-            origin: entry.origin,
-            hadParentId: Object.prototype.hasOwnProperty.call(entry, 'parentId'),
-            parentId: entry.parentId,
-            hadBlank: Object.prototype.hasOwnProperty.call(entry, 'blank'),
-            blank: entry.blank,
-          });
-        }
-        hiddenCount += 1;
-        const orig = markedByUs.get(id);
-        const desiredParent = orig?.hadParentId && orig.parentId
-          ? orig.parentId
-          : parentBySessionId.get(id);
-        const needsOrigin = entry.origin !== 'subagent';
-        const needsParent = Boolean(desiredParent && entry.parentId !== desiredParent);
-        const clearStaleBlank = entry.blank === true && hasExecutedTask(taskBySessionId.get(id));
-        if (needsOrigin || needsParent || clearStaleBlank) {
+    if (!hideA2AActive && !hideSAActive) {
+      if (markedByUs.size > 0) {
+        for (const [id, orig] of [...markedByUs.entries()]) {
+          markedByUs.delete(id);
+          const entry = byId[id];
+          if (!entry) continue;
           if (!nextById) nextById = { ...byId };
-          nextById[id] = {
-            ...entry,
-            origin: 'subagent',
-            ...(desiredParent ? { parentId: desiredParent } : {}),
-            ...(clearStaleBlank ? { blank: false } : {}),
-          };
+          nextById[id] = restoreEntryFields(entry, orig);
         }
       }
-    } else if (markedByUs.size > 0) {
-      for (const [id, orig] of [...markedByUs.entries()]) {
+      if (!nextById) return { state, changed: false, hiddenCount: 0, superAgentHiddenCount: 0 };
+      return { state: { ...state, byId: nextById }, changed: true, hiddenCount: 0, superAgentHiddenCount: 0 };
+    }
+
+    const candidateIds = new Set(Object.keys(byId));
+    for (const id of candidateIds) {
+      const entry = byId[id];
+      if (!entry) continue;
+      const hideForA2A = hideA2AActive && sessionIds.has(id);
+      const hideForSA = hideSAActive && isSuperAgentSession(id, entry, residentShellIds);
+      const shouldHide = hideForA2A || hideForSA;
+
+      if (!shouldHide) {
+        const orig = markedByUs.get(id);
+        if (!orig) continue;
         markedByUs.delete(id);
-        const entry = byId[id];
-        if (!entry) continue;
         if (!nextById) nextById = { ...byId };
-        const restored = { ...entry };
-        if (orig.hadOrigin) restored.origin = orig.origin; else delete restored.origin;
-        if (orig.hadParentId) restored.parentId = orig.parentId; else delete restored.parentId;
-        if (orig.hadBlank) restored.blank = orig.blank; else delete restored.blank;
-        nextById[id] = restored;
+        nextById[id] = restoreEntryFields(entry, orig);
+        continue;
+      }
+
+      const alreadyMarked = markedByUs.has(id);
+      if (!alreadyMarked && entry.origin === 'subagent') continue;
+      if (!alreadyMarked) {
+        markedByUs.set(id, {
+          hadOrigin: Object.prototype.hasOwnProperty.call(entry, 'origin'),
+          origin: entry.origin,
+          hadParentId: Object.prototype.hasOwnProperty.call(entry, 'parentId'),
+          parentId: entry.parentId,
+          hadBlank: Object.prototype.hasOwnProperty.call(entry, 'blank'),
+          blank: entry.blank,
+        });
+      }
+      if (hideForA2A) hiddenCount += 1;
+      if (hideForSA) superAgentHiddenCount += 1;
+
+      const orig = markedByUs.get(id);
+      const hasParentNow = Object.prototype.hasOwnProperty.call(entry, 'parentId');
+      const hasBlankNow = Object.prototype.hasOwnProperty.call(entry, 'blank');
+      const desiredHasParent = hideForA2A
+        ? Boolean((orig?.hadParentId && orig.parentId) || parentBySessionId.get(id))
+        : Boolean(orig?.hadParentId);
+      const desiredParent = hideForA2A
+        ? ((orig?.hadParentId && orig.parentId) ? orig.parentId : parentBySessionId.get(id))
+        : orig?.parentId;
+      const clearStaleBlank = hideForA2A && entry.blank === true && hasExecutedTask(taskBySessionId.get(id));
+      const desiredHasBlank = hideForA2A ? (clearStaleBlank || hasBlankNow) : Boolean(orig?.hadBlank);
+      const desiredBlank = hideForA2A ? (clearStaleBlank ? false : entry.blank) : orig?.blank;
+
+      const needsOrigin = entry.origin !== 'subagent';
+      const needsParent = desiredHasParent !== hasParentNow || (desiredHasParent && entry.parentId !== desiredParent);
+      const needsBlank = desiredHasBlank !== hasBlankNow || (desiredHasBlank && entry.blank !== desiredBlank);
+      if (needsOrigin || needsParent || needsBlank) {
+        if (!nextById) nextById = { ...byId };
+        const updated = { ...entry, origin: 'subagent' };
+        if (desiredHasParent) updated.parentId = desiredParent; else delete updated.parentId;
+        if (desiredHasBlank) updated.blank = desiredBlank; else delete updated.blank;
+        nextById[id] = updated;
       }
     }
 
-    if (!nextById) return { state, changed: false, hiddenCount };
-    return { state: { ...state, byId: nextById }, changed: true, hiddenCount };
+    if (!nextById) return { state, changed: false, hiddenCount, superAgentHiddenCount };
+    return { state: { ...state, byId: nextById }, changed: true, hiddenCount, superAgentHiddenCount };
   };
 
   /**
@@ -256,6 +302,7 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
         const prev = origGetSnapshot.call(patchedList);
         const result = applyProjectionToState(prev);
         lastHiddenCount = result.hiddenCount;
+        lastSuperAgentHiddenCount = result.superAgentHiddenCount;
         if (result.changed) {
           mutated = true;
           origSet.call(patchedList, result.state);
@@ -264,6 +311,7 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
         origUpdate.call(patchedList, draft => {
           const result = applyProjectionToState(draft);
           lastHiddenCount = result.hiddenCount;
+          lastSuperAgentHiddenCount = result.superAgentHiddenCount;
           if (result.changed && draft && typeof draft === 'object') {
             mutated = true;
             draft.byId = result.state.byId;
@@ -282,21 +330,29 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
     if (directStoreSync) return raw;
     if (!raw || typeof raw !== 'object' || !raw.byId || typeof raw.byId !== 'object') {
       lastHiddenCount = 0;
+      lastSuperAgentHiddenCount = 0;
       return raw;
     }
     if (cachedRaw === raw && cachedVersion === version && cachedResult !== undefined) {
       return cachedResult;
     }
+    const hideA2AActive = active && enabled && sessionIds.size > 0;
+    const hideSAActive = active && superAgentEnabled;
     let hiddenCount = 0;
+    let superAgentHiddenCount = 0;
     let nextById;
-    if (active && enabled && sessionIds.size > 0) {
-      for (const id of sessionIds) {
+    if (hideA2AActive || hideSAActive) {
+      for (const id of Object.keys(raw.byId)) {
         const entry = raw.byId[id];
         if (!entry || entry.origin === 'subagent') continue;
-        hiddenCount += 1;
+        const hideForA2A = hideA2AActive && sessionIds.has(id);
+        const hideForSA = hideSAActive && isSuperAgentSession(id, entry, residentShellIds);
+        if (!hideForA2A && !hideForSA) continue;
+        if (hideForA2A) hiddenCount += 1;
+        if (hideForSA) superAgentHiddenCount += 1;
         if (!nextById) nextById = { ...raw.byId };
-        const parentId = parentBySessionId.get(id);
-        const clearStaleBlank = entry.blank === true && hasExecutedTask(taskBySessionId.get(id));
+        const parentId = hideForA2A ? parentBySessionId.get(id) : undefined;
+        const clearStaleBlank = hideForA2A && entry.blank === true && hasExecutedTask(taskBySessionId.get(id));
         nextById[id] = {
           ...entry,
           origin: 'subagent',
@@ -306,6 +362,7 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
       }
     }
     lastHiddenCount = hiddenCount;
+    lastSuperAgentHiddenCount = superAgentHiddenCount;
     cachedRaw = raw;
     cachedVersion = version;
     cachedResult = nextById ? { ...raw, byId: nextById } : raw;
@@ -634,6 +691,25 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
     return true;
   };
 
+  /** Apply the gateway's read-only resident logical-session projection; true when shell IDs moved. */
+  const applyResidentLogicalSessions = body => {
+    if (!body || typeof body !== 'object' || !Array.isArray(body.sessions)) return false;
+    const next = new Set();
+    for (const session of body.sessions) {
+      if (!session || typeof session !== 'object') continue;
+      if (typeof session.logicalSessionId === 'string' && session.logicalSessionId) next.add(session.logicalSessionId);
+      if (typeof session.currentShell?.sessionId === 'string' && session.currentShell.sessionId) next.add(session.currentShell.sessionId);
+      if (Array.isArray(session.shells)) {
+        for (const shell of session.shells) {
+          if (typeof shell?.sessionId === 'string' && shell.sessionId) next.add(shell.sessionId);
+        }
+      }
+    }
+    if (sameSet(next, residentShellIds)) return false;
+    residentShellIds = next;
+    return true;
+  };
+
   /** Rebuild the derived sets and publish the projection when it moved. */
   const commitChanged = changed => {
     if (!changed) return;
@@ -688,6 +764,19 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
       }
     };
 
+    const safeJsonOptional = async url => {
+      const request = requestSignal();
+      try {
+        const response = await fetchImpl(url, { credentials: 'same-origin', signal: request.signal });
+        if (!response || !response.ok) return null;
+        return await response.json();
+      } catch {
+        return null;
+      } finally {
+        request.release();
+      }
+    };
+
     try {
       // Each half settles on its own: the session list is applied as soon as it answers, and the
       // task list is applied when (and if) it answers inside its own window.
@@ -699,6 +788,10 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
         fetchAllTasks(safeJson).then(items => {
           if (disposed || !active) return;
           commitChanged(applyTaskItems(items, versionAtStart));
+        }),
+        safeJsonOptional('/workbench/ui/api/logical-sessions?resident=true&limit=200').then(body => {
+          if (disposed || !active) return;
+          if (applyResidentLogicalSessions(body)) notifyAll(false);
         }),
       ]);
     } catch {
@@ -800,12 +893,24 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
     const flag = Boolean(next);
     if (flag === enabled) return;
     enabled = flag;
-    writeEnabled(storage, enabled);
+    writeFlag(storage, HIDE_A2A_STORAGE_KEY, enabled);
     notifyAll(true);
   };
 
   const toggle = () => {
     setEnabled(!enabled);
+  };
+
+  const setSuperAgentEnabled = next => {
+    const flag = Boolean(next);
+    if (flag === superAgentEnabled) return;
+    superAgentEnabled = flag;
+    writeFlag(storage, HIDE_SUPERAGENT_STORAGE_KEY, superAgentEnabled);
+    notifyAll(true);
+  };
+
+  const toggleSuperAgent = () => {
+    setSuperAgentEnabled(!superAgentEnabled);
   };
 
   const noteLocalSession = (sessionId, originSessionId) => {
@@ -862,42 +967,63 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
   const getSnapshot = () => {
     const snap = readStoreSnapshot();
     let hiddenCount = lastHiddenCount;
+    let superAgentHiddenCount = lastSuperAgentHiddenCount;
     let localSessionCount = 0;
+    let superAgentSessionCount = 0;
     if (snap && snap.byId && typeof snap.byId === 'object') {
       for (const id of sessionIds) {
         const entry = snap.byId[id];
         if (!entry) continue;
         if (markedByUs.has(id) || entry.origin !== 'subagent') localSessionCount += 1;
       }
+      for (const [id, entry] of Object.entries(snap.byId)) {
+        if (!entry || !isSuperAgentSession(id, entry, residentShellIds)) continue;
+        if (markedByUs.has(id) || entry.origin !== 'subagent') superAgentSessionCount += 1;
+      }
       if (directStoreSync) {
         let liveMarked = 0;
+        let liveSaMarked = 0;
         for (const id of markedByUs.keys()) {
-          if (snap.byId[id]) liveMarked += 1;
+          const entry = snap.byId[id];
+          if (!entry) continue;
+          if (enabled && sessionIds.has(id)) liveMarked += 1;
+          if (superAgentEnabled && isSuperAgentSession(id, entry, residentShellIds)) liveSaMarked += 1;
         }
         hiddenCount = active && enabled ? liveMarked : 0;
+        superAgentHiddenCount = active && superAgentEnabled ? liveSaMarked : 0;
       } else if (supported && origGetSnapshot && patchedList) {
         try {
           computeSnapshot(snap);
           hiddenCount = lastHiddenCount;
+          superAgentHiddenCount = lastSuperAgentHiddenCount;
         } catch { /* Ignore detached store reads. */ }
       } else {
         hiddenCount = enabled ? localSessionCount : 0;
+        superAgentHiddenCount = superAgentEnabled ? superAgentSessionCount : 0;
       }
     } else if (enabled) {
       hiddenCount = sessionIds.size;
       localSessionCount = sessionIds.size;
+      superAgentHiddenCount = superAgentEnabled ? residentShellIds.size : 0;
+      superAgentSessionCount = residentShellIds.size;
     } else {
       hiddenCount = 0;
       localSessionCount = sessionIds.size;
+      superAgentHiddenCount = superAgentEnabled ? residentShellIds.size : 0;
+      superAgentSessionCount = residentShellIds.size;
     }
     return {
       enabled,
+      superAgentEnabled,
       supported,
       available,
       active,
       loading,
       hiddenCount,
       localSessionCount,
+      superAgentHiddenCount,
+      superAgentSessionCount,
+      residentShellIds,
       totalCount: sessionIds.size,
       sessionIds,
       executedSessionIds,
@@ -932,6 +1058,8 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
     applyTasks,
     setEnabled,
     toggle,
+    setSuperAgentEnabled,
+    toggleSuperAgent,
     noteLocalSession,
     isLocalSession,
     getSessionTitle,

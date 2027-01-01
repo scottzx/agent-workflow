@@ -896,3 +896,52 @@ test('session_rotations round-trips through migrate -> verify -> export-json los
     rmSync(outDir, { recursive: true, force: true });
   }
 });
+
+test('logical_sessions and session_shell_index round-trip through migrate -> verify -> export-json losslessly', () => {
+  const dir = makeTempDir('a2a-sqlite-logical-');
+  const outDir = makeTempDir('a2a-sqlite-logical-out-');
+  try {
+    const t0 = iso(Date.parse('2026-12-24T00:00:00.000Z'));
+    const t1 = iso(Date.parse('2026-12-25T00:00:00.000Z'));
+    const gateway = {
+      version: 2,
+      jobs: [],
+      notices: [],
+      logicalSessions: {
+        'sa-pm-1': {
+          logicalSessionId: 'sa-pm-1',
+          kind: 'resident',
+          capabilities: { pm: true, resident: true, homeCwd: '/repo', roleKind: 'pm', roleId: 'sa-pm-1' },
+          status: 'active',
+          currentShell: { sessionId: 'session-new', host: 'dsh-local', boundAt: t1 },
+          shells: [
+            { sessionId: 'session-old', host: 'dsh-local', boundAt: t0, retiredAt: t1, archived: true, rotatedOutTo: 'session-new', reason: 'rotate' },
+            { sessionId: 'session-new', host: 'dsh-local', boundAt: t1 },
+          ],
+          source: 'rotate',
+          createdAt: t0,
+          updatedAt: t1,
+        },
+      },
+      sessionShellIndex: {
+        'sa-pm-1': 'sa-pm-1',
+        'session-old': 'sa-pm-1',
+        'session-new': 'sa-pm-1',
+      },
+    };
+    writeFileSync(path.join(dir, 'gateway.json'), JSON.stringify(gateway));
+    const report = migrateJsonStateToSqlite(dir);
+    assert.equal(report.tableCounts.logical_sessions, 1);
+    assert.equal(report.tableCounts.session_shell_index, 3);
+    verifySqliteState(path.join(dir, 'gateway.sqlite'), dir);
+    exportSqliteToJson(path.join(dir, 'gateway.sqlite'), outDir);
+    const exported = readJson(path.join(outDir, 'gateway.json'));
+    assert.deepEqual(exported.logicalSessions, gateway.logicalSessions,
+      'logicalSessions survives migrate, verify and export with every field intact');
+    assert.deepEqual(exported.sessionShellIndex, gateway.sessionShellIndex,
+      'sessionShellIndex survives migrate, verify and export with every key intact');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});

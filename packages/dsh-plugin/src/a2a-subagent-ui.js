@@ -88,12 +88,22 @@ const dictionaries = {
     viewOptionsHide: '隐藏 A2A 子会话',
     viewOptionsHideCount: '隐藏 A2A 子会话 ({count})',
     viewOptionsShow: '显示全部 A2A 子会话',
+    viewOptionsSuperAgentSection: 'SuperAgent 会话',
+    viewOptionsSuperAgentHide: '隐藏 SuperAgent 会话',
+    viewOptionsSuperAgentHideCount: '隐藏 SuperAgent 会话 ({count})',
+    viewOptionsSuperAgentShow: '显示全部 SuperAgent 会话',
     commandLabel: 'A2A 侧边栏显示',
     commandDesc: '切换是否在左侧边栏隐藏本机 A2A 子会话',
     commandHide: '隐藏左侧边栏中的 A2A 会话',
     commandHideDetail: '在左侧工作区列表隐藏本机 A2A 派发会话，通过父会话顶栏进入',
     commandShow: '显示左侧边栏中的 A2A 会话',
     commandShowDetail: '在左侧工作区列表恢复显示全部本机 A2A 派发会话',
+    commandSuperAgentLabel: 'SuperAgent 侧边栏显示',
+    commandSuperAgentDesc: '切换是否在左侧边栏隐藏 SuperAgent 常驻与历史会话',
+    commandSuperAgentHide: '隐藏左侧边栏中的 SuperAgent 会话',
+    commandSuperAgentHideDetail: '在左侧工作区列表隐藏 resident、dsh-superagent-* 及换壳历史会话',
+    commandSuperAgentShow: '显示左侧边栏中的 SuperAgent 会话',
+    commandSuperAgentShowDetail: '在左侧工作区列表恢复显示全部 SuperAgent 会话',
     justNow: '刚刚',
     minutesAgo: '{count} 分钟前',
     hoursAgo: '{count} 小时前',
@@ -137,12 +147,22 @@ const dictionaries = {
     viewOptionsHide: 'Hide A2A sessions',
     viewOptionsHideCount: 'Hide A2A sessions ({count})',
     viewOptionsShow: 'Show all A2A sessions',
+    viewOptionsSuperAgentSection: 'SuperAgent Sessions',
+    viewOptionsSuperAgentHide: 'Hide SuperAgent sessions',
+    viewOptionsSuperAgentHideCount: 'Hide SuperAgent sessions ({count})',
+    viewOptionsSuperAgentShow: 'Show all SuperAgent sessions',
     commandLabel: 'A2A Sidebar',
     commandDesc: 'Toggle hiding local A2A child sessions from the left sidebar',
     commandHide: 'Hide A2A sessions in left sidebar',
     commandHideDetail: 'Hide local A2A task sessions from the workspace sidebar; open them from the parent header',
     commandShow: 'Show A2A sessions in left sidebar',
     commandShowDetail: 'Show all local A2A task sessions in the workspace sidebar',
+    commandSuperAgentLabel: 'SuperAgent Sidebar',
+    commandSuperAgentDesc: 'Toggle hiding SuperAgent resident and retired sessions from the left sidebar',
+    commandSuperAgentHide: 'Hide SuperAgent sessions in left sidebar',
+    commandSuperAgentHideDetail: 'Hide resident, dsh-superagent-*, and rotated SuperAgent sessions from the workspace sidebar',
+    commandSuperAgentShow: 'Show SuperAgent sessions in left sidebar',
+    commandSuperAgentShowDetail: 'Show all SuperAgent sessions in the workspace sidebar',
     justNow: 'just now',
     minutesAgo: '{count}m ago',
     hoursAgo: '{count}h ago',
@@ -762,8 +782,10 @@ export function installViewOptionsToggle(visibility, t) {
   const mountedWrappers = new Set();
   const wrapperMeta = new WeakMap();
 
-  const syncButtonCheck = (btn, checked, native) => {
-    const existing = btn.querySelector?.('[data-a2a-vo-check]');
+  const hasSuperAgentToggle = typeof visibility?.setSuperAgentEnabled === 'function';
+
+  const syncButtonCheck = (btn, checked, native, checkAttr = 'data-a2a-vo-check') => {
+    const existing = btn.querySelector?.(`[${checkAttr}]`);
     if (!checked) {
       existing?.remove?.();
       return;
@@ -771,14 +793,14 @@ export function installViewOptionsToggle(visibility, t) {
     if (existing) return;
     if (native?.nativeCheckSvg && typeof native.nativeCheckSvg.cloneNode === 'function') {
       const cloned = native.nativeCheckSvg.cloneNode(true);
-      cloned.setAttribute?.('data-a2a-vo-check', '');
+      cloned.setAttribute?.(checkAttr, '');
       cloned.setAttribute?.('aria-hidden', 'true');
       btn.append(cloned);
       return;
     }
     const check = document.createElement('span');
     check.className = native?.checkClass || 'oacp-a2a-vo-item-check';
-    check.setAttribute('data-a2a-vo-check', '');
+    check.setAttribute(checkAttr, '');
     check.setAttribute('aria-hidden', 'true');
     check.innerHTML = CHECK_SVG;
     btn.append(check);
@@ -796,15 +818,35 @@ export function installViewOptionsToggle(visibility, t) {
           ? formatCopy(t, 'viewOptionsHideCount', { count: snap.localSessionCount })
           : t('viewOptionsHide');
       }
-      syncButtonCheck(hideBtn, snap.enabled, native);
+      syncButtonCheck(hideBtn, snap.enabled, native, 'data-a2a-vo-check');
     }
     if (showBtn) {
       showBtn.setAttribute('aria-checked', snap.enabled ? 'false' : 'true');
-      syncButtonCheck(showBtn, !snap.enabled, native);
+      syncButtonCheck(showBtn, !snap.enabled, native, 'data-a2a-vo-check');
+    }
+    if (hasSuperAgentToggle) {
+      const saEnabled = snap.superAgentEnabled !== false;
+      const saCount = Number.isFinite(snap.superAgentSessionCount) ? snap.superAgentSessionCount : 0;
+      const saHideBtn = wrapper.querySelector?.('[data-sa-vo-option="hide"]');
+      const saShowBtn = wrapper.querySelector?.('[data-sa-vo-option="show"]');
+      if (saHideBtn) {
+        saHideBtn.setAttribute('aria-checked', saEnabled ? 'true' : 'false');
+        const textEl = saHideBtn.querySelector?.('[data-sa-vo-text]');
+        if (textEl) {
+          textEl.textContent = saCount > 0
+            ? formatCopy(t, 'viewOptionsSuperAgentHideCount', { count: saCount })
+            : t('viewOptionsSuperAgentHide');
+        }
+        syncButtonCheck(saHideBtn, saEnabled, native, 'data-sa-vo-check');
+      }
+      if (saShowBtn) {
+        saShowBtn.setAttribute('aria-checked', saEnabled ? 'false' : 'true');
+        syncButtonCheck(saShowBtn, !saEnabled, native, 'data-sa-vo-check');
+      }
     }
   };
 
-  const makeOptionRow = (optionId, iconSvg, labelText, native, menuEl, onPick) => {
+  const makeOptionRow = (optionId, iconSvg, labelText, native, menuEl, onPick, attrPrefix = 'data-a2a-vo') => {
     const itemWrap = document.createElement('div');
     itemWrap.className = native.itemWrapClass || 'oacp-a2a-vo-wrap';
 
@@ -812,7 +854,7 @@ export function installViewOptionsToggle(visibility, t) {
     btn.type = 'button';
     btn.className = native.itemClass || 'oacp-a2a-vo-item';
     btn.setAttribute('role', 'menuitem');
-    btn.setAttribute('data-a2a-vo-option', optionId);
+    btn.setAttribute(`${attrPrefix}-option`, optionId);
 
     const icon = document.createElement('span');
     icon.className = native.iconClass || 'oacp-a2a-vo-item-icon';
@@ -821,7 +863,7 @@ export function installViewOptionsToggle(visibility, t) {
 
     const text = document.createElement('span');
     text.className = native.textClass || 'oacp-a2a-vo-item-text';
-    text.setAttribute('data-a2a-vo-text', '');
+    text.setAttribute(`${attrPrefix}-text`, '');
     text.textContent = labelText;
 
     btn.append(icon, text);
@@ -853,10 +895,24 @@ export function installViewOptionsToggle(visibility, t) {
     label.setAttribute('role', 'presentation');
     label.textContent = t('viewOptionsSection');
 
-    const hideRow = makeOptionRow('hide', EYE_OFF_SVG, t('viewOptionsHide'), native, menuEl, () => visibility.setEnabled(true));
-    const showRow = makeOptionRow('show', EYE_SVG, t('viewOptionsShow'), native, menuEl, () => visibility.setEnabled(false));
+    const hideRow = makeOptionRow('hide', EYE_OFF_SVG, t('viewOptionsHide'), native, menuEl, () => visibility.setEnabled(true), 'data-a2a-vo');
+    const showRow = makeOptionRow('show', EYE_SVG, t('viewOptionsShow'), native, menuEl, () => visibility.setEnabled(false), 'data-a2a-vo');
 
     wrapper.append(sep, label, hideRow, showRow);
+    if (hasSuperAgentToggle) {
+      const saSep = document.createElement('div');
+      saSep.className = native.sepClass || 'oacp-a2a-vo-sep';
+      saSep.setAttribute('role', 'separator');
+
+      const saLabel = document.createElement('div');
+      saLabel.className = native.labelClass || 'oacp-a2a-vo-label';
+      saLabel.setAttribute('role', 'presentation');
+      saLabel.textContent = t('viewOptionsSuperAgentSection');
+
+      const saHideRow = makeOptionRow('hide', EYE_OFF_SVG, t('viewOptionsSuperAgentHide'), native, menuEl, () => visibility.setSuperAgentEnabled(true), 'data-sa-vo');
+      const saShowRow = makeOptionRow('show', EYE_SVG, t('viewOptionsSuperAgentShow'), native, menuEl, () => visibility.setSuperAgentEnabled(false), 'data-sa-vo');
+      wrapper.append(saSep, saLabel, saHideRow, saShowRow);
+    }
     wrapperMeta.set(wrapper, native);
     native.viewport.append(wrapper);
     mountedWrappers.add(wrapper);
@@ -1715,6 +1771,40 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
       },
     });
     if (typeof disposeCommand === 'function') disposers.push(disposeCommand);
+
+    if (typeof visibility?.setSuperAgentEnabled === 'function') {
+      const disposeSuperAgentCommand = ctx.commandUi.register({
+        name: 'superagent-sidebar',
+        label: () => t('commandSuperAgentLabel'),
+        description: () => t('commandSuperAgentDesc'),
+        available: () => true,
+        ui: {
+          kind: 'popupSelect',
+          options: async () => {
+            const snap = visibility.getSnapshot();
+            const saEnabled = snap.superAgentEnabled !== false;
+            return [
+              {
+                id: 'hide',
+                label: t('commandSuperAgentHide'),
+                detail: t('commandSuperAgentHideDetail'),
+                active: saEnabled,
+              },
+              {
+                id: 'show',
+                label: t('commandSuperAgentShow'),
+                detail: t('commandSuperAgentShowDetail'),
+                active: !saEnabled,
+              },
+            ];
+          },
+          onSelect: async option => {
+            visibility.setSuperAgentEnabled(option.id === 'hide');
+          },
+        },
+      });
+      if (typeof disposeSuperAgentCommand === 'function') disposers.push(disposeSuperAgentCommand);
+    }
   }
 
   return () => {

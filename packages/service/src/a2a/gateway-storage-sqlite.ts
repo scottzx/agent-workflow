@@ -27,7 +27,8 @@ import { openGatewaySqlite, GATEWAY_SQLITE_FILENAME, type GatewaySqliteDatabase 
 import { migrateJsonStateToSqlite } from './sqlite-migration.js';
 import {
   SQLITE_SCHEMA_VERSION, applyGatewaySqliteSchema, asyncTodoBoardOf, asyncTodoBoardRow, buildRowValues, canonicalInsertColumns,
-  createTableSql, gatewayTable, getMeta, insertSql, noticeIdOf, rowMapKey, rowToRecord, setMeta, type SqlValue,
+  createTableSql, gatewayTable, getMeta, insertSql, noticeIdOf, rowMapKey, rowToRecord, setMeta, shellIndexFromRows,
+  shellIndexToRows, type SqlValue,
 } from './sqlite-schema.js';
 import type {
   BusinessAcceptance, LedgerAttempt, LedgerEvent, LedgerJob, LedgerState, RequestRecord,
@@ -52,7 +53,7 @@ const STATE_FILES = ['gateway.json', 'gateway-archive.json', 'gateway-archived-r
 const WRAPPER_ARRAY_HOTCOLD = ['a2a_jobs', 'a2a_notices', 'execution_notices', 'process_requests'] as const;
 const WRAPPER_MAP_HOTCOLD = ['execution_cancellations', 'ppt_delivery_runs', 'report_review_runs'] as const;
 const WRAPPER_SINGLE_ARRAY = ['subscriptions'] as const;
-const WRAPPER_SINGLE_MAP = ['artifact_space_refusals', 'worktree_isolations', 'workspace_activity', 'task_health', 'session_aliases', 'session_rotations'] as const;
+const WRAPPER_SINGLE_MAP = ['artifact_space_refusals', 'worktree_isolations', 'workspace_activity', 'task_health', 'session_aliases', 'session_rotations', 'logical_sessions', 'session_shell_index'] as const;
 
 interface StorageHooks {
   transaction<T>(fn: () => T): T;
@@ -656,6 +657,8 @@ export class SqliteGatewayStorage implements GatewayStorage {
       taskHealth: this.readAllMap('task_health').state,
       sessionAliases: this.readAllMap('session_aliases'),
       sessionRotations: this.readAllMap('session_rotations'),
+      logicalSessions: this.readAllMap('logical_sessions'),
+      sessionShellIndex: shellIndexFromRows(this.readAllMap('session_shell_index')),
       ...(sessionOptionPreferences ? { sessionOptionPreferences } : {}),
       ...(reviewerSessionBindings ? { reviewerSessionBindings } : {}),
     };
@@ -805,6 +808,8 @@ export class SqliteGatewayStorage implements GatewayStorage {
     const taskHealth = state.taskHealth ? { state: state.taskHealth as Record<string, unknown> } : {};
     const sessionAliases = state.sessionAliases ?? {};
     const sessionRotations = state.sessionRotations ?? {};
+    const logicalSessions = state.logicalSessions ?? {};
+    const sessionShellIndex = shellIndexToRows(state.sessionShellIndex ?? {});
     considerHotArray('a2a_jobs', jobs);
     considerHotArray('a2a_notices', notices);
     considerHotArray('execution_notices', executionNotices);
@@ -819,6 +824,8 @@ export class SqliteGatewayStorage implements GatewayStorage {
     consider('task_health', taskHealth, () => this.replaceAllMap('task_health', taskHealth));
     consider('session_aliases', sessionAliases, () => this.replaceAllMap('session_aliases', sessionAliases));
     consider('session_rotations', sessionRotations, () => this.replaceAllMap('session_rotations', sessionRotations));
+    consider('logical_sessions', logicalSessions, () => this.replaceAllMap('logical_sessions', logicalSessions));
+    consider('session_shell_index', sessionShellIndex, () => this.replaceAllMap('session_shell_index', sessionShellIndex));
     this.transaction(() => runStorage(() => {
       for (const item of pendingHotArrays) item.apply();
       for (const item of pendingFingerprints) item.apply();
