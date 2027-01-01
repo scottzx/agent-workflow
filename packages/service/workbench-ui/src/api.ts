@@ -25,6 +25,9 @@ import type {
     AcpTraceTopology,
     AcpSessionSpectrum,
     AcpSessionTimeline,
+    AcpLogicalSessionKind,
+    AcpLogicalSessionList,
+    AcpLogicalSessionStatus,
     AcpTodoDetail,
     AcpTodoList,
     AcpPmIssueDetail,
@@ -219,6 +222,23 @@ export const acpTelemetryService = {
      */
     sessionTimeline: (sessionId: string): Promise<AcpSessionTimeline> =>
         call(`/telemetry/sessions/${encodeURIComponent(sessionId)}/timeline`),
+    /** Read-only unified logical-session projection (active + retired shell chains). */
+    logicalSessions(query: {
+        kind?: AcpLogicalSessionKind;
+        resident?: boolean;
+        originSessionId?: string;
+        status?: AcpLogicalSessionStatus;
+        limit?: number;
+    } = {}): Promise<AcpLogicalSessionList> {
+        const params = new URLSearchParams();
+        if (query.kind) params.set('kind', query.kind);
+        if (query.resident !== undefined) params.set('resident', query.resident ? 'true' : 'false');
+        if (query.originSessionId) params.set('originSessionId', query.originSessionId);
+        if (query.status) params.set('status', query.status);
+        if (query.limit !== undefined) params.set('limit', String(query.limit));
+        const search = params.toString();
+        return call(`/logical-sessions${search ? `?${search}` : ''}`);
+    },
 };
 
 /**

@@ -7,7 +7,12 @@ import test, { type TestContext } from 'node:test';
 import { buildGatewayServiceManifest, serveA2AGateway } from '../src/a2a/gateway.js';
 import {
   LOGICAL_SHELL_CHAIN_LIMIT,
+  backfillA2ALogicalSessions,
   backfillLogicalSessions,
+  ensureA2AWorkerLogicalSession,
+  ensureBoundLogicalSession,
+  ensureObservedOriginLogicalSession,
+  listLogicalSessions,
   redactProjection,
   type LogicalSessionState,
 } from '../src/a2a/logical-session.js';
@@ -18,10 +23,13 @@ import { testCapacity } from './capacity-fixture.js';
 
 class ControlledBackend implements A2ABackend {
   private seq = 0;
+  forceNewSession = false;
 
   async prepare(input: A2APrepareInput): Promise<A2ATarget> {
     this.seq += 1;
-    return { sessionId: input.sessionId ?? `sess-${this.seq}`, cwd: input.cwd!, agentPreset: input.agentPreset };
+    const sessionId = this.forceNewSession ? `sess-rotated-${this.seq}` : (input.sessionId ?? `sess-${this.seq}`);
+    this.forceNewSession = false;
+    return { sessionId, cwd: input.cwd!, agentPreset: input.agentPreset };
   }
 
   async run(_target: A2ATarget, prompt: string): Promise<A2ARunResult> {
@@ -120,6 +128,7 @@ async function startFixture(t: TestContext, storageBackend: 'json' | 'sqlite', o
     dir,
     stateDirectory,
     workDir,
+    backend,
     delivered,
     get app() { return app!; },
     async restart() {
@@ -472,4 +481,165 @@ test('session_capability_declare supports one-time roleKind/roleId backfill and 
     }),
     /conflicts with pm=true/,
   );
+});
+
+test('Phase 4 domain helpers track A2A worker shell chains, guard ownership, upgrade unbound origins, and backfill idempotently', () => {
+  const state: LogicalSessionState = {};
+  const t0 = '2027-01-01T00:00:00.000Z';
+  const t1 = '2027-01-01T01:00:00.000Z';
+  const t2 = '2027-01-01T02:00:00.000Z';
+
+  // Unbound origin placeholder upgrades cleanly when a real host binds later.
+  assert.equal(ensureObservedOriginLogicalSession(state, { originSessionId: 'origin-u1', boundAt: t0 }, t0).changed, true);
+  assert.equal(state.logicalSessions!['origin-u1']!.currentShell.host, 'unbound');
+  assert.equal(ensureBoundLogicalSession(state, { originSessionId: 'origin-u1', sessionId: 'origin-u1', host: 'dsh-local', createdAt: t1 }, t1).changed, true);
+  assert.equal(state.logicalSessions!['origin-u1']!.currentShell.host, 'dsh-local');
+
+  // Cannot steal a shell already owned by another logical session.
+  assert.equal(ensureA2AWorkerLogicalSession(state, {
+    logicalSessionId: 'a2a:steal',
+    sessionId: 'origin-u1',
+    host: 'local',
+    originSessionId: 'origin-u1',
+  }, t1).changed, false);
+  assert.equal(state.logicalSessions!['a2a:steal'], undefined);
+
+  // Backfill chronologically ordered A2A shells into one shell chain and stay idempotent.
+  const touched1 = backfillA2ALogicalSessions(state, [{
+    logicalSessionId: 'a2a:job-hist',
+    originSessionId: 'origin-h1',
+    jobId: 'job-hist',
+    targetId: 'host:local',
+    role: 'executor',
+    agentPreset: 'standard',
+    shells: [
+      { sessionId: 'worker-old', host: 'local', boundAt: t0 },
+      { sessionId: 'worker-new', host: 'local', boundAt: t1 },
+    ],
+  }], t2);
+  assert.equal(touched1, 2); // origin-h1 + a2a:job-hist
+  const hist = state.logicalSessions!['a2a:job-hist']!;
+  assert.equal(hist.kind, 'a2a');
+  assert.equal(hist.currentShell.sessionId, 'worker-new');
+  assert.deepEqual(hist.shells.map(s => s.sessionId), ['worker-old', 'worker-new']);
+  assert.equal(hist.shells[0]!.archived, true);
+  assert.equal(hist.shells[0]!.rotatedOutTo, 'worker-new');
+  assert.equal(hist.a2a?.jobId, 'job-hist');
+  assert.equal(hist.a2a?.originSessionId, 'origin-h1');
+
+  // Out-of-order older shell poll never rewinds currentShell.
+  assert.equal(ensureA2AWorkerLogicalSession(state, {
+    logicalSessionId: 'a2a:job-hist',
+    sessionId: 'worker-old',
+    host: 'local',
+    boundAt: t0,
+  }, t2).changed, false);
+  assert.equal(state.logicalSessions!['a2a:job-hist']!.currentShell.sessionId, 'worker-new');
+
+  // Re-running backfill is a no-op, and listLogicalSessions orders newest updatedAt first + filters originSessionId.
+  assert.equal(backfillA2ALogicalSessions(state, [{
+    logicalSessionId: 'a2a:job-hist',
+    originSessionId: 'origin-h1',
+    jobId: 'job-hist',
+    shells: [
+      { sessionId: 'worker-old', host: 'local', boundAt: t0 },
+      { sessionId: 'worker-new', host: 'local', boundAt: t1 },
+    ],
+  }], t2), 0);
+  const filtered = listLogicalSessions(state, { kind: 'a2a', originSessionId: 'origin-h1' });
+  assert.equal(filtered.length, 1);
+  assert.equal(filtered[0]!.logicalSessionId, 'a2a:job-hist');
+});
+
+test('Phase 4 auto-registers A2A worker shells on execution_submit, tracks continue shell switch, and serves workbench filter', async t => {
+  const f = await startFixture(t, 'sqlite');
+  const origin = 'session-77777777-7777-4777-8777-777777777777';
+  const manifest = buildGatewayServiceManifest(36814);
+  assert.equal(Buffer.byteLength(JSON.stringify(manifest), 'utf8'), 252_716);
+
+  const waitTerminal = async (jobId: string, expectedMinAttempts = 1) => {
+    const deadline = Date.now() + 5000;
+    for (;;) {
+      const view = await f.app.gateway.invoke('execution_get', { originSessionId: origin, jobId }) as {
+        executionStatus: string;
+        attempts?: Array<{ backendRunRef?: { sessionId?: string } }>;
+      };
+      if ((view.attempts?.length ?? 0) >= expectedMinAttempts
+        && ['completed', 'failed', 'canceled'].includes(view.executionStatus)) {
+        return view;
+      }
+      if (Date.now() > deadline) throw new Error(`Timed out waiting for terminal job ${jobId} (status=${view.executionStatus})`);
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+  };
+
+  // First round on unbound origin creates both user placeholder (host: 'unbound') and a2a worker logical session.
+  const sub = await f.app.gateway.invoke('execution_submit', {
+    originSessionId: origin,
+    targetId: 'host:local',
+    clientRequestId: 'phase4-submit-1',
+    input: { prompt: 'first worker turn', cwd: f.workDir, agentPreset: 'standard' },
+  }) as { jobId: string };
+  const firstDone = await waitTerminal(sub.jobId, 1);
+  const firstShellId = firstDone.attempts?.[0]?.backendRunRef?.sessionId;
+  assert.ok(firstShellId, 'first attempt reports backendRunRef.sessionId');
+
+  // Continue while simulating backend opening a fresh physical worker shell.
+  f.backend.forceNewSession = true;
+  await f.app.gateway.invoke('execution_continue', {
+    originSessionId: origin,
+    jobId: sub.jobId,
+    clientRequestId: 'phase4-continue-1',
+    input: { prompt: 'second worker turn on new shell' },
+  });
+  const secondDone = await waitTerminal(sub.jobId, 2);
+  const secondShellId = secondDone.attempts?.at(-1)?.backendRunRef?.sessionId;
+  assert.ok(secondShellId && secondShellId !== firstShellId, 'continue opens a new physical worker shell');
+
+  // Workbench endpoint filters kind=a2a + originSessionId and exposes full ordered shell chain without internal keys.
+  const res = await fetch(`http://127.0.0.1:${f.app.port}/workbench/logical-sessions?kind=a2a&originSessionId=${encodeURIComponent(origin)}`, {
+    headers: { Authorization: 'Bearer wb-tok' },
+  });
+  assert.equal(res.status, 200);
+  const body = await res.json() as {
+    total: number;
+    sessions: Array<{
+      logicalSessionId: string;
+      kind: string;
+      a2a?: { jobId?: string; originSessionId?: string; agentPreset?: string };
+      currentShell: { sessionId: string };
+      shells: Array<{ sessionId: string; archived?: boolean; rotatedOutTo?: string }>;
+    }>;
+  };
+  assert.equal(body.total, 1);
+  const worker = body.sessions[0]!;
+  assert.equal(worker.logicalSessionId, `a2a:${sub.jobId}`);
+  assert.equal(worker.kind, 'a2a');
+  assert.equal(worker.a2a?.jobId, sub.jobId);
+  assert.equal(worker.a2a?.originSessionId, origin);
+  assert.equal(worker.a2a?.agentPreset, 'standard');
+  assert.equal(worker.currentShell.sessionId, secondShellId);
+  assert.deepEqual(worker.shells.map(s => s.sessionId), [firstShellId, secondShellId]);
+  assert.equal(worker.shells[0]!.archived, true);
+  assert.equal(worker.shells[0]!.rotatedOutTo, secondShellId);
+  assert.equal('source' in worker, false);
+
+  // Observed origin placeholder exists as kind=user, host=unbound, and does not break session_message_send routing.
+  const originRec = await f.app.gateway.invoke('session_logical_get', { logicalSessionId: origin }) as {
+    found: boolean;
+    session: { kind: string; currentShell: { host: string } };
+  };
+  assert.equal(originRec.found, true);
+  assert.equal(originRec.session.kind, 'user');
+  assert.equal(originRec.session.currentShell.host, 'unbound');
+
+  // Restart keeps A2A logical session and shell chain intact.
+  await f.restart();
+  const afterRestart = await f.app.gateway.invoke('session_logical_get', { logicalSessionId: `a2a:${sub.jobId}` }) as {
+    found: boolean;
+    session: { currentShell: { sessionId: string }; shells: Array<{ sessionId: string }> };
+  };
+  assert.equal(afterRestart.found, true);
+  assert.equal(afterRestart.session.currentShell.sessionId, secondShellId);
+  assert.deepEqual(afterRestart.session.shells.map(s => s.sessionId), [firstShellId, secondShellId]);
 });

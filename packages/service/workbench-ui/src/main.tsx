@@ -143,7 +143,7 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
     const [telemetryTab, setTelemetryTab] = useState<TelemetrySubtab>(() =>
         explicitModule === 'telemetry' ? telemetrySubtabFromHash(location.hash) : 'spectrum'
     );
-    const [telemetryCounts, setTelemetryCounts] = useState<{ sessions?: number; traces?: number }>({});
+    const [telemetryCounts, setTelemetryCounts] = useState<{ sessions?: number; traces?: number; logical?: number }>({});
     const [taskReturnModule, setTaskReturnModule] = useState<AcpModule | undefined>(undefined);
     const [approvals, setApprovals] = useState<AcpApprovals | null>(null);
     const [seenTick, setSeenTick] = useState(0);
@@ -443,6 +443,15 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
                     >
                         {text('任务链', 'Task chains')}
                         {telemetryCounts.traces !== undefined && <span class="acp-nums">{telemetryCounts.traces}</span>}
+                    </button>
+                    <button
+                        type="button"
+                        aria-pressed={module === 'telemetry' && telemetryTab === 'logical'}
+                        {...preloadProps('module:telemetry', loadTelemetry)}
+                        onClick={() => openModule('telemetry', 'logical')}
+                    >
+                        {text('逻辑会话', 'Logical sessions')}
+                        {telemetryCounts.logical !== undefined && <span class="acp-nums">{telemetryCounts.logical}</span>}
                     </button>
                     <button
                         type="button"

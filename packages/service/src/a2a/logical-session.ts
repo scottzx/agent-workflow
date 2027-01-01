@@ -52,15 +52,25 @@ export const logicalShellSchema = z.object({
 }).strict();
 export type LogicalShell = z.infer<typeof logicalShellSchema>;
 
+export const logicalA2AMetaSchema = z.object({
+  jobId: id.optional(),
+  originSessionId: id.optional(),
+  targetId: id.optional(),
+  role: z.string().trim().min(1).max(64).optional(),
+  agentPreset: z.string().trim().min(1).max(128).optional(),
+}).strict();
+export type LogicalA2AMeta = z.infer<typeof logicalA2AMetaSchema>;
+
 export const logicalSessionSchema = z.object({
   logicalSessionId: id,
   kind: kindSchema,
   capabilities: logicalCapabilitiesSchema.optional(),
+  a2a: logicalA2AMetaSchema.optional(),
   status: z.enum(['active', 'retired']),
   currentShell: logicalShellSchema,
   shells: z.array(logicalShellSchema).min(1).max(LOGICAL_SHELL_CHAIN_LIMIT),
   /** Internal provenance; omitted from public projections. */
-  source: z.enum(['backfill', 'register', 'bind', 'rotate']).optional(),
+  source: z.enum(['backfill', 'register', 'bind', 'rotate', 'a2a']).optional(),
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime(),
 }).strict();
@@ -99,6 +109,7 @@ export const sessionLogicalListSchema = z.object({
   kind: kindSchema.optional(),
   resident: z.boolean().optional(),
   roleKind: sessionCapabilityRoleKindSchema.optional(),
+  originSessionId: id.optional(),
   status: z.enum(['active', 'retired']).optional(),
   limit: z.number().int().min(1).max(200).optional(),
 }).strict();
@@ -107,6 +118,7 @@ export interface LogicalSessionProjection {
   logicalSessionId: string;
   kind: LogicalSessionKind;
   capabilities?: LogicalCapabilities;
+  a2a?: LogicalA2AMeta;
   status: LogicalSessionStatus;
   currentShell: LogicalShell;
   shells: LogicalShell[];
@@ -178,6 +190,7 @@ export function projectLogicalSession(record: LogicalSessionRecord): LogicalSess
     shells,
   };
   if (record.capabilities) projection.capabilities = redactProjection(clone(record.capabilities));
+  if (record.a2a) projection.a2a = redactProjection(clone(record.a2a));
   return projection;
 }
 
@@ -333,7 +346,14 @@ export function registerLogicalSession(
     );
   }
   if (existing.currentShell.host !== input.host) {
-    reject(409, 'SHELL_HOST_MISMATCH', `Shell ${input.sessionId} is already bound on host ${existing.currentShell.host}`);
+    if (existing.source === 'bind' && existing.currentShell.host === 'unbound') {
+      existing.currentShell.host = input.host;
+      const shell = existing.shells.find(item => item.sessionId === existing.currentShell.sessionId);
+      if (shell) shell.host = input.host;
+      existing.updatedAt = nowIso;
+    } else {
+      reject(409, 'SHELL_HOST_MISMATCH', `Shell ${input.sessionId} is already bound on host ${existing.currentShell.host}`);
+    }
   }
 
   const desiredKind = input.kind
@@ -381,6 +401,13 @@ export function ensureBoundLogicalSession(
   const existing = logicalRecordFor(state, binding.originSessionId) ?? logicalRecordFor(state, binding.sessionId);
   if (existing) {
     let changed = false;
+    if (existing.source === 'bind' && existing.currentShell.host === 'unbound' && binding.host && binding.host !== 'unbound'
+      && existing.currentShell.sessionId === binding.sessionId) {
+      existing.currentShell.host = binding.host;
+      const shell = existing.shells.find(item => item.sessionId === existing.currentShell.sessionId);
+      if (shell && shell.host === 'unbound') shell.host = binding.host;
+      changed = true;
+    }
     const capResult = mergeCapabilities(existing.capabilities, binding.capabilities, existing.logicalSessionId, false);
     if (capResult.changed) {
       existing.capabilities = capResult.capabilities;
@@ -457,8 +484,9 @@ export function listLogicalSessions(
     .filter(record => !filter.kind || record.kind === filter.kind)
     .filter(record => filter.resident === undefined || (record.capabilities?.resident === true) === filter.resident)
     .filter(record => !filter.roleKind || record.capabilities?.roleKind === filter.roleKind)
+    .filter(record => !filter.originSessionId || record.a2a?.originSessionId === filter.originSessionId)
     .filter(record => !filter.status || record.status === filter.status)
-    .sort((left, right) => left.createdAt.localeCompare(right.createdAt) || left.logicalSessionId.localeCompare(right.logicalSessionId));
+    .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt) || left.logicalSessionId.localeCompare(right.logicalSessionId));
   return rows.slice(0, limit).map(projectLogicalSession);
 }
 
@@ -724,4 +752,218 @@ export function backfillLogicalSessions(
   }
 
   return created;
+}
+
+function normalizeA2AMeta(input: {
+  jobId?: string;
+  originSessionId?: string;
+  targetId?: string;
+  role?: string;
+  agentPreset?: string;
+}): LogicalA2AMeta | undefined {
+  const meta: LogicalA2AMeta = {
+    ...(input.jobId?.trim() ? { jobId: input.jobId.trim() } : {}),
+    ...(input.originSessionId?.trim() ? { originSessionId: input.originSessionId.trim() } : {}),
+    ...(input.targetId?.trim() ? { targetId: input.targetId.trim() } : {}),
+    ...(input.role?.trim() ? { role: input.role.trim() } : {}),
+    ...(input.agentPreset?.trim() ? { agentPreset: input.agentPreset.trim() } : {}),
+  };
+  return Object.keys(meta).length > 0 ? meta : undefined;
+}
+
+function mergeA2AMeta(existing: LogicalA2AMeta | undefined, incoming: LogicalA2AMeta | undefined): { a2a?: LogicalA2AMeta; changed: boolean } {
+  if (!incoming) return { ...(existing ? { a2a: existing } : {}), changed: false };
+  if (!existing) return { a2a: incoming, changed: true };
+  const merged: LogicalA2AMeta = {
+    ...incoming,
+    ...existing,
+  };
+  const changed = JSON.stringify(existing) !== JSON.stringify(merged);
+  return { a2a: merged, changed };
+}
+
+export interface EnsureA2AWorkerLogicalSessionInput {
+  logicalSessionId: string;
+  sessionId: string;
+  host: string;
+  boundAt?: string;
+  originSessionId?: string;
+  jobId?: string;
+  targetId?: string;
+  role?: string;
+  agentPreset?: string;
+  reason?: string;
+}
+
+/**
+ * Idempotently register or advance an A2A worker logical session (`kind: 'a2a'`).
+ * Never throws and never steals a physical shell already owned by another logical session.
+ */
+export function ensureA2AWorkerLogicalSession(
+  state: LogicalSessionState,
+  input: EnsureA2AWorkerLogicalSessionInput,
+  nowIso: string,
+): { record?: LogicalSessionRecord; changed: boolean } {
+  const logicalSessionId = input.logicalSessionId.trim();
+  const sessionId = input.sessionId.trim();
+  const host = input.host.trim() || 'a2a';
+  if (!logicalSessionId || !sessionId) return { changed: false };
+
+  const sessions = sessionsOf(state);
+  const index = indexOf(state);
+  const existingOwner = Object.hasOwn(index, sessionId) ? index[sessionId] : undefined;
+  if (existingOwner && existingOwner !== logicalSessionId) {
+    return { changed: false };
+  }
+
+  const incomingMeta = normalizeA2AMeta(input);
+  const boundAt = input.boundAt?.trim() || nowIso;
+  const existing = Object.hasOwn(sessions, logicalSessionId) ? sessions[logicalSessionId] : undefined;
+
+  if (!existing) {
+    const shell: LogicalShell = { sessionId, host, boundAt };
+    const record: LogicalSessionRecord = {
+      logicalSessionId,
+      kind: 'a2a',
+      ...(incomingMeta ? { a2a: incomingMeta } : {}),
+      status: 'active',
+      currentShell: clone(shell),
+      shells: [shell],
+      source: 'a2a',
+      createdAt: boundAt,
+      updatedAt: boundAt,
+    };
+    sessions[logicalSessionId] = record;
+    index[logicalSessionId] = logicalSessionId;
+    index[sessionId] = logicalSessionId;
+    return { record, changed: true };
+  }
+
+  if (existing.kind !== 'a2a') return { changed: false };
+
+  let changed = false;
+  const metaResult = mergeA2AMeta(existing.a2a, incomingMeta);
+  if (metaResult.changed) {
+    existing.a2a = metaResult.a2a;
+    changed = true;
+  }
+
+  if (existing.currentShell.sessionId === sessionId) {
+    if (index[logicalSessionId] !== logicalSessionId || index[sessionId] !== logicalSessionId) {
+      index[logicalSessionId] = logicalSessionId;
+      index[sessionId] = logicalSessionId;
+      changed = true;
+    }
+    if (changed) existing.updatedAt = nowIso;
+    return { record: existing, changed };
+  }
+
+  // An out-of-order poll for an older shell must never rewind `currentShell` or create a cycle.
+  if (existing.shells.some(shell => shell.sessionId === sessionId)) {
+    if (changed) existing.updatedAt = nowIso;
+    return { record: existing, changed };
+  }
+  if (existing.shells.length >= LOGICAL_SHELL_CHAIN_LIMIT) {
+    if (changed) existing.updatedAt = nowIso;
+    return { record: existing, changed };
+  }
+
+  let previous = existing.shells.find(shell => shell.sessionId === existing.currentShell.sessionId);
+  if (!previous) {
+    previous = clone(existing.currentShell);
+    existing.shells.push(previous);
+  }
+  previous.retiredAt = nowIso;
+  previous.archived = true;
+  previous.rotatedOutTo = sessionId;
+  previous.reason = input.reason?.trim() || 'a2a_continue';
+
+  const nextShell: LogicalShell = { sessionId, host, boundAt };
+  existing.shells.push(nextShell);
+  existing.currentShell = clone(nextShell);
+  existing.status = 'active';
+  existing.updatedAt = nowIso;
+  index[logicalSessionId] = logicalSessionId;
+  index[sessionId] = logicalSessionId;
+  return { record: existing, changed: true };
+}
+
+/**
+ * Ensure an unbound dispatching origin session is represented in `logical_sessions` as a
+ * single-shell placeholder (`host: 'unbound'` when no sessionHost binding exists yet).
+ */
+export function ensureObservedOriginLogicalSession(
+  state: LogicalSessionState,
+  input: { originSessionId: string; host?: string; boundAt?: string },
+  nowIso: string,
+): { record?: LogicalSessionRecord; changed: boolean } {
+  const originSessionId = input.originSessionId.trim();
+  if (!originSessionId) return { changed: false };
+  if (logicalRecordFor(state, originSessionId)) return { changed: false };
+
+  const sessions = sessionsOf(state);
+  const index = indexOf(state);
+  const boundAt = input.boundAt?.trim() || nowIso;
+  const host = input.host?.trim() || 'unbound';
+  const shell: LogicalShell = { sessionId: originSessionId, host, boundAt };
+  const record: LogicalSessionRecord = {
+    logicalSessionId: originSessionId,
+    kind: inferLogicalKind(undefined, originSessionId),
+    status: 'active',
+    currentShell: clone(shell),
+    shells: [shell],
+    source: 'bind',
+    createdAt: boundAt,
+    updatedAt: boundAt,
+  };
+  sessions[originSessionId] = record;
+  index[originSessionId] = originSessionId;
+  return { record, changed: true };
+}
+
+export interface LogicalBackfillA2AEntry {
+  logicalSessionId: string;
+  originSessionId?: string;
+  jobId?: string;
+  targetId?: string;
+  role?: string;
+  agentPreset?: string;
+  shells: Array<{ sessionId: string; host: string; boundAt: string }>;
+}
+
+/**
+ * Idempotent startup backfill for historical A2A worker shells (and their observed origin
+ * sessions). Replays each entry's chronologically ordered `shells` into one logical shell chain.
+ */
+export function backfillA2ALogicalSessions(
+  state: LogicalSessionState,
+  entries: readonly LogicalBackfillA2AEntry[],
+  nowIso: string,
+): number {
+  let touched = 0;
+  for (const entry of entries) {
+    if (entry.originSessionId) {
+      const originBoundAt = entry.shells[0]?.boundAt || nowIso;
+      if (ensureObservedOriginLogicalSession(state, { originSessionId: entry.originSessionId, boundAt: originBoundAt }, nowIso).changed) {
+        touched += 1;
+      }
+    }
+    let entryChanged = false;
+    for (const shell of entry.shells) {
+      const res = ensureA2AWorkerLogicalSession(state, {
+        logicalSessionId: entry.logicalSessionId,
+        sessionId: shell.sessionId,
+        host: shell.host,
+        boundAt: shell.boundAt,
+        ...(entry.originSessionId ? { originSessionId: entry.originSessionId } : {}),
+        ...(entry.jobId ? { jobId: entry.jobId } : {}),
+        ...(entry.targetId ? { targetId: entry.targetId } : {}),
+        ...(entry.role ? { role: entry.role } : {}),
+        ...(entry.agentPreset ? { agentPreset: entry.agentPreset } : {}),
+      }, shell.boundAt || nowIso);
+      if (res.changed) entryChanged = true;
+    }
+    if (entryChanged) touched += 1;
+  }
+  return touched;
 }

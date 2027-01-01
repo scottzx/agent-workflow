@@ -24,12 +24,13 @@ import { A2AAutomation, automationConfigSchema, createAutomationServer } from '.
 import { sessionHostSchema } from './session-hosts.js';
 import { formatSessionMessageMetadata, messagePreview, isReservedMessageId, RESERVED_MESSAGE_ID_PREFIXES, SessionDelivery, sessionBindSchema, sessionCapabilityDeclareSchema, sessionCapabilityGetSchema, sessionCapabilityRoleKindSchema, sessionOriginSchema, sessionSendSchema, sessionMessageSchema, sessionResolveSchema, sessionHostMigrateSchema, type SessionCapabilityRoleKind } from './session-delivery.js';
 import {
-  LOGICAL_SESSION_KINDS, LogicalSessionError, backfillLogicalSessions, ensureBoundLogicalSession, listLogicalSessions,
-  logicalRecordFor, logicalSessionSchema, rebuildShellIndex, registerLogicalSession, resolveLogicalSession, retiredShell,
-  sessionLogicalGetSchema, sessionLogicalListSchema, sessionLogicalRegisterSchema, sessionLogicalResolveSchema,
-  switchLogicalShellOnRotate, validateRotateLogicalShell,
-  type LogicalBackfillBinding, type LogicalBackfillRotation, type LogicalSessionKind, type LogicalSessionProjection,
-  type LogicalSessionRecord,
+  LOGICAL_SESSION_KINDS, LogicalSessionError, backfillA2ALogicalSessions, backfillLogicalSessions,
+  ensureA2AWorkerLogicalSession, ensureBoundLogicalSession, ensureObservedOriginLogicalSession,
+  listLogicalSessions, logicalRecordFor, logicalSessionSchema, rebuildShellIndex, registerLogicalSession,
+  resolveLogicalSession, retiredShell, sessionLogicalGetSchema, sessionLogicalListSchema,
+  sessionLogicalRegisterSchema, sessionLogicalResolveSchema, switchLogicalShellOnRotate, validateRotateLogicalShell,
+  type LogicalBackfillA2AEntry, type LogicalBackfillBinding, type LogicalBackfillRotation, type LogicalSessionKind,
+  type LogicalSessionProjection, type LogicalSessionRecord,
 } from './logical-session.js';
 import { messageCorrelationSchema, normalizeCorrelation, SESSION_DELIVERY_MODES, type MessageCorrelation } from './session-hosts.js';
 import { artifactLinks, attemptFailureNoticeResult, buildAttemptFailureContext, formatNotice, formatNoticeSummary, formatProcessRequestNotice, formatProcessRequestSummary, formatSubscriberNotice, formatSubscriberNoticeSummary, formatTodoSnapshotBlock, type RemoteAgentNotice, type SubscriberNotice } from './notices.js';
@@ -7164,6 +7165,7 @@ export class RemoteAgentGateway {
     let dirty = JSON.stringify(job.task) !== beforeTask || wasStale;
     const meta = task.metadata?.['1agents'] as { sessionId?: unknown } | undefined;
     if (typeof meta?.sessionId === 'string' && meta.sessionId && meta.sessionId !== job.sessionId) { job.sessionId = meta.sessionId; dirty = true; }
+    if (job.sessionId && this.syncA2ALogicalSessions(job)) dirty = true;
     const state = taskState(job);
     // A job that has just entered a terminal state has nothing left to back off for.
     if (terminal.has(state)) this.refreshBackoff.delete(this.jobRefreshKey(job));
@@ -9073,18 +9075,66 @@ export class RemoteAgentGateway {
     const aliasResolved = this.resolveAliasOrigin(toSessionId);
     const record = logicalRecordFor(this.state, aliasResolved);
     if (record && record.status === 'active') {
+      const validHost = this.sessions.hostNames().includes(record.currentShell.host)
+        ? record.currentShell.host
+        : undefined;
       if (explicitToHost) {
         return { sessionId: record.currentShell.sessionId, host: explicitToHost };
       }
       if (aliasResolved !== record.currentShell.sessionId) {
-        return { sessionId: record.currentShell.sessionId, host: record.currentShell.host };
+        return { sessionId: record.currentShell.sessionId, ...(validHost ? { host: validHost } : {}) };
       }
-      return { sessionId: record.currentShell.sessionId, fallbackHost: record.currentShell.host };
+      return { sessionId: record.currentShell.sessionId, ...(validHost ? { fallbackHost: validHost } : {}) };
     }
     return { sessionId: aliasResolved, ...(explicitToHost ? { host: explicitToHost } : {}) };
   }
 
+  private a2aLogicalSessionId(job: { ledgerJobId?: string; contextId: string }, sessionRole?: string): string {
+    if (job.ledgerJobId) {
+      return sessionRole && sessionRole !== 'executor'
+        ? `a2a:${job.ledgerJobId}:${sessionRole}`
+        : `a2a:${job.ledgerJobId}`;
+    }
+    return `a2a:ctx:${job.contextId}`;
+  }
+
+  private syncA2ALogicalSessions(job: Job): boolean {
+    const sessionId = job.sessionId?.trim();
+    if (!sessionId) return false;
+    const nowIso = new Date(this.now()).toISOString();
+    const attempt = job.attemptId ? this.ledger.findAttemptReadonly(job.attemptId) : undefined;
+    const sessionRole = attempt?.sessionRole;
+    const targetId = attempt?.targetSnapshot?.targetId;
+    let originHost: string | undefined;
+    try {
+      originHost = this.sessions.getBindingStatus(job.originSessionId).binding?.host;
+    } catch { /* session store may be unavailable */ }
+    let changed = false;
+    if (ensureObservedOriginLogicalSession(this.state, {
+      originSessionId: job.originSessionId,
+      ...(originHost ? { host: originHost } : {}),
+      boundAt: job.checkedAt || nowIso,
+    }, nowIso).changed) {
+      changed = true;
+    }
+    if (ensureA2AWorkerLogicalSession(this.state, {
+      logicalSessionId: this.a2aLogicalSessionId(job, sessionRole),
+      sessionId,
+      host: job.remote || 'a2a',
+      boundAt: job.checkedAt || nowIso,
+      originSessionId: job.originSessionId,
+      ...(job.ledgerJobId ? { jobId: job.ledgerJobId } : {}),
+      ...(targetId ? { targetId } : {}),
+      ...(sessionRole ? { role: sessionRole } : {}),
+      ...(job.agentPreset ? { agentPreset: job.agentPreset } : {}),
+    }, nowIso).changed) {
+      changed = true;
+    }
+    return changed;
+  }
+
   private backfillLogicalSessions(flushIfChanged: boolean): number {
+    const nowIso = new Date(this.now()).toISOString();
     let bindings: LogicalBackfillBinding[] = [];
     try {
       bindings = this.sessions.listBindings().map(item => ({
@@ -9104,8 +9154,65 @@ export class RemoteAgentGateway {
       rotatedAt: item.rotatedAt,
       ...(item.reason !== undefined ? { reason: item.reason } : {}),
     }));
-    if (bindings.length === 0 && rotations.length === 0) return 0;
-    const created = backfillLogicalSessions(this.state, bindings, rotations, new Date(this.now()).toISOString());
+    let created = 0;
+    if (bindings.length > 0 || rotations.length > 0) {
+      created += backfillLogicalSessions(this.state, bindings, rotations, nowIso);
+    }
+
+    const a2aGroups = new Map<string, LogicalBackfillA2AEntry>();
+    try {
+      const ledgerState = this.ledger.readonlyState();
+      const sortedAttempts = Object.values(ledgerState.attempts ?? {})
+        .sort((left, right) => (left.createdAt ?? '').localeCompare(right.createdAt ?? '') || left.attemptId.localeCompare(right.attemptId));
+      for (const attempt of sortedAttempts) {
+        const sessionId = typeof attempt.backendRunRef?.sessionId === 'string' ? attempt.backendRunRef.sessionId.trim() : '';
+        if (!sessionId) continue;
+        const job = ledgerState.jobs[attempt.jobId];
+        if (!job) continue;
+        const logicalSessionId = this.a2aLogicalSessionId({ ledgerJobId: job.jobId, contextId: job.jobId }, attempt.sessionRole);
+        const host = (typeof attempt.backendRunRef?.remote === 'string' && attempt.backendRunRef.remote.trim())
+          || (typeof attempt.targetSnapshot?.remote === 'string' && attempt.targetSnapshot.remote.trim())
+          || 'a2a';
+        const boundAt = attempt.createdAt || job.createdAt || nowIso;
+        let entry = a2aGroups.get(logicalSessionId);
+        if (!entry) {
+          const agentPreset = typeof attempt.targetSnapshot?.agentPreset === 'string' && attempt.targetSnapshot.agentPreset.trim()
+            ? attempt.targetSnapshot.agentPreset.trim()
+            : undefined;
+          entry = {
+            logicalSessionId,
+            originSessionId: job.originSessionId,
+            jobId: job.jobId,
+            ...(attempt.targetSnapshot?.targetId ? { targetId: attempt.targetSnapshot.targetId } : {}),
+            ...(attempt.sessionRole ? { role: attempt.sessionRole } : {}),
+            ...(agentPreset ? { agentPreset } : {}),
+            shells: [],
+          };
+          a2aGroups.set(logicalSessionId, entry);
+        }
+        entry.shells.push({ sessionId, host, boundAt });
+      }
+    } catch { /* ledger may not be ready in minimal startup tests */ }
+
+    for (const job of this.state.jobs) {
+      if (job.ledgerJobId || !job.sessionId?.trim()) continue;
+      const logicalSessionId = this.a2aLogicalSessionId(job);
+      let entry = a2aGroups.get(logicalSessionId);
+      if (!entry) {
+        entry = {
+          logicalSessionId,
+          originSessionId: job.originSessionId,
+          ...(job.agentPreset ? { agentPreset: job.agentPreset } : {}),
+          shells: [],
+        };
+        a2aGroups.set(logicalSessionId, entry);
+      }
+      entry.shells.push({ sessionId: job.sessionId.trim(), host: job.remote || 'a2a', boundAt: job.checkedAt || nowIso });
+    }
+
+    if (a2aGroups.size > 0) {
+      created += backfillA2ALogicalSessions(this.state, [...a2aGroups.values()], nowIso);
+    }
     if (created > 0) {
       this.save();
       if (flushIfChanged) this.flush();
@@ -9134,12 +9241,14 @@ export class RemoteAgentGateway {
     kind?: LogicalSessionKind;
     resident?: boolean;
     roleKind?: SessionCapabilityRoleKind;
+    originSessionId?: string;
     status?: 'active' | 'retired';
   }): number {
     return Object.values(this.state.logicalSessions ?? {})
       .filter(record => !filter.kind || record.kind === filter.kind)
       .filter(record => filter.resident === undefined || (record.capabilities?.resident === true) === filter.resident)
       .filter(record => !filter.roleKind || record.capabilities?.roleKind === filter.roleKind)
+      .filter(record => !filter.originSessionId || record.a2a?.originSessionId === filter.originSessionId)
       .filter(record => !filter.status || record.status === filter.status)
       .length;
   }
@@ -9149,6 +9258,7 @@ export class RemoteAgentGateway {
     kind?: LogicalSessionKind;
     resident?: boolean;
     roleKind?: SessionCapabilityRoleKind;
+    originSessionId?: string;
     status?: 'active' | 'retired';
     limit?: number;
   } = {}): { sessions: LogicalSessionProjection[]; total: number } {
@@ -14722,6 +14832,7 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
             kind: z.enum(LOGICAL_SESSION_KINDS).optional(),
             resident: z.enum(['0', '1', 'true', 'false']).optional(),
             roleKind: sessionCapabilityRoleKindSchema.optional(),
+            originSessionId: z.string().trim().min(1).max(256).optional(),
             status: z.enum(['active', 'retired']).optional(),
             limit: z.coerce.number().int().min(1).max(200).optional(),
           }).strict().parse(Object.fromEntries(url.searchParams));
@@ -14729,6 +14840,7 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
             ...(query.kind !== undefined ? { kind: query.kind } : {}),
             ...(query.resident !== undefined ? { resident: query.resident === '1' || query.resident === 'true' } : {}),
             ...(query.roleKind !== undefined ? { roleKind: query.roleKind } : {}),
+            ...(query.originSessionId !== undefined ? { originSessionId: query.originSessionId } : {}),
             ...(query.status !== undefined ? { status: query.status } : {}),
             ...(query.limit !== undefined ? { limit: query.limit } : {}),
           }));
