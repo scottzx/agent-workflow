@@ -787,18 +787,31 @@ tbody tr:last-child td { border-bottom: 0; }
 .acp-chat { height: min(70vh, 640px); border: 0.5px solid var(--border-color); border-radius: var(--radius); overflow: hidden; }
 .acp-artifact-row { display: inline-flex; gap: 12px; align-items: baseline; }
 
-/* On desktop split screens, all four tabs lock to the viewport height so left and right panes scroll independently. */
+/* On desktop split screens, lock the shell to viewport height so split panes scroll independently.
+   Chrome rows stay flex-shrink: 0, while EVERY module child defaults to flex: 1 + min-height: 0 +
+   overflow-y: auto so newly added pages scroll out of the box and can never be clipped behind the
+   shell's overflow: hidden. Multi-pane modules opt into overflow: hidden on their outer wrapper and
+   give each inner pane its own overflow-y: auto. */
 .acp-workbench:not(.is-full-detail) { height: 100vh; height: 100dvh; display: flex; flex-direction: column; overflow: hidden; }
 .acp-workbench:not(.is-full-detail) > * { flex-shrink: 0; }
+.acp-workbench:not(.is-full-detail) > :not(.acp-workbench-header):not(.acp-collab-subnav):not(.acp-workbench-views):not(.acp-error):not(.acp-backbar) {
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
 .acp-workbench:not(.is-full-detail) > .acp-approvals,
 .acp-workbench:not(.is-full-detail) > .acp-agent-module,
 .acp-workbench:not(.is-full-detail) > .acp-workflow-module,
-.acp-workbench:not(.is-full-detail) > .acp-telemetry-module { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.acp-workbench:not(.is-full-detail) > .acp-telemetry-module { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.acp-workbench:not(.is-full-detail) > .acp-pm-shell { flex: 1; min-height: 0; overflow: hidden; }
+.acp-workbench:not(.is-full-detail) > .acp-workbench-body:not(.acp-todo-view) { overflow: hidden; }
 .acp-workbench:not(.is-full-detail) > .acp-approvals > *,
 .acp-workbench:not(.is-full-detail) > .acp-agent-module > *,
 .acp-workbench:not(.is-full-detail) > .acp-workflow-module > *,
 .acp-workbench:not(.is-full-detail) > .acp-telemetry-module > * { flex-shrink: 0; }
-.acp-workbench:not(.is-full-detail) .acp-workbench-body,
+.acp-workbench:not(.is-full-detail) .acp-workbench-body:not(.acp-todo-view),
 .acp-workbench:not(.is-full-detail) .acp-approvals-split,
 .acp-workbench:not(.is-full-detail) .acp-agent-layout,
 .acp-workbench:not(.is-full-detail) .acp-workflow-layout,
@@ -1503,10 +1516,16 @@ time, kbd, samp, output, progress,
   .acp-telemetry-layout.is-showing-detail .acp-telemetry-list { display: none; }
   .acp-sticky-actions { bottom: calc(64px + env(safe-area-inset-bottom)); }
   .acp-workbench:not(.is-full-detail) { height: auto; display: block; overflow: visible; }
+  .acp-workbench:not(.is-full-detail) > :not(.acp-workbench-header):not(.acp-collab-subnav):not(.acp-workbench-views):not(.acp-error):not(.acp-backbar) {
+    flex: none;
+    overflow-y: visible;
+    overscroll-behavior: auto;
+  }
   .acp-workbench:not(.is-full-detail) > .acp-approvals,
   .acp-workbench:not(.is-full-detail) > .acp-agent-module,
   .acp-workbench:not(.is-full-detail) > .acp-workflow-module,
-  .acp-workbench:not(.is-full-detail) > .acp-telemetry-module { display: block; flex: none; }
+  .acp-workbench:not(.is-full-detail) > .acp-telemetry-module,
+  .acp-workbench:not(.is-full-detail) > .acp-pm-shell { display: block; flex: none; overflow: visible; }
   .acp-workbench:not(.is-full-detail) .acp-workbench-body,
   .acp-workbench:not(.is-full-detail) .acp-approvals-split,
   .acp-workbench:not(.is-full-detail) .acp-agent-layout,
@@ -2683,6 +2702,7 @@ body[data-ds-dark-theme] .acp-bt-gate-pill.is-pending { background: color-mix(in
   max-width: 100%;
 }
 .acp-todo-view > * {
+  flex-shrink: 0;
   min-width: 0;
   max-width: 100%;
 }
@@ -5139,9 +5159,11 @@ body[data-ds-dark-theme] .acp-workflow-diverged {
 .acp-pm-shell {
   display: grid;
   grid-template-columns: 248px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   gap: 14px;
-  min-height: calc(100vh - 120px);
-  align-items: start;
+  min-height: 0;
+  height: 100%;
+  align-items: stretch;
 }
 
 .acp-pm-scopes {
@@ -5152,9 +5174,10 @@ body[data-ds-dark-theme] .acp-workflow-diverged {
   border-radius: var(--dsw-radius-md);
   border: 1px solid var(--dsw-alias-border-l2);
   background: var(--dsw-alias-bg-layer-1);
-  position: sticky;
-  top: 12px;
-  max-height: calc(100vh - 130px);
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+  box-sizing: border-box;
 }
 
 .acp-pm-scopes-head {
@@ -5185,7 +5208,9 @@ body[data-ds-dark-theme] .acp-workflow-diverged {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  flex: 1 1 0%;
   overflow-y: auto;
+  overscroll-behavior: contain;
   min-height: 0;
 }
 
@@ -5263,9 +5288,13 @@ body[data-ds-dark-theme] .acp-workflow-diverged {
   flex-direction: column;
   gap: 10px;
   min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
 }
 
 .acp-pm-toolbar {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -5322,6 +5351,7 @@ body[data-ds-dark-theme] .acp-workflow-diverged {
 }
 
 .acp-pm-filters {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -5361,10 +5391,13 @@ body[data-ds-dark-theme] .acp-workflow-diverged {
 }
 
 .acp-pm-split {
+  flex: 1 1 0%;
+  min-height: 0;
   display: grid;
   grid-template-columns: minmax(280px, 420px) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   gap: 12px;
-  align-items: start;
+  align-items: stretch;
 }
 
 .acp-pm-list-pane,
@@ -5373,6 +5406,10 @@ body[data-ds-dark-theme] .acp-workflow-diverged {
   border: 1px solid var(--dsw-alias-border-l2);
   background: var(--dsw-alias-bg-layer-1);
   min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .acp-pm-pad {
@@ -5650,6 +5687,12 @@ body[data-ds-dark-theme] .acp-workflow-diverged {
   overflow-wrap: anywhere;
 }
 
+.acp-pm-create-card {
+  flex-shrink: 0;
+  max-height: 55vh;
+  overflow-y: auto;
+}
+
 .acp-pm-create-card,
 .acp-pm-reply-form {
   display: flex;
@@ -5738,16 +5781,38 @@ body[data-ds-dark-theme] .acp-workflow-diverged {
   margin-left: auto;
 }
 
+@media (min-width: 769px) and (max-width: 960px) {
+  .acp-workbench:not(.is-full-detail) > .acp-pm-shell {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+}
+
 @media (max-width: 960px) {
   .acp-pm-shell {
     grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto;
+    align-items: start;
+    height: auto;
   }
   .acp-pm-scopes {
-    position: static;
+    height: auto;
     max-height: 220px;
   }
+  .acp-pm-main {
+    height: auto;
+    overflow: visible;
+  }
   .acp-pm-split {
+    flex: none;
     grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto;
+    align-items: start;
+  }
+  .acp-pm-list-pane,
+  .acp-pm-detail-pane {
+    height: auto;
+    overflow-y: visible;
   }
   .acp-pm-shell.has-detail .acp-pm-list-pane {
     display: none;

@@ -683,3 +683,19 @@ test('todo trace badges keep DSH 0.3 CSS compliance and drop the embed agent-not
   // The bottom bar still keeps its 56px border-box geometry.
   assert.match(cssText, /\.acp-module-switch\s*\{[^}]*height:\s*calc\(56px \+ env\(safe-area-inset-bottom\)\)[^}]*box-sizing:\s*border-box/);
 });
+
+test('workbench shell gives every module child vertical scrolling by default (todos, pm, and future tabs)', async () => {
+  const cssText = await readFile(join(uiDir, 'app.css'), 'utf8');
+  // Generic fallback ensures any newly added module under `.acp-workbench:not(.is-full-detail)`
+  // automatically gets flex: 1 + min-height: 0 + overflow-y: auto instead of being clipped by 100dvh.
+  assert.match(
+    cssText,
+    /\.acp-workbench:not\(\.is-full-detail\)\s*>\s*:not\(\.acp-workbench-header\)[^\{]*\{[^}]*flex:\s*1 1 0%[^}]*min-height:\s*0[^}]*overflow-y:\s*auto/s,
+  );
+  // Todos view must NOT be forced to overflow: hidden (it scrolls as one vertical flex column).
+  assert.match(cssText, /\.acp-workbench:not\(\.is-full-detail\)\s*>\s*\.acp-workbench-body:not\(\.acp-todo-view\)\s*\{\s*overflow:\s*hidden;\s*\}/);
+  assert.match(cssText, /\.acp-todo-view\s*>\s*\*\s*\{[^}]*flex-shrink:\s*0/);
+  // PM split panes each get independent vertical scroll containers on desktop.
+  assert.match(cssText, /\.acp-pm-scope-list\s*\{[^}]*min-height:\s*0[^}]*overflow-y:\s*auto|\.acp-pm-scope-list\s*\{[^}]*overflow-y:\s*auto[^}]*min-height:\s*0/s);
+  assert.match(cssText, /\.acp-pm-list-pane,\s*\.acp-pm-detail-pane\s*\{[^}]*min-height:\s*0[^}]*overflow-y:\s*auto/s);
+});
