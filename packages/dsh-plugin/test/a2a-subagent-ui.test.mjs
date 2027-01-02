@@ -1016,6 +1016,270 @@ test('unified client portals fixed dropdown to document.body, injects A2A toggle
   assert.equal(sessionList.getSnapshot().byId['child-local-1'].origin, undefined, 'dispose restores ordinary session origin');
 });
 
+test('hidden SuperAgent root session preserves clickable level-1 breadcrumb and standalone root header title', async () => {
+  const hooks = hookRenderer();
+  const fakeDom = createFakeDom();
+  const slots = new Map();
+  const openedSessions = [];
+  const cleanups = [];
+  const storage = fakeStorage();
+  const nativeLineageCalls = [];
+  const sessionList = createDshSnapshotStore({
+    ids: ['sa-parent-1', 'child-sa-1', 'user-root-1', 'native-only-1'],
+    byId: {
+      'sa-parent-1': { id: 'sa-parent-1', displayTitle: '漫剧导演', title: '漫剧导演', agentPreset: 'oneagents-acp-grok-build', blank: false, running: false, updatedAt: 30 },
+      'child-sa-1': { id: 'child-sa-1', displayTitle: '45s lookdev rework', title: '45s lookdev rework', agentPreset: 'oneagents-acp-grok-build', blank: false, running: true, updatedAt: 31 },
+      'user-root-1': { id: 'user-root-1', displayTitle: 'Ordinary Chat', title: 'Ordinary Chat', agentPreset: 'standard', blank: false, running: false, updatedAt: 20 },
+      'native-only-1': { id: 'native-only-1', displayTitle: 'Native Agent', title: 'Native Agent', origin: 'subagent', parentId: 'user-root-1', blank: false, running: false, updatedAt: 21 },
+    },
+  });
+
+  const bundle = readFileSync(process.env.ACP_CLIENT_BUNDLE ?? new URL('../dist/client.js', import.meta.url), 'utf8');
+  let client;
+  runInNewContext(bundle, {
+    AbortController,
+    localStorage: storage,
+    MutationObserver: fakeDom.MutationObserver,
+    setInterval: () => 0,
+    clearInterval: () => {},
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    location: { origin: 'http://127.0.0.1:53928' },
+    window: {
+      innerWidth: 1280,
+      innerHeight: 800,
+      __ModuleLoader__: {
+        load: mod => {
+          client = mod.factory(id => {
+            if (id === 'react') {
+              return {
+                createElement: (type, props, ...children) => ({ type, props, children }),
+                ...hooks.hooks,
+              };
+            }
+            if (id === 'react-dom') {
+              return {
+                createPortal: (node, container) => ({ __portal: true, container, node }),
+              };
+            }
+            throw new Error(`unexpected module ${id}`);
+          });
+        },
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    },
+    document: fakeDom.document,
+    fetch: async url => {
+      const path = String(url);
+      if (path === '/workbench/ui/api/session') {
+        return { status: 200, ok: true, json: async () => ({ authenticated: true }) };
+      }
+      if (path === '/workbench/ui/api/dsh/sessions') {
+        return { status: 200, ok: true, json: async () => ({ available: true, sessionIds: ['child-sa-1'], runningSessionIds: [] }) };
+      }
+      if (path.startsWith('/workbench/ui/api/tasks?')) {
+        return {
+          status: 200,
+          ok: true,
+          json: async () => ({
+            items: [
+              {
+                jobId: 'job-sa-child-1',
+                title: '45s lookdev rework',
+                originSessionId: 'sa-parent-1',
+                executionStatus: 'working',
+                displayStatus: 'working',
+                updatedAt: '2027-01-02T01:27:32.254Z',
+                backendTaskId: 'task-sa-child-1',
+                backendSessionId: 'child-sa-1',
+                execution: { kind: 'temporary', targetId: 'host:scott-mac-dsh', presetStatus: 'recorded' },
+              },
+            ],
+            total: 1,
+          }),
+        };
+      }
+      if (path === '/workbench/ui/api/logical-sessions?resident=true&limit=200') {
+        return {
+          status: 200,
+          ok: true,
+          json: async () => ({
+            sessions: [
+              {
+                logicalSessionId: 'session-root-sa-1',
+                kind: 'resident',
+                status: 'active',
+                capabilities: { resident: true, roleKind: 'pm' },
+                currentShell: { sessionId: 'sa-parent-1', host: 'dsh-superagent', boundAt: '2027-01-02T01:16:10.961Z' },
+                shells: [{ sessionId: 'sa-parent-1', host: 'dsh-superagent', boundAt: '2027-01-02T01:16:10.961Z' }],
+              },
+            ],
+            total: 1,
+          }),
+        };
+      }
+      if (path === '/workbench/ui/api/logical-sessions?kind=a2a&limit=200') {
+        return {
+          status: 200,
+          ok: true,
+          json: async () => ({
+            sessions: [
+              {
+                logicalSessionId: 'a2a:job-sa-child-1',
+                kind: 'a2a',
+                status: 'active',
+                a2a: { jobId: 'job-sa-child-1', originSessionId: 'sa-parent-1' },
+                currentShell: { sessionId: 'child-sa-1', host: 'scott-mac-dsh', boundAt: '2027-01-02T01:27:32.254Z' },
+                shells: [{ sessionId: 'child-sa-1', host: 'scott-mac-dsh', boundAt: '2027-01-02T01:27:32.254Z' }],
+              },
+            ],
+            total: 1,
+          }),
+        };
+      }
+      if (path.includes('/approvals')) {
+        return { status: 200, ok: true, json: async () => ({ totalPending: 0, counts: {} }) };
+      }
+      return { status: 404, ok: false, json: async () => ({}) };
+    },
+  });
+
+  const nativeLineageEntry = {
+    options: { name: 'conversation.session.header.lineage', priority: 0 },
+    locale: 'subagent',
+    inject: () => ({ openChild: () => {} }),
+    component: props => {
+      nativeLineageCalls.push(props.lineageSessionId);
+      return { type: 'span', props: { 'data-native-lineage': props.lineageSessionId }, children: ['native'] };
+    },
+  };
+
+  const ctx = {
+    effect: setup => { const cleanup = setup(); if (cleanup) cleanups.push(cleanup); return cleanup ?? (() => {}); },
+    on: () => {},
+    inject: (_deps, fn) => fn(ctx),
+    locale: { register: () => {}, bind: () => key => key },
+    slots: {
+      entries: key => {
+        if (key === 'conversation.chat.node') {
+          return [{ options: { key: 'assistant-step', priority: 0 }, locale: 'conversation', inject: () => ({ hooks: { presentation: {} } }), component: () => null }];
+        }
+        if (key === 'conversation.session.header.lineage') {
+          const out = [nativeLineageEntry];
+          const registered = slots.get('conversation.session.header.lineage:oneagents-a2a-lineage');
+          if (registered) out.push(registered);
+          return out;
+        }
+        return [];
+      },
+      inject: (_key, setup) => { const cleanup = setup(); if (cleanup) cleanups.push(cleanup); return cleanup ?? (() => {}); },
+      register: (options, component) => {
+        const key = options.key ?? options.id ?? options.name;
+        slots.set(`${options.name}:${key}`, { options, component });
+        return () => slots.delete(`${options.name}:${key}`);
+      },
+    },
+    conversation: { blocks: { set: () => {} } },
+    sessions: {
+      list: sessionList,
+      binding: () => ({ session: { projections: { faceOf: () => ({ subscribe: () => () => {}, getSnapshot: () => 'standard' }) } } }),
+      subagentAddress: () => undefined,
+    },
+    remote: { $on: () => {}, models: { catalog: async () => ({ ok: true, value: { groups: [] } }) }, session: { selectModel: async () => ({ ok: true }) } },
+    commandUi: { register: () => () => {} },
+    uiWorkspace: { openSession: id => openedSessions.push(id) },
+    layout: { selectPanel: () => {} },
+  };
+
+  client.apply(ctx);
+  await flush();
+  await flush();
+
+  // Confirm hideSuperAgent marked the resident root session as `origin: 'subagent'` without a parentId.
+  assert.equal(sessionList.getSnapshot().byId['sa-parent-1'].origin, 'subagent');
+  assert.equal(sessionList.getSnapshot().byId['sa-parent-1'].parentId, undefined);
+  assert.equal(sessionList.getSnapshot().byId['child-sa-1'].origin, 'subagent');
+  assert.equal(sessionList.getSnapshot().byId['child-sa-1'].parentId, 'sa-parent-1');
+
+  const LineageComp = slots.get('conversation.session.header.lineage:oneagents-a2a-lineage').component;
+
+  // 1. Child of hidden SuperAgent root: faithful DSH deriveAncestry + ConversationSessionHeader simulation.
+  const state = sessionList.getSnapshot();
+  const ancestry = [];
+  let cur = 'child-sa-1';
+  const seen = new Set();
+  while (cur && !seen.has(cur)) {
+    seen.add(cur);
+    const summary = state.byId[cur];
+    if (!summary) break;
+    ancestry.unshift(summary);
+    if (summary.origin === 'subagent' && summary.parentId && state.byId[summary.parentId]) {
+      cur = summary.parentId;
+    } else {
+      break;
+    }
+  }
+  assert.deepEqual(ancestry.map(a => a.id), ['sa-parent-1', 'child-sa-1']);
+  const labels = [];
+  for (let i = 0; i < ancestry.length; i += 1) {
+    const seg = ancestry[i];
+    const isLast = i === ancestry.length - 1;
+    const displayTitle = seg.displayTitle || seg.title || seg.id;
+    const rendered = hooks.render(LineageComp, {
+      lineageSessionId: seg.id,
+      displayTitle,
+      ...(isLast ? {} : { openTitle: () => openedSessions.push(seg.id) }),
+      useSession: sel => sel({ subagent: null }),
+    }, `sa-crumb:${seg.id}`);
+    if (!isLast) {
+      const parentBtn = findNodes(rendered, n => n.props?.['data-a2a-breadcrumb-parent'] === seg.id)[0];
+      assert.ok(parentBtn, 'level-1 hidden SuperAgent root renders a clickable breadcrumb button');
+      assert.equal(textOf(parentBtn), '漫剧导演');
+      parentBtn.props.onClick();
+      labels.push(textOf(parentBtn));
+    } else {
+      const sw = findNodes(rendered, n => n.props?.['data-a2a-breadcrumb-switcher'] === seg.id)[0];
+      assert.ok(sw);
+      labels.push(textOf(sw));
+    }
+  }
+  assert.deepEqual(labels, ['漫剧导演', '45s lookdev rework']);
+  assert.deepEqual(openedSessions, ['sa-parent-1']);
+  assert.equal(nativeLineageCalls.includes('sa-parent-1'), false, 'hidden SuperAgent root must not fall through to native null lineage');
+
+  // 2. Directly opening the hidden SuperAgent root (openTitle undefined) renders its title span instead of blank.
+  const rootSelfTree = hooks.render(LineageComp, {
+    lineageSessionId: 'sa-parent-1',
+    displayTitle: '漫剧导演',
+    useSession: sel => sel({ subagent: null }),
+  }, 'sa-root-self');
+  const rootSpan = findNodes(rootSelfTree, n => n.props?.['data-a2a-breadcrumb-root'] === 'sa-parent-1')[0];
+  assert.ok(rootSpan);
+  assert.equal(textOf(rootSpan), '漫剧导演');
+  assert.equal(nativeLineageCalls.includes('sa-parent-1'), false);
+
+  // 3. Ordinary visible user root session (origin undefined) still delegates to native so DSH does not duplicate the title.
+  const userRootTree = hooks.render(LineageComp, {
+    lineageSessionId: 'user-root-1',
+    displayTitle: 'Ordinary Chat',
+    useSession: sel => sel({ subagent: null }),
+  }, 'user-root');
+  assert.equal(findNodes(userRootTree, n => n.props?.['data-a2a-breadcrumb-root'] !== undefined).length, 0);
+  assert.equal(findNodes(userRootTree, n => n.props?.['data-native-lineage'] === 'user-root-1').length, 1);
+
+  // 4. Real native subagent still delegates to native SubagentHeaderLineage even on a SuperAgent-shaped session.
+  const nativeSubTree = hooks.render(LineageComp, {
+    lineageSessionId: 'sa-parent-1',
+    displayTitle: '漫剧导演',
+    useSession: sel => sel({ subagent: { address: { parentSessionId: 'p', childSessionId: 'sa-parent-1', mode: 'one-shot' } } }),
+  }, 'native-sub-override');
+  assert.equal(findNodes(nativeSubTree, n => n.props?.['data-native-lineage'] === 'sa-parent-1').length, 1);
+
+  hooks.unmount();
+  for (const cleanup of cleanups.reverse()) cleanup();
+});
+
 test('DSH 0.3 model helpers map 7 panel statuses and flatten nested reachable tasks with ancestors', () => {
   assert.equal(mapTaskToPanelStatus({ displayStatus: 'working', executionStatus: 'working' }), 'running');
   assert.equal(mapTaskToPanelStatus({ displayStatus: 'resuming', executionStatus: 'working' }), 'running');

@@ -125,6 +125,8 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
   let enabled = readInitialFlag(storage, HIDE_A2A_STORAGE_KEY);
   let superAgentEnabled = readInitialFlag(storage, HIDE_SUPERAGENT_STORAGE_KEY);
   let residentShellIds = new Set();
+  let logicalA2AShellIds = new Set();
+  let logicalA2AParents = new Map();
   let dshSessionIds = new Set();
   let dshRunningIds = new Set();
   let sessionIds = new Set();
@@ -413,9 +415,11 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
 
   const rebuildDerivedSets = () => {
     const nextSessionIds = new Set(dshSessionIds);
+    for (const id of logicalA2AShellIds) nextSessionIds.add(id);
     const nextExecutedIds = new Set();
     const nextRunningIds = new Set(dshRunningIds);
-    const nextParents = new Map(notedParents);
+    const nextParents = new Map(logicalA2AParents);
+    for (const [childId, parentId] of notedParents) nextParents.set(childId, parentId);
     const nextTasksBySession = new Map();
     const bestTsBySession = new Map();
 
@@ -710,6 +714,40 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
     return true;
   };
 
+  /** Apply the gateway's read-only A2A worker logical-session projection; true when shells or parents moved. */
+  const applyA2ALogicalSessions = body => {
+    if (!body || typeof body !== 'object' || !Array.isArray(body.sessions)) return false;
+    const nextIds = new Set();
+    const nextParents = new Map();
+    for (const session of body.sessions) {
+      if (!session || typeof session !== 'object' || session.kind !== 'a2a') continue;
+      const originId = typeof session.a2a?.originSessionId === 'string' && session.a2a.originSessionId.trim()
+        ? session.a2a.originSessionId.trim()
+        : undefined;
+      const currentId = typeof session.currentShell?.sessionId === 'string' && session.currentShell.sessionId.trim()
+        ? session.currentShell.sessionId.trim()
+        : undefined;
+      if (currentId) {
+        nextIds.add(currentId);
+        if (originId && originId !== currentId) nextParents.set(currentId, originId);
+      }
+      if (Array.isArray(session.shells)) {
+        for (const shell of session.shells) {
+          const shellId = typeof shell?.sessionId === 'string' && shell.sessionId.trim()
+            ? shell.sessionId.trim()
+            : undefined;
+          if (!shellId) continue;
+          nextIds.add(shellId);
+          if (originId && originId !== shellId) nextParents.set(shellId, originId);
+        }
+      }
+    }
+    if (sameSet(nextIds, logicalA2AShellIds) && sameMap(nextParents, logicalA2AParents)) return false;
+    logicalA2AShellIds = nextIds;
+    logicalA2AParents = nextParents;
+    return true;
+  };
+
   /** Rebuild the derived sets and publish the projection when it moved. */
   const commitChanged = changed => {
     if (!changed) return;
@@ -792,6 +830,10 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
         safeJsonOptional('/workbench/ui/api/logical-sessions?resident=true&limit=200').then(body => {
           if (disposed || !active) return;
           if (applyResidentLogicalSessions(body)) notifyAll(false);
+        }),
+        safeJsonOptional('/workbench/ui/api/logical-sessions?kind=a2a&limit=200').then(body => {
+          if (disposed || !active) return;
+          commitChanged(applyA2ALogicalSessions(body));
         }),
       ]);
     } catch {
@@ -1024,6 +1066,7 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
       superAgentHiddenCount,
       superAgentSessionCount,
       residentShellIds,
+      logicalA2AShellIds,
       totalCount: sessionIds.size,
       sessionIds,
       executedSessionIds,

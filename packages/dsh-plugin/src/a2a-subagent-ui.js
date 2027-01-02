@@ -16,6 +16,7 @@ import {
   orderOriginTasks,
   resolveAncestorChain,
 } from './a2a-subagent-model.js';
+import { isSuperAgentSession } from './a2a-sidebar-visibility.js';
 
 export {
   activeTaskTimeAnchor,
@@ -216,6 +217,12 @@ const STYLES = `
 .oacp-a2a-crumb-parent:hover {
   background: var(--dsw-alias-bg-layer-2, rgba(128,128,128,.12));
   color: var(--dsw-alias-label-primary, inherit);
+}
+.oacp-a2a-crumb-current {
+  display: inline-flex; align-items: center; max-width: 240px; height: 26px; padding: 0 6px;
+  color: var(--dsw-alias-label-primary, inherit);
+  font-size: inherit; font-weight: 600;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .oacp-a2a-crumb-sep {
   color: var(--dsw-alias-label-tertiary, rgba(128,128,128,.55));
@@ -1469,8 +1476,37 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
     const readSession = typeof props.useSession === 'function' ? props.useSession : NOOP_USE_SESSION;
     const isNativeSubagent = Boolean(readSession(session => session?.subagent !== null && session?.subagent !== undefined));
     const parentId = typeof lineageSessionId === 'string' ? vis.parentBySessionId.get(lineageSessionId) : undefined;
+    const projectedById = ctx.sessions?.list?.getSnapshot?.()?.byId;
+    const selfSummary = typeof lineageSessionId === 'string' ? projectedById?.[lineageSessionId] : undefined;
 
     if (!parentId || isNativeSubagent) {
+      const isHiddenRootProjection = Boolean(
+        !parentId
+        && !isNativeSubagent
+        && typeof lineageSessionId === 'string'
+        && selfSummary?.origin === 'subagent'
+        && !selfSummary?.parentId
+        && (
+          (vis.superAgentEnabled && isSuperAgentSession(lineageSessionId, selfSummary, vis.residentShellIds))
+          || (vis.enabled && vis.sessionIds?.has?.(lineageSessionId))
+        ),
+      );
+      if (isHiddenRootProjection) {
+        const rootLabel = displayTitle || visibility.getSessionTitle(lineageSessionId);
+        if (typeof openTitle === 'function') {
+          return h('button', {
+            type: 'button',
+            className: 'oacp-a2a-crumb-parent',
+            title: t('backToParentTitle'),
+            'data-a2a-breadcrumb-parent': lineageSessionId,
+            onClick: () => { openTitle(); },
+          }, rootLabel);
+        }
+        return h('span', {
+          className: 'oacp-a2a-crumb-current',
+          'data-a2a-breadcrumb-root': lineageSessionId,
+        }, rootLabel);
+      }
       const native = resolveNativeLineage(ctx);
       return native && typeof native.component === 'function' ? h(native.component, props) : null;
     }
@@ -1482,8 +1518,6 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
 
     // Mirror DSH 0.2.2-rc.5 `ConversationSession.tsx` (`deriveAncestry`):
     // use the host snapshot's own effective `parentId` when `origin === 'subagent'`.
-    const projectedById = ctx.sessions?.list?.getSnapshot?.()?.byId;
-    const selfSummary = projectedById?.[lineageSessionId];
     const hostParentId = selfSummary?.origin === 'subagent' ? selfSummary.parentId : undefined;
     const hostDerivedParent = Boolean(hostParentId && projectedById?.[hostParentId]);
 

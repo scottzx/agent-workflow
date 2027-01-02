@@ -42,7 +42,18 @@ import {
     UNASSIGNED_WORKSPACE,
 } from './telemetry-model';
 import type { BranchTreeGateFilter, BranchTreeRow } from './telemetry-model';
+import {
+    filterLogicalSessions,
+    findLogicalSessionForPhysicalId,
+    logicalKindCounts,
+    orderedShellChain,
+    type LogicalSessionKindFilter,
+} from './logical-sessions-model';
+import type { TelemetrySubtab } from './routing';
 import type {
+    AcpLogicalSession,
+    AcpLogicalSessionKind,
+    AcpLogicalSessionList,
     AcpSessionRoleProfile,
     AcpSessionSpectrum,
     AcpSessionTimeline,
@@ -1340,11 +1351,244 @@ export interface SessionDetailBar {
     back: () => void;
 }
 
-function SessionSpectrumPanel({ spectrum, focusSessionId, focusTraceId, onOpenTrace, onBackToTodos, isEmbedTrajectory = false, onDetailChange }: {
+function logicalKindLabel(kind: AcpLogicalSessionKind): string {
+    if (kind === 'resident') return text('常驻', 'Resident');
+    if (kind === 'a2a') return text('A2A Worker', 'A2A Worker');
+    if (kind === 'human') return text('人类', 'Human');
+    return text('普通', 'User');
+}
+
+function LogicalSessionsPanel({
+    logicalList,
+    spectrum,
+    focusLogicalId,
+    onOpenSessionBranch,
+}: {
+    logicalList: AcpLogicalSessionList;
+    spectrum: AcpSessionSpectrum | null;
+    focusLogicalId?: string;
+    onOpenSessionBranch: (sessionId: string) => void;
+}) {
+    const [kind, setKind] = useState<LogicalSessionKindFilter>('all');
+    const [rotatedOnly, setRotatedOnly] = useState(false);
+    const [query, setQuery] = useState('');
+    const [selectedId, setSelectedId] = useState<string | undefined>(focusLogicalId);
+    const [mobileDetail, setMobileDetail] = useState(Boolean(focusLogicalId));
+
+    useEffect(() => {
+        if (!focusLogicalId) return;
+        setSelectedId(focusLogicalId);
+        setKind('all');
+        setRotatedOnly(false);
+        setMobileDetail(true);
+    }, [focusLogicalId]);
+
+    const counts = useMemo(() => logicalKindCounts(logicalList.sessions), [logicalList.sessions]);
+    const rows = useMemo(
+        () => filterLogicalSessions(logicalList.sessions, { kind, rotatedOnly, query }),
+        [logicalList.sessions, kind, rotatedOnly, query],
+    );
+
+    const active = useMemo(() => {
+        if (selectedId) {
+            const matched = logicalList.sessions.find(item => item.logicalSessionId === selectedId);
+            if (matched) return matched;
+        }
+        return rows[0];
+    }, [logicalList.sessions, rows, selectedId]);
+
+    const spectrumIds = useMemo(
+        () => new Set((spectrum?.sessions ?? []).map(item => item.sessionId)),
+        [spectrum],
+    );
+    const chain = useMemo(() => (active ? orderedShellChain(active) : []), [active]);
+    const truncated = logicalList.total > logicalList.sessions.length;
+    const kindFilters: LogicalSessionKindFilter[] = ['all', 'resident', 'a2a', 'user', 'human'];
+
+    return (
+        <div class={`acp-telemetry-layout acp-logical-layout${mobileDetail && active ? ' is-showing-detail' : ''}`}>
+            <div class="acp-telemetry-list">
+                <label class="acp-workflow-search">
+                    <span>{text('搜索', 'Search')}</span>
+                    <input
+                        value={query}
+                        placeholder={text('按逻辑 ID、物理壳、角色、jobId 或 preset 筛选', 'Filter by logical ID, shell, role, jobId or preset')}
+                        onInput={event => setQuery(event.currentTarget.value)}
+                    />
+                </label>
+                <nav class="acp-telemetry-shape-filter" aria-label={text('逻辑会话类型', 'Logical session kind')}>
+                    {kindFilters.map(value => (
+                        <button key={value} type="button" aria-pressed={kind === value} onClick={() => setKind(value)}>
+                            {value === 'all' ? text('全部', 'All') : logicalKindLabel(value)}
+                            <span class="acp-nums">{counts[value]}</span>
+                        </button>
+                    ))}
+                    <button type="button" aria-pressed={rotatedOnly} onClick={() => setRotatedOnly(value => !value)}>
+                        {text('仅换壳链', 'Rotated only')}
+                        <span class="acp-nums">{counts.rotated}</span>
+                    </button>
+                </nav>
+                {truncated && (
+                    <p class="acp-muted acp-logical-truncated">
+                        {text(`共 ${logicalList.total} 条逻辑会话，当前展示最近更新的 ${logicalList.sessions.length} 条。`, `${logicalList.total} logical sessions exist; showing the ${logicalList.sessions.length} most recently updated.`)}
+                    </p>
+                )}
+                {rows.length === 0 ? (
+                    <EmptyState
+                        title={logicalList.sessions.length === 0 ? text('暂无逻辑会话记录', 'No logical session yet') : text('当前筛选无匹配记录', 'No logical session matches')}
+                        description={text('绑定会话、常驻角色或派发 A2A 子任务后，这里会统一展示其逻辑身份与物理壳链。', 'Bound sessions, residents, and dispatched A2A workers appear here with their full shell chains.')}
+                    />
+                ) : (
+                    rows.map(session => {
+                        const isSelected = active?.logicalSessionId === session.logicalSessionId;
+                        const roleTag = session.capabilities?.roleKind ?? session.a2a?.role ?? session.a2a?.agentPreset;
+                        return (
+                            <button
+                                key={session.logicalSessionId}
+                                type="button"
+                                class={`acp-telemetry-trace acp-logical-row${isSelected ? ' is-selected' : ''}`}
+                                aria-pressed={isSelected}
+                                onClick={() => { setSelectedId(session.logicalSessionId); setMobileDetail(true); }}
+                            >
+                                <div class="acp-telemetry-trace-head">
+                                    <span class={`acp-logical-kind is-${session.kind}`}>{logicalKindLabel(session.kind)}</span>
+                                    <strong title={session.logicalSessionId}>{session.logicalSessionId}</strong>
+                                    <span class={`acp-logical-shell-count acp-nums${session.shells.length > 1 ? ' is-rotated' : ''}`}>
+                                        {session.shells.length} {text('壳', session.shells.length === 1 ? 'shell' : 'shells')}
+                                    </span>
+                                </div>
+                                <div class="acp-telemetry-trace-meta acp-nums">
+                                    <span>{text('当前壳', 'Current')}: {shortTraceId(session.currentShell.sessionId)}</span>
+                                    <span> · {session.currentShell.host}</span>
+                                    {roleTag ? <span> · {roleTag}</span> : null}
+                                </div>
+                            </button>
+                        );
+                    })
+                )}
+            </div>
+            <div class="acp-telemetry-detail-pane">
+                {active ? (
+                    <section class="acp-telemetry-detail acp-logical-detail">
+                        <div class="acp-logical-mobile-back">
+                            <button type="button" class="acp-button" onClick={() => setMobileDetail(false)}>
+                                {text('← 返回列表', '← Back to list')}
+                            </button>
+                        </div>
+                        <header class="acp-telemetry-detail-head">
+                            <span class={`acp-logical-kind is-${active.kind}`}>{logicalKindLabel(active.kind)}</span>
+                            <h3 title={active.logicalSessionId}>{active.logicalSessionId}</h3>
+                            <span class={`acp-logical-status is-${active.status}`}>
+                                {active.status === 'active' ? text('活跃', 'Active') : text('已退休', 'Retired')}
+                            </span>
+                        </header>
+                        <dl class="acp-logical-meta">
+                            <div>
+                                <dt>{text('当前物理壳', 'Current shell')}</dt>
+                                <dd><code title={active.currentShell.sessionId}>{active.currentShell.sessionId}</code></dd>
+                            </div>
+                            <div>
+                                <dt>{text('当前宿主', 'Host')}</dt>
+                                <dd>{active.currentShell.host}</dd>
+                            </div>
+                            <div>
+                                <dt>{text('壳链深度', 'Shell depth')}</dt>
+                                <dd class="acp-nums">{active.shells.length}</dd>
+                            </div>
+                            {active.capabilities?.roleKind && (
+                                <div>
+                                    <dt>{text('角色类型', 'Role kind')}</dt>
+                                    <dd>{active.capabilities.roleKind}{active.capabilities.pm ? ' · PM' : ''}{active.capabilities.resident ? ' · resident' : ''}</dd>
+                                </div>
+                            )}
+                            {active.capabilities?.roleId && (
+                                <div>
+                                    <dt>{text('角色 ID', 'Role ID')}</dt>
+                                    <dd><code>{active.capabilities.roleId}</code></dd>
+                                </div>
+                            )}
+                            {active.capabilities?.homeCwd && (
+                                <div>
+                                    <dt>{text('工作目录', 'Home cwd')}</dt>
+                                    <dd><code>{active.capabilities.homeCwd}</code></dd>
+                                </div>
+                            )}
+                            {active.a2a?.jobId && (
+                                <div>
+                                    <dt>{text('关联任务', 'A2A job')}</dt>
+                                    <dd>
+                                        <a class="acp-logical-link" href={`#acp/tasks/${encodeURIComponent(active.a2a.jobId)}`}>
+                                            <code>{active.a2a.jobId}</code> →
+                                        </a>
+                                    </dd>
+                                </div>
+                            )}
+                            {active.a2a?.originSessionId && (
+                                <div>
+                                    <dt>{text('派单来源', 'Origin session')}</dt>
+                                    <dd><code>{active.a2a.originSessionId}</code></dd>
+                                </div>
+                            )}
+                            {active.a2a?.targetId && (
+                                <div>
+                                    <dt>{text('执行目标', 'Target')}</dt>
+                                    <dd><code>{active.a2a.targetId}</code></dd>
+                                </div>
+                            )}
+                            {active.a2a?.agentPreset && (
+                                <div>
+                                    <dt>{text('Preset', 'Preset')}</dt>
+                                    <dd><code>{active.a2a.agentPreset}</code></dd>
+                                </div>
+                            )}
+                        </dl>
+                        <div class="acp-logical-chain-section">
+                            <h4>{text('物理壳链时间线', 'Physical shell chain')}（{chain.length}）</h4>
+                            <ol class="acp-logical-chain">
+                                {chain.map(item => (
+                                    <li key={`${item.index}-${item.sessionId}`} class={`acp-logical-shell${item.isCurrent ? ' is-current' : item.isRetired ? ' is-retired' : ''}`}>
+                                        <div class="acp-logical-shell-head">
+                                            <span class="acp-logical-shell-index acp-nums">#{item.index}</span>
+                                            <code title={item.sessionId}>{item.sessionId}</code>
+                                            <span class={`acp-logical-shell-state${item.isCurrent ? ' is-current' : ' is-retired'}`}>
+                                                {item.isCurrent ? text('当前活跃', 'Current') : text('已退休归档', 'Retired')}
+                                            </span>
+                                            {spectrumIds.has(item.sessionId) && (
+                                                <button type="button" class="acp-button acp-logical-branch-btn" onClick={() => onOpenSessionBranch(item.sessionId)}>
+                                                    {text('查看分支 →', 'Branches →')}
+                                                </button>
+                                            )}
+                                        </div>
+                                        <div class="acp-logical-shell-meta acp-nums">
+                                            <span>{text('宿主', 'Host')}: {item.host}</span>
+                                            <span> · {text('绑定于', 'Bound')} {date(item.boundAt)}</span>
+                                            {item.retiredAt ? <span> · {text('退休于', 'Retired')} {date(item.retiredAt)}</span> : null}
+                                            {item.rotatedOutTo ? <span> · {text('切至', '→')} {shortTraceId(item.rotatedOutTo)}</span> : null}
+                                            {item.reason ? <span> · {item.reason}</span> : null}
+                                        </div>
+                                    </li>
+                                ))}
+                            </ol>
+                        </div>
+                    </section>
+                ) : (
+                    <EmptyState
+                        title={text('选择一条逻辑会话', 'Pick a logical session')}
+                        description={text('左侧展示所有统一登记的常驻角色、A2A Worker、人类席位与用户会话，点击查看完整物理壳链。', 'Select a logical session on the left to inspect its physical shell chain and bindings.')}
+                    />
+                )}
+            </div>
+        </div>
+    );
+}
+
+function SessionSpectrumPanel({ spectrum, logicalSessions, focusSessionId, focusTraceId, onOpenTrace, onOpenLogicalSession, onBackToTodos, isEmbedTrajectory = false, onDetailChange }: {
     spectrum: AcpSessionSpectrum;
+    logicalSessions: readonly AcpLogicalSession[];
     focusSessionId?: string;
     focusTraceId?: string;
     onOpenTrace: (traceId: string) => void;
+    onOpenLogicalSession?: (logicalSessionId: string) => void;
     onBackToTodos?: () => void;
     isEmbedTrajectory?: boolean;
     onDetailChange?: (detail: SessionDetailBar | null) => void;
@@ -1529,6 +1773,26 @@ function SessionSpectrumPanel({ spectrum, focusSessionId, focusTraceId, onOpenTr
                                     ))}
                                 </nav>
                             )}
+                            {!isEmbedTrajectory && (() => {
+                                const logical = findLogicalSessionForPhysicalId(logicalSessions, currentFrame.sessionId);
+                                if (!logical || (logical.kind === 'user' && logical.shells.length <= 1)) return null;
+                                return (
+                                    <div class="acp-logical-inline-bar">
+                                        <span class={`acp-logical-kind is-${logical.kind}`}>{logicalKindLabel(logical.kind)}</span>
+                                        <span class="acp-logical-inline-id">
+                                            {text('逻辑会话', 'Logical')}: <code title={logical.logicalSessionId}>{logical.logicalSessionId}</code>
+                                        </span>
+                                        <span class={`acp-logical-shell-count acp-nums${logical.shells.length > 1 ? ' is-rotated' : ''}`}>
+                                            {logical.shells.length} {text('壳', logical.shells.length === 1 ? 'shell' : 'shells')}
+                                        </span>
+                                        {onOpenLogicalSession && (
+                                            <button type="button" class="acp-button acp-logical-branch-btn" onClick={() => onOpenLogicalSession(logical.logicalSessionId)}>
+                                                {text('查看壳链 →', 'Shell chain →')}
+                                            </button>
+                                        )}
+                                    </div>
+                                );
+                            })()}
                             <SessionBranchTree
                                 sessionId={currentFrame.sessionId}
                                 sessionTitle={currentFrame.title}
@@ -1570,9 +1834,9 @@ export function TelemetryModule({
     isEmbedTrajectory = false,
 }: {
     refreshKey: number;
-    activeTab?: 'spectrum' | 'topology';
-    onSwitchTab?: (next: 'spectrum' | 'topology') => void;
-    onCountsChange?: (counts: { sessions?: number; traces?: number }) => void;
+    activeTab?: TelemetrySubtab;
+    onSwitchTab?: (next: TelemetrySubtab) => void;
+    onCountsChange?: (counts: { sessions?: number; traces?: number; logical?: number }) => void;
     focusSessionId?: string;
     focusTraceId?: string;
     onBackToTodos?: () => void;
@@ -1580,18 +1844,22 @@ export function TelemetryModule({
 }) {
     const [list, setList] = useState<AcpTraceList | null>(null);
     const [spectrum, setSpectrum] = useState<AcpSessionSpectrum | null>(null);
+    const [logicalList, setLogicalList] = useState<AcpLogicalSessionList | null>(null);
     const [loading, setLoading] = useState(true);
     /** Per-panel failures: a broken spectrum must not hide the trace list, and vice versa. */
     const [listError, setListError] = useState('');
     const [spectrumError, setSpectrumError] = useState('');
+    const [logicalError, setLogicalError] = useState('');
     const [reload, setReload] = useState(0);
     const [selected, setSelected] = useState<string | undefined>(undefined);
+    const [selectedLogicalId, setSelectedLogicalId] = useState<string | undefined>(undefined);
+    const [spectrumFocusOverride, setSpectrumFocusOverride] = useState<string | undefined>(undefined);
     const [shape, setShape] = useState<AcpTraceShape | 'all'>('all');
     const [query, setQuery] = useState('');
     const [openOnly, setOpenOnly] = useState(false);
     /** PR-T7: the selected workspace capsule; `undefined` = 全部工作空间 (grouped). */
     const [workspace, setWorkspace] = useState<string | undefined>(undefined);
-    const [internalTab, setInternalTab] = useState<'spectrum' | 'topology'>('spectrum');
+    const [internalTab, setInternalTab] = useState<TelemetrySubtab>('spectrum');
     const tab = activeTab ?? internalTab;
     /** Standalone mobile: the session detail currently on screen, for the page-top back bar. */
     const [sessionDetailBar, setSessionDetailBar] = useState<SessionDetailBar | null>(null);
@@ -1599,8 +1867,8 @@ export function TelemetryModule({
     /** The painted sub-view, readable outside a state updater (updaters must stay side-effect free). */
     const tabRef = useRef(tab);
     tabRef.current = tab;
-    /** PR-T18: 会话分支 ↔ 任务链列表 swaps the whole pane, so the arriving view starts at its top. */
-    const switchTab = useCallback((next: 'spectrum' | 'topology') => {
+    /** PR-T18: 会话分支 ↔ 任务链列表 ↔ 逻辑会话 swaps the whole pane, so the arriving view starts at its top. */
+    const switchTab = useCallback((next: TelemetrySubtab) => {
         if (onSwitchTab) {
             onSwitchTab(next);
             return;
@@ -1624,18 +1892,23 @@ export function TelemetryModule({
         let disposed = false;
         setLoading(true);
         void (async () => {
-            // Two INDEPENDENT reads: one failing must not blank the other panel. `Promise.all` would
-            // reject on the first failure and hide the traces because the spectrum 500'd (or vice versa).
-            const [tracesResult, sessionsResult] = await Promise.allSettled([acpTelemetryService.traces(), acpTelemetryService.sessions()]);
+            // Three INDEPENDENT reads: one failing must not blank the other panels.
+            const [tracesResult, sessionsResult, logicalResult] = await Promise.allSettled([
+                acpTelemetryService.traces(),
+                acpTelemetryService.sessions(),
+                acpTelemetryService.logicalSessions({ limit: 200 }),
+            ]);
             if (disposed) return;
-            // Each panel keeps its own error so the retry button can say which read failed.
             setListError(tracesResult.status === 'rejected' ? failureText(tracesResult.reason) : '');
             setSpectrumError(sessionsResult.status === 'rejected' ? failureText(sessionsResult.reason) : '');
+            setLogicalError(logicalResult.status === 'rejected' ? failureText(logicalResult.reason) : '');
             if (tracesResult.status === 'fulfilled') setList(tracesResult.value);
             if (sessionsResult.status === 'fulfilled') setSpectrum(sessionsResult.value);
+            if (logicalResult.status === 'fulfilled') setLogicalList(logicalResult.value);
             onCountsChange?.({
                 sessions: sessionsResult.status === 'fulfilled' ? sessionsResult.value.sessions.length : undefined,
                 traces: tracesResult.status === 'fulfilled' ? tracesResult.value.total : undefined,
+                logical: logicalResult.status === 'fulfilled' ? logicalResult.value.total : undefined,
             });
             setLoading(false);
         })();
@@ -1689,21 +1962,38 @@ export function TelemetryModule({
                         {text('任务链列表', 'Task chains')}
                         <span class="acp-nums">{list?.total ?? 0}</span>
                     </button>
+                    <button type="button" aria-pressed={tab === 'logical'} onClick={() => switchTab('logical')}>
+                        {text('逻辑会话', 'Logical sessions')}
+                        <span class="acp-nums">{logicalList?.total ?? 0}</span>
+                    </button>
                 </nav>
             )}
-            {loading && !list && !spectrum && <p class="acp-muted">{text('正在读取协作数据…', 'Loading telemetry…')}</p>}
+            {loading && !list && !spectrum && !logicalList && <p class="acp-muted">{text('正在读取协作数据…', 'Loading telemetry…')}</p>}
             {tab === 'spectrum' && spectrumError && (
                 <ErrorState title={text('会话分支读取失败', 'Could not load sessions')} message={spectrumError} onRetry={() => setReload(value => value + 1)} />
             )}
             {tab === 'spectrum' && !spectrumError && spectrum && (
                 <SessionSpectrumPanel
                     spectrum={spectrum}
-                    focusSessionId={focusSessionId}
+                    logicalSessions={logicalList?.sessions ?? []}
+                    focusSessionId={spectrumFocusOverride ?? focusSessionId}
                     focusTraceId={focusTraceId}
                     onOpenTrace={traceId => { setSelected(traceId); switchTab('topology'); }}
+                    onOpenLogicalSession={logicalId => { setSelectedLogicalId(logicalId); switchTab('logical'); }}
                     onBackToTodos={onBackToTodos}
                     isEmbedTrajectory={isEmbedTrajectory}
                     onDetailChange={setSessionDetailBar}
+                />
+            )}
+            {tab === 'logical' && logicalError && (
+                <ErrorState title={text('逻辑会话读取失败', 'Could not load logical sessions')} message={logicalError} onRetry={() => setReload(value => value + 1)} />
+            )}
+            {tab === 'logical' && !logicalError && logicalList && (
+                <LogicalSessionsPanel
+                    logicalList={logicalList}
+                    spectrum={spectrum}
+                    focusLogicalId={selectedLogicalId}
+                    onOpenSessionBranch={sessionId => { setSpectrumFocusOverride(sessionId); switchTab('spectrum'); }}
                 />
             )}
             {tab === 'topology' && listError && (

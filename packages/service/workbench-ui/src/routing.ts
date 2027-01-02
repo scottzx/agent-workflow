@@ -2,7 +2,7 @@
  * the tests can agree on the mapping without a DOM: the hash is the browser's only routing state. */
 export type AcpModule = 'approvals' | 'todos' | 'pm' | 'cases' | 'tasks' | 'workflows' | 'agents' | 'telemetry';
 
-export type TelemetrySubtab = 'spectrum' | 'topology';
+export type TelemetrySubtab = 'spectrum' | 'topology' | 'logical';
 
 export const modules: readonly AcpModule[] = ['approvals', 'todos', 'pm', 'cases', 'tasks', 'workflows', 'agents', 'telemetry'];
 
@@ -19,18 +19,20 @@ export function isCollaborationModule(module: AcpModule): boolean {
     return module === 'telemetry' || module === 'tasks' || module === 'cases';
 }
 
-/** Optional `?tab=topology|spectrum` query on `#acp/telemetry`. Defaults to `'spectrum'` when omitted. */
+/** Optional `?tab=topology|logical|spectrum` query on `#acp/telemetry`. Defaults to `'spectrum'` when omitted. */
 export function telemetrySubtabFromHash(hash: string): TelemetrySubtab {
     const queryIndex = hash.indexOf('?');
     if (queryIndex < 0) return 'spectrum';
     const params = new URLSearchParams(hash.slice(queryIndex + 1));
-    return params.get('tab') === 'topology' ? 'topology' : 'spectrum';
+    const tab = params.get('tab');
+    if (tab === 'topology' || tab === 'logical') return tab;
+    return 'spectrum';
 }
 
 /** What a module switch writes. A hash that already names this module (including a detail) is left alone. */
 export function hashForModule(module: AcpModule, telemetrySubtab?: TelemetrySubtab): string {
-    if (module === 'telemetry' && telemetrySubtab === 'topology') {
-        return '#acp/telemetry?tab=topology';
+    if (module === 'telemetry' && (telemetrySubtab === 'topology' || telemetrySubtab === 'logical')) {
+        return `#acp/telemetry?tab=${telemetrySubtab}`;
     }
     return `#acp/${module}`;
 }

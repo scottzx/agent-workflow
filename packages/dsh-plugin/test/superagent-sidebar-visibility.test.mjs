@@ -354,3 +354,75 @@ test('installViewOptionsToggle renders SuperAgent options and handles legacy moc
     dom.restore();
   }
 });
+
+test('logical-sessions kind=a2a hides cold/rotated A2A worker shells, preserves parentId, and stays orthogonal to SuperAgent', async () => {
+  const store = createFakeStore({
+    'session-ordinary': { title: 'My Chat', agentPreset: 'standard' },
+    'worker-old-shell': { title: 'Old Worker', agentPreset: 'standard' },
+    'worker-new-shell': { title: 'New Worker', agentPreset: 'standard' },
+    'session-sa-pm': { title: 'PM', agentPreset: 'dsh-superagent-superagent' },
+  });
+  const vis = createA2ASidebarVisibility(
+    { sessions: { list: store } },
+    {
+      storage: createMemoryStorage(),
+      pollMs: 0,
+      fetchImpl: async url => {
+        const u = String(url);
+        if (u === '/workbench/ui/api/dsh/sessions') {
+          return { ok: true, json: async () => ({ available: true, sessionIds: [], runningSessionIds: [] }) };
+        }
+        if (u.startsWith('/workbench/ui/api/tasks')) {
+          return { ok: true, json: async () => ({ items: [], total: 0 }) };
+        }
+        if (u === '/workbench/ui/api/logical-sessions?resident=true&limit=200') {
+          return { ok: true, json: async () => ({ total: 0, sessions: [] }) };
+        }
+        if (u === '/workbench/ui/api/logical-sessions?kind=a2a&limit=200') {
+          return {
+            ok: true,
+            json: async () => ({
+              total: 1,
+              sessions: [{
+                logicalSessionId: 'a2a:job-cold-1',
+                kind: 'a2a',
+                a2a: { jobId: 'job-cold-1', originSessionId: 'session-sa-pm', agentPreset: 'standard' },
+                status: 'active',
+                currentShell: { sessionId: 'worker-new-shell', host: 'local', boundAt: '2027-01-02T00:00:00.000Z' },
+                shells: [
+                  { sessionId: 'worker-old-shell', host: 'local', boundAt: '2027-01-01T00:00:00.000Z', retiredAt: '2027-01-02T00:00:00.000Z', archived: true, rotatedOutTo: 'worker-new-shell' },
+                  { sessionId: 'worker-new-shell', host: 'local', boundAt: '2027-01-02T00:00:00.000Z' },
+                ],
+              }],
+            }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    },
+  );
+
+  vis.start();
+  await new Promise(resolve => setTimeout(resolve, 25));
+
+  const byId = store.getSnapshot().byId;
+  assert.equal(byId['session-ordinary'].origin, undefined);
+  assert.equal(byId['worker-old-shell'].origin, 'subagent');
+  assert.equal(byId['worker-old-shell'].parentId, 'session-sa-pm');
+  assert.equal(byId['worker-new-shell'].origin, 'subagent');
+  assert.equal(byId['worker-new-shell'].parentId, 'session-sa-pm');
+  assert.equal(byId['session-sa-pm'].origin, 'subagent');
+
+  // Toggle SuperAgent off: PM returns, A2A worker shells remain hidden.
+  vis.setSuperAgentEnabled(false);
+  assert.equal(store.getSnapshot().byId['session-sa-pm'].origin, undefined);
+  assert.equal(store.getSnapshot().byId['worker-old-shell'].origin, 'subagent');
+  assert.equal(store.getSnapshot().byId['worker-new-shell'].origin, 'subagent');
+
+  // Toggle A2A off too: everything restores cleanly.
+  vis.setEnabled(false);
+  assert.equal(store.getSnapshot().byId['worker-old-shell'].origin, undefined);
+  assert.equal(store.getSnapshot().byId['worker-old-shell'].parentId, undefined);
+  assert.equal(store.getSnapshot().byId['worker-new-shell'].origin, undefined);
+  vis.dispose();
+});

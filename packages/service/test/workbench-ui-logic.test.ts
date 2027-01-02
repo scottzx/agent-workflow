@@ -15,6 +15,8 @@ import {
 } from '../workbench-ui/src/approvals-queue.js';
 import { acpWorkflowHash, parseAcpWorkflowHash } from '../workbench-ui/src/model.js';
 import { embedConfigFromSearch, hashForModule, isCollaborationModule, moduleFromHash, modules, telemetrySubtabFromHash } from '../workbench-ui/src/routing.js';
+import { filterLogicalSessions, findLogicalSessionForPhysicalId, logicalKindCounts, orderedShellChain } from '../workbench-ui/src/logical-sessions-model.js';
+import type { AcpLogicalSession } from '../workbench-ui/src/types.js';
 import { filterWorkflows, summarizeWorkflowVersions, workflowErrorMessage } from '../workbench-ui/src/workflows-model.js';
 import { roleRsiNotice } from '../workbench-ui/src/rsi-notice.js';
 import { ticketLights } from '../workbench-ui/src/ticket-lights.js';
@@ -706,6 +708,57 @@ test('canvas panning only hijacks a mouse drag on empty canvas, never a click on
     }
 });
 
+test('logical-sessions-model counts, filters, resolves physical shells, and orders shell chain', () => {
+    const sample: AcpLogicalSession[] = [
+        {
+            logicalSessionId: 'sa-pm-1',
+            kind: 'resident',
+            capabilities: { pm: true, resident: true, roleKind: 'pm', roleId: 'pm-1', homeCwd: '/repo/a' },
+            status: 'active',
+            currentShell: { sessionId: 'sess-pm-new', host: 'dsh-superagent', boundAt: '2027-01-02T01:00:00.000Z' },
+            shells: [
+                { sessionId: 'sess-pm-old', host: 'dsh-superagent', boundAt: '2027-01-01T00:00:00.000Z', retiredAt: '2027-01-02T01:00:00.000Z', archived: true, rotatedOutTo: 'sess-pm-new', reason: 'quota' },
+                { sessionId: 'sess-pm-new', host: 'dsh-superagent', boundAt: '2027-01-02T01:00:00.000Z' },
+            ],
+        },
+        {
+            logicalSessionId: 'a2a:job-42',
+            kind: 'a2a',
+            a2a: { jobId: 'job-42', originSessionId: 'sess-pm-new', targetId: 'host:local', role: 'executor', agentPreset: 'standard' },
+            status: 'active',
+            currentShell: { sessionId: 'worker-s2', host: 'local', boundAt: '2027-01-02T02:00:00.000Z' },
+            shells: [
+                { sessionId: 'worker-s1', host: 'local', boundAt: '2027-01-02T01:30:00.000Z', retiredAt: '2027-01-02T02:00:00.000Z', archived: true, rotatedOutTo: 'worker-s2', reason: 'a2a_continue' },
+                { sessionId: 'worker-s2', host: 'local', boundAt: '2027-01-02T02:00:00.000Z' },
+            ],
+        },
+        {
+            logicalSessionId: 'session-user-1',
+            kind: 'user',
+            status: 'active',
+            currentShell: { sessionId: 'session-user-1', host: 'unbound', boundAt: '2027-01-02T00:00:00.000Z' },
+            shells: [{ sessionId: 'session-user-1', host: 'unbound', boundAt: '2027-01-02T00:00:00.000Z' }],
+        },
+    ];
+    assert.deepEqual(logicalKindCounts(sample), { all: 3, resident: 1, a2a: 1, user: 1, human: 0, rotated: 2 });
+    assert.deepEqual(filterLogicalSessions(sample, { kind: 'a2a' }).map(s => s.logicalSessionId), ['a2a:job-42']);
+    assert.deepEqual(filterLogicalSessions(sample, { rotatedOnly: true }).map(s => s.logicalSessionId), ['sa-pm-1', 'a2a:job-42']);
+    assert.deepEqual(filterLogicalSessions(sample, { query: 'worker-s1' }).map(s => s.logicalSessionId), ['a2a:job-42']);
+    assert.deepEqual(filterLogicalSessions(sample, { query: 'job-42' }).map(s => s.logicalSessionId), ['a2a:job-42']);
+    assert.equal(findLogicalSessionForPhysicalId(sample, 'sess-pm-old')?.logicalSessionId, 'sa-pm-1');
+    assert.equal(findLogicalSessionForPhysicalId(sample, 'worker-s1')?.logicalSessionId, 'a2a:job-42');
+    assert.equal(findLogicalSessionForPhysicalId(sample, 'missing'), undefined);
+
+    const chain = orderedShellChain(sample[0]!);
+    assert.equal(chain.length, 2);
+    assert.equal(chain[0]!.index, 1);
+    assert.equal(chain[0]!.isRetired, true);
+    assert.equal(chain[0]!.isCurrent, false);
+    assert.equal(chain[1]!.index, 2);
+    assert.equal(chain[1]!.isCurrent, true);
+    assert.equal(chain[1]!.isRetired, false);
+});
+
 test('collaboration umbrella routing keeps legacy hashes intact and supports telemetry subtab query', () => {
     assert.equal(isCollaborationModule('telemetry'), true);
     assert.equal(isCollaborationModule('tasks'), true);
@@ -717,9 +770,11 @@ test('collaboration umbrella routing keeps legacy hashes intact and supports tel
 
     assert.equal(moduleFromHash('#acp/telemetry?tab=topology'), 'telemetry');
     assert.equal(telemetrySubtabFromHash('#acp/telemetry?tab=topology'), 'topology');
+    assert.equal(telemetrySubtabFromHash('#acp/telemetry?tab=logical'), 'logical');
     assert.equal(telemetrySubtabFromHash('#acp/telemetry?tab=spectrum'), 'spectrum');
     assert.equal(telemetrySubtabFromHash('#acp/telemetry'), 'spectrum');
     assert.equal(hashForModule('telemetry', 'topology'), '#acp/telemetry?tab=topology');
+    assert.equal(hashForModule('telemetry', 'logical'), '#acp/telemetry?tab=logical');
     assert.equal(hashForModule('telemetry', 'spectrum'), '#acp/telemetry');
     assert.equal(hashForModule('tasks'), '#acp/tasks');
     assert.equal(hashForModule('cases'), '#acp/cases');

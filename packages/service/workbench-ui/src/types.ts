@@ -1703,3 +1703,47 @@ export interface AcpPmPrDetail {
     comments: AcpPmComment[];
     linkedIssues: Array<{ issueId: string; shortRef: string; title: string; state: AcpPmIssueState; relation: string }>;
 }
+
+export type AcpLogicalSessionKind = 'resident' | 'a2a' | 'human' | 'user';
+export type AcpLogicalSessionStatus = 'active' | 'retired';
+
+export interface AcpLogicalShell {
+    sessionId: string;
+    host: string;
+    boundAt: string;
+    retiredAt?: string;
+    archived?: boolean;
+    rotatedOutTo?: string;
+    reason?: string;
+}
+
+export interface AcpLogicalCapabilities {
+    pm?: boolean;
+    resident?: boolean;
+    homeCwd?: string;
+    roleKind?: 'alice' | 'bob' | 'pm' | 'specialist';
+    roleId?: string;
+}
+
+export interface AcpLogicalA2AMeta {
+    jobId?: string;
+    originSessionId?: string;
+    targetId?: string;
+    role?: string;
+    agentPreset?: string;
+}
+
+export interface AcpLogicalSession {
+    logicalSessionId: string;
+    kind: AcpLogicalSessionKind;
+    capabilities?: AcpLogicalCapabilities;
+    a2a?: AcpLogicalA2AMeta;
+    status: AcpLogicalSessionStatus;
+    currentShell: AcpLogicalShell;
+    shells: AcpLogicalShell[];
+}
+
+export interface AcpLogicalSessionList {
+    sessions: AcpLogicalSession[];
+    total: number;
+}
